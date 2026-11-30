@@ -126,6 +126,8 @@ impl Render for SettingsWindow {
                         })
                         .child(
                             h_flex()
+                                .w_full()
+                                .flex_wrap()
                                 .gap_2()
                                 .child(
                                     Button::new("first-run-download-modules")
@@ -302,33 +304,42 @@ impl SettingsPanel {
                 .child(
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .w(px(120.))
-                                .flex_shrink_0()
+                                .flex_basis(px(120.))
+                                .min_w(px(96.))
                                 .text_sm()
                                 .child(crate::i18n::tr(cx, "Название")),
                         )
-                        .child(div().flex_1().min_w_0().child(Input::new(&name_input))),
+                        .child(
+                            div()
+                                .flex_basis(px(240.))
+                                .flex_1()
+                                .min_w(px(160.))
+                                .child(Input::new(&name_input)),
+                        ),
                 )
                 .child(
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .w(px(120.))
-                                .flex_shrink_0()
+                                .flex_basis(px(120.))
+                                .min_w(px(96.))
                                 .text_sm()
                                 .child(crate::i18n::tr(cx, "Базовый цвет")),
                         )
                         .child(
                             div()
+                                .flex_basis(px(240.))
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(160.))
                                 .child(ColorSelect::new(&picker).small().w_full()),
                         )
                         .child(
@@ -466,20 +477,23 @@ impl SettingsPanel {
                 column = column.child(
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .w(px(210.))
-                                .flex_shrink_0()
+                                .flex_basis(px(180.))
+                                .min_w(px(140.))
+                                .flex_1()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(key),
                         )
                         .child(
                             div()
-                                .w(px(180.))
-                                .flex_shrink_0()
+                                .flex_basis(px(160.))
+                                .min_w(px(130.))
+                                .flex_1()
                                 .child(ColorSelect::new(picker).xsmall().w_full()),
                         )
                         .child(
@@ -631,9 +645,16 @@ impl SettingsPanel {
             let input = input.clone();
             h_flex()
                 .w_full()
+                .flex_wrap()
                 .gap_2()
                 .items_center()
-                .child(div().flex_1().min_w_0().child(Input::new(&input)))
+                .child(
+                    div()
+                        .flex_basis(px(280.))
+                        .flex_1()
+                        .min_w(px(160.))
+                        .child(Input::new(&input)),
+                )
                 .child(
                     Button::new(if is_notes {
                         "browse-notes-dir"
@@ -1047,11 +1068,15 @@ impl SettingsPanel {
                             SettingItem::render(|_options, _window, cx| {
                                 h_flex()
                                     .w_full()
+                                    .flex_wrap()
                                     .justify_between()
                                     .items_center()
                                     .gap_3()
                                     .child(
                                         div()
+                                            .flex_basis(px(280.))
+                                            .flex_1()
+                                            .min_w(px(180.))
                                             .text_sm()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(crate::i18n::tr(
@@ -1094,12 +1119,15 @@ impl SettingsPanel {
                         .items([SettingItem::render(|_options, _window, cx| {
                             h_flex()
                                 .w_full()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
                                 .child(
                                     div()
+                                        .flex_basis(px(280.))
                                         .flex_1()
+                                        .min_w(px(180.))
                                         .text_sm()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(crate::i18n::tr(
@@ -1350,8 +1378,10 @@ impl SettingsPanel {
                                 let panel = panel.clone();
                                 h_flex()
                                     .w_full()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .text_sm()

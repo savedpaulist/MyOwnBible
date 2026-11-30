@@ -216,6 +216,7 @@ fn english(russian: &str) -> &str {
         "Удаление записи" => "Deleted record",
         "← Книги" => "← Books",
         "← Назад" => "← Back",
+        "Вернуться к списку вопросов" => "Return to the question list",
         "+ До" => "+ Before",
         "+ Добавить ссылку на стих" => "+ Add verse link",
         "+ Новый вопрос" => "+ New question",
@@ -296,6 +297,7 @@ fn english(russian: &str) -> &str {
         "Поиск по всем переводам Библии" => {
             "Search all Bible translations"
         }
+        "Ссылка: Рим 6 14 или Суд 7:2" => "Reference: Rom 6 14 or Judg 7:2",
         "Предыдущая глава" => "Previous chapter",
         "Проверка шрифта на греческом, английском, русском и иврите в контексте выбранного профиля. Недостающие глифы могут отображаться системным fallback-шрифтом." => {
             "Preview Greek, English, Russian, and Hebrew in the selected font profile. Missing glyphs may use a system fallback font."

@@ -19,6 +19,90 @@ use shell::BookEntry;
 
 use crate::services::{app_services, app_services_arc};
 
+fn parse_reference_queries(
+    services: &shell::services::AppServices,
+    input: &str,
+) -> Vec<bible_domain::reference::Reference> {
+    let registry = services.registry.lock();
+    // Exact names and built-in aliases win and yield one unambiguous book.
+    if let Some(reference) =
+        bible_domain::reference::parse(input, |name| registry.lookup_book(name))
+    {
+        return vec![reference];
+    }
+
+    // A fragment can legitimately match several books. Keep all of them so
+    // `Ио 1 1`, for example, never silently jumps to an arbitrary first book.
+    let mut references = registry
+        .book_entries()
+        .iter()
+        .filter_map(|book| {
+            bible_domain::reference::parse(input, |name| {
+                let needle = bible_domain::reference::normalize_book_key(name);
+                let short = bible_domain::reference::normalize_book_key(&book.short_name);
+                let long = bible_domain::reference::normalize_book_key(&book.long_name);
+                (!needle.is_empty()
+                    && (short.starts_with(&needle)
+                        || long.starts_with(&needle)
+                        || short.contains(&needle)
+                        || long.contains(&needle)))
+                .then_some(book.book_number)
+            })
+        })
+        .collect::<Vec<_>>();
+    references.sort_unstable();
+    references.dedup();
+    references
+}
+
+fn reference_hits(
+    services: &shell::services::AppServices,
+    references: &[bible_domain::reference::Reference],
+) -> anyhow::Result<Vec<shell::search::SearchHit>> {
+    let modules = services
+        .registry
+        .modules()
+        .into_iter()
+        .filter(|meta| meta.kind == ModuleKind::BibleTranslation)
+        .map(|meta| meta.id)
+        .collect::<Vec<_>>();
+    let mut registry = services.registry.lock();
+    let mut hits = Vec::new();
+    for reference in references {
+        for module in &modules {
+            let Some(book) = registry
+                .books_of(module)
+                .into_iter()
+                .find(|book| book.book_number == reference.book_number)
+            else {
+                continue;
+            };
+            for (chapter, verse, text) in
+                registry.verses_of_book(module, BookNumber(reference.book_number))?
+            {
+                if chapter != reference.chapter {
+                    continue;
+                }
+                if let Some(start) = reference.verse {
+                    let end = reference.end_verse.unwrap_or(start);
+                    if !(start..=end).contains(&verse) {
+                        continue;
+                    }
+                }
+                hits.push(shell::search::SearchHit {
+                    module: module.clone(),
+                    book: BookNumber(reference.book_number),
+                    chapter,
+                    verse,
+                    text,
+                    label: format!("{} {chapter}:{verse}", book.short_name),
+                });
+            }
+        }
+    }
+    Ok(hits)
+}
+
 #[derive(Clone)]
 pub(crate) struct PickedVerse {
     pub module: ModuleId,
@@ -116,6 +200,7 @@ struct PreviewRow {
 
 struct VersePicker {
     input: Entity<InputState>,
+    reference_input: Entity<InputState>,
     modules: Vec<ModuleId>,
     module: Option<ModuleId>,
     books: Vec<BookEntry>,
@@ -130,13 +215,18 @@ struct VersePicker {
     pending: Option<PreviewRow>,
     selected: Option<PickedVerse>,
     hits: Rc<Vec<shell::search::SearchHit>>,
+    reference_hits: Rc<Vec<shell::search::SearchHit>>,
+    reference_list: ListState,
+    reference_searching: bool,
+    reference_error: Option<String>,
     searching: bool,
     indexing: bool,
     search_error: Option<String>,
     save_error: Option<String>,
     confirm: Confirm,
     search: Option<Task<()>>,
-    _subscription: Subscription,
+    reference_search: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl VersePicker {
@@ -150,11 +240,21 @@ impl VersePicker {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::tr_static("Поиск по всем переводам Библии"))
         });
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+        let reference_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr_static("Ссылка: Рим 6 14 или Суд 7:2"))
+        });
+        let search_subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search(window, cx);
             }
         });
+        let reference_subscription =
+            cx.subscribe_in(&reference_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search_reference(window, cx);
+                }
+            });
         let services = app_services(cx);
         let preferred = preferred
             .or_else(|| {
@@ -175,6 +275,7 @@ impl VersePicker {
             .unwrap_or_default();
         Self {
             input,
+            reference_input,
             modules,
             module,
             books,
@@ -189,13 +290,18 @@ impl VersePicker {
             pending: None,
             selected: None,
             hits: Rc::default(),
+            reference_hits: Rc::default(),
+            reference_list: ListState::new(0, ListAlignment::Top, px(340.)),
+            reference_searching: false,
+            reference_error: None,
             searching: false,
             indexing: false,
             search_error: None,
             save_error: None,
             confirm,
             search: None,
-            _subscription: subscription,
+            reference_search: None,
+            _subscriptions: vec![search_subscription, reference_subscription],
         }
     }
 
@@ -261,6 +367,42 @@ impl VersePicker {
                     executor.timer(Duration::from_millis(250)).await;
                 }
             }
+        }));
+    }
+
+    fn search_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reference_search = None;
+        self.reference_hits = Rc::default();
+        self.reference_list.reset(0);
+        self.reference_error = None;
+        let query = self.reference_input.read(cx).value().trim().to_owned();
+        self.reference_searching = !query.is_empty();
+        cx.notify();
+        if query.is_empty() {
+            return;
+        }
+        let services = app_services_arc(cx);
+        self.reference_search = Some(cx.spawn_in(window, async move |this, window| {
+            let executor = window.background_executor().clone();
+            executor.timer(Duration::from_millis(120)).await;
+            let result = executor
+                .spawn(async move {
+                    let references = parse_reference_queries(&services, &query);
+                    anyhow::ensure!(!references.is_empty(), "Ссылка не распознана.");
+                    reference_hits(&services, &references)
+                })
+                .await;
+            let _ = this.update_in(window, |this, _, cx| {
+                this.reference_searching = false;
+                match result {
+                    Ok(hits) => {
+                        this.reference_list.reset(hits.len());
+                        this.reference_hits = Rc::new(hits);
+                    }
+                    Err(error) => this.reference_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
         }));
     }
 
@@ -598,6 +740,16 @@ impl VersePicker {
 
     fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
         use bible_domain::ids::OLD_TESTAMENT_BOUNDARY;
+        let reference_query = self.reference_input.read(cx).value();
+        if !reference_query.trim().is_empty() {
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .gap_2()
+                .child(Input::new(&self.reference_input).small())
+                .child(self.render_reference_results(cx))
+                .into_any_element();
+        }
         let modules = Self::render_dropdown(
             "verse-picker-module",
             "Модуль Библии",
@@ -606,7 +758,11 @@ impl VersePicker {
             cx,
             Self::pick_module,
         );
-        let mut body = v_flex().gap_2().p_1().child(modules);
+        let mut body = v_flex()
+            .gap_2()
+            .p_1()
+            .child(Input::new(&self.reference_input).small())
+            .child(modules);
         if let Some(book) = &self.book {
             body = body.child(
                 h_flex()
@@ -649,7 +805,7 @@ impl VersePicker {
                     .filter(|book| (book.book_number >= OLD_TESTAMENT_BOUNDARY) == new_testament)
                     .map(|book| {
                         let choice = book.clone();
-                        book_cell(book, cx)
+                        responsive_book_cell(book, cx)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.pick_book(choice.clone(), cx)
@@ -666,7 +822,7 @@ impl VersePicker {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(title),
                         )
-                        .child(grid(10, cells));
+                        .child(responsive_grid(cells));
                 }
             }
             if self.books.is_empty() {
@@ -699,6 +855,79 @@ impl VersePicker {
         } else {
             controls.into_any_element()
         }
+    }
+
+    fn render_reference_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let hits = self.reference_hits.clone();
+        let weak = cx.weak_entity();
+        let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().accent.opacity(0.12);
+        let status = if self.reference_searching {
+            Some("Поиск ссылки…")
+        } else if hits.is_empty() && self.reference_error.is_none() {
+            Some("Стихи не найдены.")
+        } else {
+            None
+        };
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .children(status.map(|status| div().p_2().text_sm().text_color(muted).child(status)))
+            .children(
+                self.reference_error
+                    .clone()
+                    .map(|error| div().p_2().text_color(cx.theme().danger).child(error)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        list(self.reference_list.clone(), move |index, _, _| {
+                            let Some(hit) = hits.get(index) else {
+                                return div().into_any_element();
+                            };
+                            let picked = PickedVerse {
+                                module: hit.module.clone(),
+                                reference: VerseRef::single(hit.book, hit.chapter, hit.verse),
+                            };
+                            let weak = weak.clone();
+                            let text = crate::text::unescape_markup_entities(&hit.text);
+                            v_flex()
+                                .id(("verse-picker-reference-hit", index))
+                                .p_2()
+                                .gap_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(hover))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("{} · {}", hit.label, hit.module)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .when(crate::bidi::is_hebrew_paragraph(&text), |el| {
+                                            el.text_right()
+                                        })
+                                        .child(text),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |picker, cx| {
+                                        picker.commit(picked.clone(), window, cx)
+                                    });
+                                })
+                                .into_any_element()
+                        })
+                        .size_full(),
+                    )
+                    .vertical_scrollbar(&self.reference_list),
+            )
+            .into_any_element()
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -826,6 +1055,25 @@ pub(crate) fn book_cell(book: &BookEntry, cx: &App) -> Stateful<Div> {
         book_tint(BookNumber(book.book_number), cx),
         px(52.),
     )
+}
+
+/// A book tile with a stable readable width. In a wrapping row the number of
+/// columns now follows the available width instead of squeezing a fixed ten.
+pub(crate) fn responsive_book_cell(book: &BookEntry, cx: &App) -> Stateful<Div> {
+    book_cell(book, cx)
+        .flex_basis(px(68.))
+        .min_w(px(54.))
+        .max_w(px(86.))
+}
+
+pub(crate) fn responsive_grid(cells: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+    h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_start()
+        .gap_1()
+        .children(cells)
+        .into_any_element()
 }
 
 pub(crate) fn grid_cell(id: usize, label: String, tint: Hsla, height: Pixels) -> Stateful<Div> {

@@ -43,35 +43,49 @@ pub fn parse(input: &str, lookup_book: impl Fn(&str) -> Option<i64>) -> Option<R
         return None;
     }
 
-    let last_digit_run_start = normalised
+    // Пробуем границы справа налево. Это сохраняет цифру в имени книги
+    // (`1 Кор 13 1`) и одновременно разрешает пробел как разделитель между
+    // главой и стихом (`Рим 6 14`). Самая правая подходящая граница даёт
+    // максимально длинное имя книги.
+    let mut boundaries: Vec<usize> = normalised
         .char_indices()
-        .rev()
-        .take_while(|(_, ch)| {
-            ch.is_ascii_digit() || matches!(ch, ':' | '-' | '\u{2013}' | '\u{2014}')
-        })
-        .last()
-        .map(|(idx, _)| idx)?;
-
-    let (head, tail) = normalised.split_at(last_digit_run_start);
-    let head = head.trim();
-    if head.is_empty() {
-        return None;
+        .filter_map(|(index, ch)| ch.is_whitespace().then_some(index))
+        .collect();
+    if let Some(index) = normalised.char_indices().find_map(|(index, ch)| {
+        ch.is_ascii_digit()
+            .then_some(index)
+            .filter(|_| index > 0 && !normalised[..index].ends_with(char::is_whitespace))
+    }) {
+        // Старый компактный вид `Ин 3:16` уже имеет пробел перед цифрой,
+        // но этот fallback оставляет парсер устойчивым к `Ин3:16`.
+        boundaries.push(index);
     }
+    boundaries.sort_unstable();
+    boundaries.dedup();
 
-    let book_number = lookup_book(head)
-        .or_else(|| lookup_book(&greek::normalize(head)))
-        .or_else(|| {
-            // Fallback: встроенная мультиязычная таблица алиасов.
-            book_aliases::lookup(head)
-        })?;
-
-    let (chapter, verse, end_verse) = parse_tail(tail)?;
-    Some(Reference {
-        book_number,
-        chapter,
-        verse,
-        end_verse,
-    })
+    for boundary in boundaries.into_iter().rev() {
+        let head = normalised[..boundary].trim();
+        let tail = normalised[boundary..].trim();
+        if head.is_empty() {
+            continue;
+        }
+        let Some((chapter, verse, end_verse)) = parse_tail(tail) else {
+            continue;
+        };
+        let Some(book_number) = lookup_book(head)
+            .or_else(|| lookup_book(&greek::normalize(head)))
+            .or_else(|| book_aliases::lookup(head))
+        else {
+            continue;
+        };
+        return Some(Reference {
+            book_number,
+            chapter,
+            verse,
+            end_verse,
+        });
+    }
+    None
 }
 
 fn strip_whitespace_around_separators(value: &str) -> String {
@@ -103,7 +117,7 @@ fn strip_whitespace_around_separators(value: &str) -> String {
 
 fn parse_tail(tail: &str) -> Option<(u16, Option<u16>, Option<u16>)> {
     let normalised = tail.replace(['\u{2013}', '\u{2014}'], "-");
-    let mut parts = normalised.splitn(2, ':');
+    let mut parts = normalised.splitn(2, |ch: char| ch == ':' || ch.is_whitespace());
     let chapter_str = parts.next()?.trim();
     let chapter: u16 = chapter_str.parse().ok()?;
 
@@ -228,5 +242,22 @@ mod tests {
         let reference = parse("  Mt   5  :  3  ", lookup).unwrap();
         assert_eq!(reference.chapter, 5);
         assert_eq!(reference.verse, Some(3));
+    }
+
+    #[test]
+    fn accepts_space_between_chapter_and_verse() {
+        let lookup = lookup_with(&[("Рим", "Римлянам", 520)]);
+        let reference = parse("Рим 6 14", lookup).unwrap();
+        assert_eq!(reference.chapter, 6);
+        assert_eq!(reference.verse, Some(14));
+    }
+
+    #[test]
+    fn keeps_numbered_book_name_with_space_separators() {
+        let lookup = lookup_with(&[("1 Кор", "1 Коринфянам", 530)]);
+        let reference = parse("1 Кор 13 4", lookup).unwrap();
+        assert_eq!(reference.book_number, 530);
+        assert_eq!(reference.chapter, 13);
+        assert_eq!(reference.verse, Some(4));
     }
 }

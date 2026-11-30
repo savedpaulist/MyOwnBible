@@ -1,9 +1,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
+use std::time::Duration;
+
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Textarea, TextareaState},
+    input::{InputEvent, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     switch::Switch,
 };
@@ -33,7 +35,8 @@ pub(crate) struct QuestionsPanel {
     answer: Entity<TextareaState>,
     comment: Entity<TextareaState>,
     error: Option<String>,
-    _sync: Subscription,
+    autosave: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl QuestionsPanel {
@@ -44,7 +47,7 @@ impl QuestionsPanel {
             Ok(questions) => (questions, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
-        let subscription = cx.subscribe(
+        let sync_subscription = cx.subscribe(
             &crate::navigation::bus(cx),
             |this, _, _: &crate::navigation::UserDataSynced, cx| {
                 match shell::questions::list(app_services(cx)) {
@@ -54,28 +57,72 @@ impl QuestionsPanel {
                 cx.notify();
             },
         );
+        let question = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, usize::MAX)
+                .placeholder(crate::i18n::tr_static("Введите вопрос"))
+        });
+        let answer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, usize::MAX)
+                .placeholder(crate::i18n::tr_static("Введите ответ"))
+        });
+        let comment = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, usize::MAX)
+                .placeholder(crate::i18n::tr_static("Комментарий к стиху"))
+        });
+        let question_subscription = cx.subscribe_in(
+            &question,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.schedule_autosave(window, cx);
+                }
+            },
+        );
+        let answer_subscription = cx.subscribe_in(
+            &answer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.schedule_autosave(window, cx);
+                }
+            },
+        );
         Self {
-            _sync: subscription,
             available,
             questions,
             draft: None,
             error,
-            question: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, usize::MAX)
-                    .placeholder(crate::i18n::tr_static("Введите вопрос"))
-            }),
-            answer: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, usize::MAX)
-                    .placeholder(crate::i18n::tr_static("Введите ответ"))
-            }),
-            comment: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, usize::MAX)
-                    .placeholder(crate::i18n::tr_static("Комментарий к стиху"))
-            }),
+            question,
+            answer,
+            comment,
+            autosave: None,
+            _subscriptions: vec![
+                sync_subscription,
+                question_subscription,
+                answer_subscription,
+            ],
         }
+    }
+
+    fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.autosave = Some(cx.spawn_in(window, async move |this, window| {
+            window
+                .background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update_in(window, |this, _, cx| {
+                if this.draft.is_none() || this.question.read(cx).value().trim().is_empty() {
+                    return;
+                }
+                if let Err(error) = this.save_in_place(cx) {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn open(
@@ -120,7 +167,7 @@ impl QuestionsPanel {
                     links: Vec::new(),
                     editing_comment: None,
                     editing_question: true,
-                    editing_answer: false,
+                    editing_answer: true,
                 },
             )
         };
@@ -137,21 +184,50 @@ impl QuestionsPanel {
         Ok(())
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    /// Persist the open question without leaving it. Completed edits and link
+    /// mutations use this path, so the detail screen is no longer an unsaved
+    /// form that needs separate Save/Cancel buttons.
+    fn save_in_place(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.finish_comment(cx);
         let Some(draft) = &self.draft else {
             return Ok(());
         };
+        let id = draft.id.clone();
+        let question = self.question.read(cx).value();
+        let answer = self.answer.read(cx).value();
+        let answered_at = draft.answered_at;
+        let links = draft.links.clone();
+        let version = draft.version.clone();
         shell::questions::save_if_current(
             app_services(cx),
-            &draft.id,
-            &self.question.read(cx).value(),
-            &self.answer.read(cx).value(),
-            draft.answered_at,
-            &draft.links,
-            draft.version.as_ref(),
+            &id,
+            &question,
+            &answer,
+            answered_at,
+            &links,
+            version.as_ref(),
         )?;
+        let saved = shell::questions::get(app_services(cx), &id)?
+            .ok_or_else(|| anyhow::anyhow!("Сохранённый вопрос не найден."))?;
+        if let Some(draft) = &mut self.draft {
+            draft.version = Some(saved.version);
+            draft.created = Some(saved.summary.created);
+            draft.answered = saved.summary.answered;
+            draft.answered_at = saved.answered_at;
+        }
         self.questions = shell::questions::list(app_services(cx))?;
+        self.error = None;
+        cx.notify();
+        Ok(())
+    }
+
+    fn back_to_list(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let is_unsaved_empty = self.draft.as_ref().is_some_and(|draft| {
+            draft.version.is_none() && self.question.read(cx).value().trim().is_empty()
+        });
+        if !is_unsaved_empty {
+            self.save_in_place(cx)?;
+        }
         self.draft = None;
         self.error = None;
         cx.notify();
@@ -198,7 +274,7 @@ impl QuestionsPanel {
                         reference: picked.reference,
                         comment: String::new(),
                     });
-                    cx.notify();
+                    this.save_in_place(cx)?;
                     Ok(())
                 })?
             },
@@ -323,6 +399,8 @@ impl QuestionsPanel {
                                 }
                                 if !editing {
                                     input_to_focus.read(cx).focus_handle(cx).focus(window, cx);
+                                } else if let Err(error) = this.save_in_place(cx) {
+                                    this.error = Some(error.to_string());
                                 }
                                 cx.notify();
                             })),
@@ -350,6 +428,21 @@ impl QuestionsPanel {
         let muted = cx.theme().muted_foreground;
         let mut body = v_flex()
             .gap_2()
+            .child(
+                h_flex().items_center().child(
+                    Button::new("questions-back")
+                        .xsmall()
+                        .ghost()
+                        .label(crate::i18n::tr_static("← Назад"))
+                        .tooltip(crate::i18n::tr_static("Вернуться к списку вопросов"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(error) = this.back_to_list(cx) {
+                                this.error = Some(error.to_string());
+                                cx.notify();
+                            }
+                        })),
+                ),
+            )
             .children(draft.created.as_ref().map(|date| {
                 div()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 12.)))
@@ -375,6 +468,9 @@ impl QuestionsPanel {
                                             .map_or(0, |elapsed| elapsed.as_secs() as i64)
                                     });
                                     draft.answered = None;
+                                }
+                                if let Err(error) = this.save_in_place(cx) {
+                                    this.error = Some(error.to_string());
                                 }
                                 cx.notify();
                             })),
@@ -441,6 +537,9 @@ impl QuestionsPanel {
                             if let Some(draft) = &mut this.draft {
                                 draft.links.remove(index);
                             }
+                            if let Err(error) = this.save_in_place(cx) {
+                                this.error = Some(error.to_string());
+                            }
                             cx.notify();
                         })),
                 );
@@ -457,6 +556,9 @@ impl QuestionsPanel {
                         .label(crate::i18n::tr_static("Готово"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.finish_comment(cx);
+                            if let Err(error) = this.save_in_place(cx) {
+                                this.error = Some(error.to_string());
+                            }
                             cx.notify();
                         })),
                 );
@@ -470,34 +572,7 @@ impl QuestionsPanel {
             }
             body = body.child(item);
         }
-        body.child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("save-study-question")
-                        .small()
-                        .primary()
-                        .label(crate::i18n::tr_static("Сохранить"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(error) = this.save(cx) {
-                                this.error = Some(error.to_string());
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("cancel-study-question")
-                        .small()
-                        .ghost()
-                        .label(crate::i18n::tr_static("Отмена"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.draft = None;
-                            this.error = None;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .into_any_element()
+        body.into_any_element()
     }
 }
 

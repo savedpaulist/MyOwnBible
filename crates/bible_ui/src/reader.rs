@@ -2285,7 +2285,9 @@ impl ReaderPanel {
             )
             .child(
                 v_flex()
-                    .w(px(680.))
+                    .w_full()
+                    .max_w(px(680.))
+                    .mx_3()
                     .max_h(px(560.))
                     .rounded_lg()
                     .border_1()
@@ -2777,16 +2779,13 @@ impl ReaderPanel {
     }
 
     fn render_book_grid(&self, books: Vec<BookEntry>, cx: &mut Context<Self>) -> AnyElement {
-        crate::verse_picker::grid(
-            10,
-            books.into_iter().map(|book| {
-                crate::verse_picker::book_cell(&book, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.navigator_pick_book(book.clone(), cx);
-                    }))
-                    .into_any_element()
-            }),
-        )
+        crate::verse_picker::responsive_grid(books.into_iter().map(|book| {
+            crate::verse_picker::responsive_book_cell(&book, cx)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.navigator_pick_book(book.clone(), cx);
+                }))
+                .into_any_element()
+        }))
     }
 
     fn render_chapter_stage(&self, cx: &mut Context<Self>) -> AnyElement {
