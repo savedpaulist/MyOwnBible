@@ -3015,6 +3015,16 @@ impl TextSelection {
         }
     }
 
+    /// Returns selected text together with logical copy groups. Consumers that
+    /// attach domain identifiers to `copy_group` can use it for actions on a
+    /// whole selection, without parsing visible text.
+    pub fn selected_copy(window: &mut Window, cx: &mut App) -> TextSelectionCopy {
+        let Some(state) = live_text_selection_state(window, cx) else {
+            return TextSelectionCopy::default();
+        };
+        resolve_copy_items(state.read(cx).copy_items(cx), cx)
+    }
+
     /// Returns whether the window has a geometry selection or any participant
     /// has an active participant-local selection such as select-all.
     pub fn has_selection(window: &mut Window, cx: &mut App) -> bool {

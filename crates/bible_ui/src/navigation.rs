@@ -20,7 +20,9 @@ gpui_kit::actions!(
         NavigateForward,
         OpenVerseJump,
         OpenCommandPalette,
-        NewReadingTab
+        NewReadingTab,
+        IncreaseInterfaceScale,
+        DecreaseInterfaceScale
     ]
 );
 
@@ -53,6 +55,8 @@ pub struct OpenModule {
 pub struct OpenCommentary {
     pub module: ModuleId,
     pub reference: bible_domain::ids::VerseRef,
+    /// Terms from the search request, highlighted in the opened commentary.
+    pub highlight_terms: Vec<String>,
 }
 
 /// Клик по слову в тексте: карточка собрана в shell, показывает
@@ -456,7 +460,24 @@ pub fn request_open_commentary(
     module: ModuleId,
     reference: bible_domain::ids::VerseRef,
 ) {
-    bus(cx).update(cx, |_, cx| cx.emit(OpenCommentary { module, reference }));
+    request_open_commentary_with_highlight(cx, module, reference, Vec::new());
+}
+
+/// Open a commentary tab from search and preserve the terms for in-document
+/// highlighting. Ordinary links deliberately use the empty-term wrapper above.
+pub fn request_open_commentary_with_highlight(
+    cx: &mut App,
+    module: ModuleId,
+    reference: bible_domain::ids::VerseRef,
+    highlight_terms: Vec<String>,
+) {
+    bus(cx).update(cx, |_, cx| {
+        cx.emit(OpenCommentary {
+            module,
+            reference,
+            highlight_terms,
+        })
+    });
 }
 
 /// Опубликовать запрос на открытие конкретной статьи словаря.

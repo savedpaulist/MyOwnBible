@@ -10,7 +10,7 @@
 //! Своя схема, свои миграции: индекс — производная данных модулей,
 //! при несовпадении версии схемы перестраивается целиком.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,9 +27,8 @@ use bible_domain::verse;
 use crate::db::ReadOnlyDb;
 
 /// Версия схемы индекса. Несовпадение — полный сброс (индекс восстановим).
-// v4: parser-aware rebuild after joined BHSEK+ segments stopped indexing
-// grammatical pseudo numbers H9001–H9009 as lexical Strong's entries.
-const SCHEMA_VERSION: i64 = 4;
+// v5: add a normalized term vocabulary for typo-tolerant fallback search.
+const SCHEMA_VERSION: i64 = 5;
 
 /// Граница Ветхого/Нового завета в нумерации MyBible — единый источник
 /// в домене (bible_domain::ids), здесь реэкспорт для удобства.
@@ -289,6 +288,36 @@ impl SearchIndex {
             db.search_commentary_module(&meta.id, query, usize::MAX)
         })
     }
+
+    /// Best vocabulary terms for a misspelled Bible-search word.
+    pub fn fuzzy_bible_terms(
+        &self,
+        meta: &ModuleMeta,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.search_ready(meta, |db| db.fuzzy_terms("verse", query, limit))
+    }
+
+    /// Best vocabulary terms for a misspelled dictionary-search word.
+    pub fn fuzzy_dictionary_terms(
+        &self,
+        meta: &ModuleMeta,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.search_ready(meta, |db| db.fuzzy_terms("dictionary", query, limit))
+    }
+
+    /// Best vocabulary terms for a misspelled commentary-search word.
+    pub fn fuzzy_commentary_terms(
+        &self,
+        meta: &ModuleMeta,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.search_ready(meta, |db| db.fuzzy_terms("commentary", query, limit))
+    }
 }
 
 struct IndexDb {
@@ -325,6 +354,7 @@ impl IndexDb {
             connection.exec("DROP TABLE IF EXISTS verses_fts")?()?;
             connection.exec("DROP TABLE IF EXISTS dictionary_fts")?()?;
             connection.exec("DROP TABLE IF EXISTS commentary_fts")?()?;
+            connection.exec("DROP TABLE IF EXISTS search_terms")?()?;
             connection.exec("DROP TABLE IF EXISTS aux_index_meta")?()?;
             connection.exec("DELETE FROM index_meta")?()?;
         }
@@ -352,6 +382,11 @@ impl IndexDb {
             "CREATE TABLE IF NOT EXISTS aux_index_meta(\
                 module_id TEXT NOT NULL, kind TEXT NOT NULL, mtime INTEGER NOT NULL, \
                 built_at INTEGER NOT NULL, PRIMARY KEY(module_id, kind)) STRICT",
+        )?()?;
+        connection.exec(
+            "CREATE TABLE IF NOT EXISTS search_terms(\
+                kind TEXT NOT NULL, term TEXT NOT NULL, PRIMARY KEY(kind, term)\
+            ) STRICT",
         )?()?;
         Ok(Self {
             inner: Mutex::new(connection),
@@ -395,6 +430,7 @@ impl IndexDb {
             connection.exec_bound("DELETE FROM verses_fts WHERE module_id = ?")?(
                 module_id.as_str(),
             )?;
+            let mut terms = HashSet::new();
             let mut insert = connection.exec_bound::<(&str, i64, i64, i64, &str)>(
                 "INSERT INTO verses_fts(module_id, book, chapter, verse, text) \
                  VALUES (?, ?, ?, ?, ?)",
@@ -404,6 +440,7 @@ impl IndexDb {
             for (book, chapter, verse_no, raw) in &verses {
                 let clean = verse::parse_verse_full(raw, false, false, false);
                 let text = index_text(&clean, meta.strong_prefix.as_deref(), *book);
+                collect_search_terms(&text, &mut terms);
                 insert((
                     module_id.as_str(),
                     *book,
@@ -418,6 +455,7 @@ impl IndexDb {
                 }
             }
             progress(indexed, total);
+            replace_search_terms(&connection, "verse", terms)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs() as i64)
@@ -482,13 +520,20 @@ impl IndexDb {
                 "INSERT INTO dictionary_fts(module_id, topic, lexeme, definition_text) \
                  VALUES (?, ?, ?, ?)",
             )?;
+            let mut terms = HashSet::new();
             for (topic, lexeme, definition) in &rows {
                 let plain =
                     article_search_text(definition.as_deref().unwrap_or_default(), &meta.id);
                 let lexeme = lexeme.as_deref().filter(|value| !value.trim().is_empty());
+                collect_search_terms(topic, &mut terms);
+                if let Some(lexeme) = lexeme {
+                    collect_search_terms(lexeme, &mut terms);
+                }
+                collect_search_terms(&plain, &mut terms);
                 insert((module_id.as_str(), topic.as_str(), lexeme, plain.as_str()))?;
                 indexed += 1;
             }
+            replace_search_terms(&connection, "dictionary", terms)?;
             record_aux_index(&connection, &module_id, "dictionary", mtime)?;
             Ok(())
         })?;
@@ -527,11 +572,13 @@ impl IndexDb {
                     module_id, book, chapter_from, verse_from, chapter_to, verse_to, text\
                  ) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )?;
+            let mut terms = HashSet::new();
             for (book, chapter_from, verse_from, chapter_to, verse_to, raw) in &rows {
                 let text = article_search_text(raw.as_deref().unwrap_or_default(), &meta.id);
                 if text.trim().is_empty() {
                     continue;
                 }
+                collect_search_terms(&text, &mut terms);
                 insert((
                     module_id.as_str(),
                     *book,
@@ -543,6 +590,7 @@ impl IndexDb {
                 ))?;
                 indexed += 1;
             }
+            replace_search_terms(&connection, "commentary", terms)?;
             record_aux_index(&connection, &module_id, "commentary", mtime)?;
             Ok(())
         })?;
@@ -625,6 +673,7 @@ impl IndexDb {
             connection.exec_bound("DELETE FROM commentary_fts WHERE module_id = ?")?(
                 module.0.as_str(),
             )?;
+            connection.exec("DELETE FROM search_terms")?()?;
             connection.exec_bound("DELETE FROM aux_index_meta WHERE module_id = ?")?(
                 module.0.as_str(),
             )?;
@@ -682,6 +731,43 @@ impl IndexDb {
             })
             .collect())
     }
+
+    fn fuzzy_terms(&self, kind: &str, query: &str, limit: usize) -> Result<Vec<String>> {
+        let connection = self.inner.lock();
+        let terms = connection.select_bound::<&str, String>(
+            "SELECT term FROM search_terms WHERE kind = ?",
+        )?(kind)?;
+        let ranked = fuzzy_search::rank(query, &terms);
+        Ok(ranked
+            .into_iter()
+            .take(limit)
+            .map(|matched| terms[matched.index].clone())
+            .collect())
+    }
+}
+
+fn collect_search_terms(text: &str, terms: &mut HashSet<String>) {
+    let normalized = bible_domain::normalize::normalize(text);
+    for term in normalized.split(|ch: char| !ch.is_alphanumeric()) {
+        if term.chars().count() >= 3 {
+            terms.insert(term.to_string());
+        }
+    }
+}
+
+fn replace_search_terms(
+    connection: &Connection,
+    kind: &str,
+    terms: HashSet<String>,
+) -> Result<()> {
+    connection.exec_bound("DELETE FROM search_terms WHERE kind = ?")?(kind)?;
+    let mut insert = connection.exec_bound::<(&str, &str)>(
+        "INSERT INTO search_terms(kind, term) VALUES (?, ?)",
+    )?;
+    for term in terms {
+        insert((kind, term.as_str()))?;
+    }
+    Ok(())
 }
 
 fn record_aux_index(
@@ -893,6 +979,18 @@ mod tests {
         let hits = index.search("G1325", None, None, 100).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].verse, 16);
+    }
+
+    #[test]
+    fn vocabulary_finds_a_misspelled_term() {
+        let index = IndexDb::in_memory().unwrap();
+        let db = fixture_db();
+        index
+            .rebuild_module(&module_meta("TST"), &db, 100, |_, _| {})
+            .unwrap();
+
+        let terms = index.fuzzy_terms("verse", "возлюбтл", 3).unwrap();
+        assert_eq!(terms.first(), Some(&"возлюбил".to_string()));
     }
 
     #[test]

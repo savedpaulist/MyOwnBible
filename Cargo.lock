@@ -627,6 +627,7 @@ dependencies = [
  "anyhow",
  "bible_domain",
  "env_logger",
+ "fuzzy_search",
  "gpui-kit",
  "log",
  "serde",
@@ -1969,6 +1970,10 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "fuzzy_search"
+version = "0.1.0"
 
 [[package]]
 name = "generic-array"
@@ -3964,6 +3969,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bible_domain",
+ "fuzzy_search",
  "log",
  "parking_lot",
  "sha2 0.11.1",
@@ -4080,6 +4086,7 @@ dependencies = [
  "anyhow",
  "bible_domain",
  "blake3",
+ "fuzzy_search",
  "log",
  "notify",
  "parking_lot",

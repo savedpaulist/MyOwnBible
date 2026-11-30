@@ -16,6 +16,7 @@ pub(crate) fn color(
     morph: &str,
     overrides: &BTreeMap<String, String>,
     background: Hsla,
+    contrast: f32,
 ) -> Option<Hsla> {
     let category = category(morph)?;
     let seed = overrides
@@ -28,10 +29,25 @@ pub(crate) fn color(
     // deliberately follow the same rule: they remain recognisable but never
     // become a visual hole in a calm theme.
     Some(ensure_contrast(
-        harmonise_with_background(seed, background),
+        adjust_contrast(harmonise_with_background(seed, background), background, contrast),
         background,
         MIN_TEXT_CONTRAST,
     ))
+}
+
+/// Applies the reader's morphology intensity control.  It deliberately
+/// changes both saturation and lightness, while the final contrast pass still
+/// keeps every label legible on the active theme.
+fn adjust_contrast(mut foreground: Hsla, background: Hsla, contrast: f32) -> Hsla {
+    let contrast = if contrast.is_finite() {
+        contrast.clamp(0.6, 1.4)
+    } else {
+        1.0
+    };
+    foreground.s = (foreground.s * contrast).min(1.0);
+    let direction = if background.l < 0.5 { 1.0 } else { -1.0 };
+    foreground.l = (foreground.l + direction * (contrast - 1.0) * 0.12).clamp(0.04, 0.96);
+    foreground
 }
 
 /// Common visual grammar for the Greek and Hebrew code tables.
@@ -206,7 +222,7 @@ mod tests {
                 "art",
                 "prde.ms",
             ] {
-                let foreground = color(morph, &overrides, background).unwrap();
+                let foreground = color(morph, &overrides, background, 1.0).unwrap();
                 assert!(
                     contrast_ratio(foreground, background) >= MIN_TEXT_CONTRAST,
                     "{morph} has insufficient contrast on {background:?}"
@@ -220,7 +236,7 @@ mod tests {
         let mut overrides = BTreeMap::new();
         overrides.insert("conjunction".to_string(), "#FFFFFF".to_string());
         let white = hsla(0.0, 0.0, 1.0, 1.0);
-        let corrected = color("CONJ", &overrides, white).unwrap();
+        let corrected = color("CONJ", &overrides, white, 1.0).unwrap();
         assert!(contrast_ratio(corrected, white) >= MIN_TEXT_CONTRAST);
         assert!(corrected.l < 0.5);
     }
@@ -240,5 +256,17 @@ mod tests {
                 neutral_dark
             ) >= MIN_TEXT_CONTRAST
         );
+    }
+
+    #[test]
+    fn contrast_control_changes_saturation_and_preserves_readability() {
+        let background = hsla(0.58, 0.10, 0.14, 1.0);
+        let base = harmonise_with_background(category_seed("verb"), background);
+        let muted = adjust_contrast(base, background, 0.6);
+        let vivid = adjust_contrast(base, background, 1.4);
+        assert!(muted.s < vivid.s);
+        assert!(muted.l < vivid.l);
+        assert!(contrast_ratio(ensure_contrast(muted, background, MIN_TEXT_CONTRAST), background) >= MIN_TEXT_CONTRAST);
+        assert!(contrast_ratio(ensure_contrast(vivid, background, MIN_TEXT_CONTRAST), background) >= MIN_TEXT_CONTRAST);
     }
 }

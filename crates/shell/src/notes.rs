@@ -464,7 +464,19 @@ pub fn create_untitled_note(handle: &NotesHandle) -> Result<NoteDocument> {
 pub fn search_notes(handle: &NotesHandle, input: &str) -> Result<Vec<NoteSearchHit>> {
     let query = bible_domain::search::parse_query(input)
         .ok_or_else(|| anyhow::anyhow!("пустой поисковый запрос"))?;
-    handle.0.store().search_notes_fts(&query.match_expr, 100)
+    let hits = handle.0.store().search_notes_fts(&query.match_expr, 100)?;
+    if !hits.is_empty() || !is_simple_fuzzy_note_query(input) {
+        return Ok(hits);
+    }
+    let word = bible_domain::normalize::normalize(query.highlight_terms.first().unwrap());
+    handle.0.store().search_notes_fuzzy(&word, 100)
+}
+
+fn is_simple_fuzzy_note_query(input: &str) -> bool {
+    !input.contains(['"', '(', ')', '*'])
+        && input.split_whitespace().count() == 1
+        && !matches!(input.trim(), "OR" | "NOT" | "AND")
+        && !input.trim_start().starts_with('-')
 }
 
 /// Сценарий «обратные ссылки заметки»: кто ссылается на неё.

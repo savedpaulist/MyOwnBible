@@ -352,6 +352,38 @@ impl NotesStore {
             .collect())
     }
 
+    /// Search note title and body with a typo-tolerant matcher after a normal
+    /// FTS query returned no hits. This path is intentionally bounded and is
+    /// not a replacement for FTS ranking.
+    pub fn search_notes_fuzzy(&self, query: &str, limit: usize) -> Result<Vec<NoteSearchHit>> {
+        let connection = self.inner.lock();
+        let rows = connection.select::<(i64, String, String, String)>(
+            "SELECT n.id, n.relpath, n.title, note_fts.body \
+             FROM note_fts \
+               JOIN note_fts_map m ON m.fts_rowid = note_fts.rowid \
+               JOIN note n ON n.id = m.note_id",
+        )?()?;
+        let candidates: Vec<_> = rows
+            .iter()
+            .map(|(_, _, title, body)| {
+                bible_domain::normalize::normalize(&format!("{title} {body}"))
+            })
+            .collect();
+        Ok(fuzzy_search::rank(query, &candidates)
+            .into_iter()
+            .take(limit)
+            .map(|matched| {
+                let (id, relpath, title, body) = &rows[matched.index];
+                NoteSearchHit {
+                    id: *id,
+                    relpath: relpath.clone(),
+                    title: title.clone(),
+                    snippet: body.chars().take(160).collect(),
+                }
+            })
+            .collect())
+    }
+
     /// Find every note with the supplied tag (inline `#tag` or frontmatter
     /// `tags: [tag]`).
     pub fn notes_with_tag(&self, tag: &str, limit: usize) -> Result<Vec<NoteSearchHit>> {
@@ -985,6 +1017,16 @@ mod tests {
         let signature = signature.expect("signature present");
         assert_eq!(signature.mtime, 1_700_000_000);
         assert_eq!(signature.blake3, "deadbeef");
+    }
+
+    #[test]
+    fn fuzzy_note_search_recovers_a_typo_in_the_title() {
+        let store = open_in_memory().unwrap();
+        store.replace_note_record(&sample_record()).unwrap();
+
+        let hits = store.search_notes_fuzzy("faoth", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Faith");
     }
 
     #[test]

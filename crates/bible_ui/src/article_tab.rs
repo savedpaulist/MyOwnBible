@@ -100,6 +100,8 @@ pub struct ArticleTab {
     html: String,
     commentary_rows: Arc<Vec<CommentaryArticleRow>>,
     commentary_list: ListState,
+    /// Search terms to mark in the currently opened commentary result.
+    highlight_terms: Vec<String>,
     error: Option<String>,
     _settings_subscription: Subscription,
 }
@@ -124,6 +126,7 @@ impl ArticleTab {
         cx: &mut Context<Self>,
         module: ModuleId,
         reference: VerseRef,
+        highlight_terms: Vec<String>,
     ) -> Self {
         let mut this = Self::new(cx, ArticleKind::Commentary, module);
         this.book = reference.book;
@@ -132,6 +135,7 @@ impl ArticleTab {
             reference.verse,
             reference.end_verse.unwrap_or(reference.verse),
         ));
+        this.highlight_terms = article::search_highlight_terms(&highlight_terms);
         this.reload(cx);
         this
     }
@@ -171,6 +175,7 @@ impl ArticleTab {
             html: String::new(),
             commentary_rows: Arc::new(Vec::new()),
             commentary_list: ListState::new(0, ListAlignment::Top, px(120.)),
+            highlight_terms: Vec::new(),
             error: None,
             _settings_subscription: settings_subscription,
         }
@@ -230,12 +235,22 @@ impl ArticleTab {
     }
 
     pub fn scroll_commentary_to(&mut self, reference: VerseRef, cx: &mut Context<Self>) {
+        self.scroll_commentary_to_with_highlight(reference, Vec::new(), cx);
+    }
+
+    pub fn scroll_commentary_to_with_highlight(
+        &mut self,
+        reference: VerseRef,
+        highlight_terms: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.book = reference.book;
         self.chapter = reference.chapter;
         self.verse_range = (reference.verse > 0).then_some((
             reference.verse,
             reference.end_verse.unwrap_or(reference.verse),
         ));
+        self.highlight_terms = article::search_highlight_terms(&highlight_terms);
         self.scroll_commentary_list(reference);
         cx.notify();
     }
@@ -413,6 +428,7 @@ impl Render for ArticleTab {
             ArticleKind::Commentary => {
                 let rows = self.commentary_rows.clone();
                 let module = self.module.clone();
+                let highlight_terms = self.highlight_terms.clone();
                 let document = list(self.commentary_list.clone(), move |index, _, cx| {
                     let Some(row) = rows.get(index) else {
                         return div().into_any_element();
@@ -425,6 +441,7 @@ impl Render for ArticleTab {
                             ))
                         })
                         .clone();
+                    let html = article::highlight_search_html(&html, &highlight_terms);
                     v_flex()
                         .id(("commentary-document-row", index))
                         .w_full()

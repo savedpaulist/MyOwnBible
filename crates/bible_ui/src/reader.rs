@@ -48,17 +48,21 @@ use crate::annotations as palette;
 use crate::navigation::{self, OpenBook, WordPanelVisibilityChanged};
 use crate::services::app_services;
 use crate::text::strip_markup;
+use crate::verse_formatting::format_verse;
 
 /// Граница Ветхого/Нового завета в нумерации MyBible (как в форке).
 const OLD_TESTAMENT_BOUNDARY: i64 = 470;
-const BIBLE_COPY_GROUP_PREFIX: u64 = 0x4249_424C_4500_0000;
+// Reserve only the high 32 bits for the magic value. Chapters occupy bits
+// 16..31, so the former prefix's `0x4500` leaked into decoded chapters
+// (e.g. `17` became `17681`).
+const BIBLE_COPY_GROUP_PREFIX: u64 = 0x4249_424C_0000_0000;
 
 fn bible_copy_group(chapter: u16, verse: u16) -> u64 {
     BIBLE_COPY_GROUP_PREFIX | (u64::from(chapter) << 16) | u64::from(verse)
 }
 
 fn decode_bible_copy_group(group: u64) -> Option<(u16, u16)> {
-    ((group & 0xFFFF_FFFF_FF00_0000) == BIBLE_COPY_GROUP_PREFIX)
+    ((group & 0xFFFF_FFFF_0000_0000) == BIBLE_COPY_GROUP_PREFIX)
         .then_some((((group >> 16) & 0xFFFF) as u16, (group & 0xFFFF) as u16))
 }
 
@@ -74,9 +78,44 @@ pub(crate) fn format_bible_selection(copy: TextSelectionCopy, cx: &App) -> Strin
     let Some(location) = app_services(cx).current_location.lock().clone() else {
         return copy.text;
     };
+    // TextSelectionCopy exposes grouped selected text but not the offsets in
+    // each verse. Compare every group with its plain source verse instead.
+    // This also naturally handles a selection spanning several verses.
+    let selected_parts = copy.text.split('\n').collect::<Vec<_>>();
+    let display_text = if selected_parts.len() == refs.len() {
+        selected_parts
+            .iter()
+            .zip(&refs)
+            .map(|(selected, (chapter, verse))| {
+                let full = app_services(cx)
+                    .registry
+                    .verse_range(
+                        &location.module,
+                        &VerseRef::single(location.book, *chapter, *verse),
+                    )
+                    .map(|raw| crate::verse_preview::plain_text(&raw))
+                    .unwrap_or_default();
+                if full.is_empty() || selected.trim().is_empty() || selected.trim() == full.trim() {
+                    (*selected).to_string()
+                } else {
+                    let left_cut = !full.trim_start().starts_with(selected.trim_start());
+                    let right_cut = !full.trim_end().ends_with(selected.trim_end());
+                    format!("{}{}{}", if left_cut { "..." } else { "" }, selected, if right_cut { "..." } else { "" })
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        copy.text.clone()
+    };
     let settings = app_services(cx).settings.read();
+    let display_text = if settings.copy_bible_quote_text {
+        format!("«{display_text}»")
+    } else {
+        display_text
+    };
     if !settings.copy_bible_include_reference {
-        return copy.text;
+        return display_text;
     }
     let (first_chapter, first_verse) = refs[0];
     let (last_chapter, last_verse) = refs[refs.len() - 1];
@@ -89,8 +128,8 @@ pub(crate) fn format_bible_selection(copy: TextSelectionCopy, cx: &App) -> Strin
     };
     let reference = format!("{} {range} · {}", location.book_short, location.module);
     match settings.copy_reference_position {
-        shell::settings::CopyReferencePosition::Start => format!("{reference}\n{}", copy.text),
-        shell::settings::CopyReferencePosition::End => format!("{}\n{reference}", copy.text),
+        shell::settings::CopyReferencePosition::Start => format!("{reference}\n{display_text}"),
+        shell::settings::CopyReferencePosition::End => format!("{display_text}\n{reference}"),
     }
 }
 
@@ -116,9 +155,12 @@ fn bible_copy_text(
     verse_to: Option<u16>,
 ) -> String {
     let settings = app_services(cx).settings.read();
-    if !settings.copy_bible_include_reference {
-        return text.to_string();
-    }
+    let text = if settings.copy_bible_quote_text {
+        format!("«{text}»")
+    } else {
+        text.to_string()
+    };
+    if !settings.copy_bible_include_reference { return text; }
     let range = verse_to
         .filter(|end| *end != verse_from)
         .map_or_else(String::new, |end| format!("-{end}"));
@@ -162,6 +204,19 @@ impl SelectItem for TranslationOption {
         &self.id
     }
 
+    fn matches(&self, query: &str) -> bool {
+        let query = bible_domain::normalize::normalize(query);
+        if query.is_empty() {
+            return true;
+        }
+        let text = format!(
+            "{} {}",
+            self.id,
+            self.description.as_deref().unwrap_or_default(),
+        );
+        fuzzy_search::matches(&query, &bible_domain::normalize::normalize(&text))
+    }
+
     /// В выпадающем списке — короткое имя и полное описание из info.
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut row = h_flex()
@@ -199,13 +254,14 @@ struct Navigator {
     picked_chapter: Option<u16>,
     chapter_count: u16,
     verse_count: u16,
+    reference_input: Entity<InputState>,
 }
 
 /// Состояние модального пикера тегов стиха (этап 21, перенос
 /// tag_verse_picker форка): чипы-тоглы, фильтр/создание, цвет нового.
 struct TagPicker {
-    /// Стих, на который ставятся теги (модуль-независимая ссылка).
-    reference: VerseRef,
+    /// One or several consecutive canonical verses.
+    references: Vec<VerseRef>,
     tags: Vec<Tag>,
     /// Теги, которые стоят на стихе прямо сейчас.
     selected: HashSet<i64>,
@@ -213,6 +269,43 @@ struct TagPicker {
     /// Цвет создаваемого тега (имя из палитры).
     new_color: Entity<ColorPickerState>,
     error: Option<String>,
+}
+
+/// Position of the optional VIM-like block cursor in the reader.
+#[derive(Clone)]
+struct ReadingCursor {
+    module: ModuleId,
+    book: BookNumber,
+    chapter: u16,
+    verse: u16,
+    word_index: u32,
+}
+
+impl ReadingCursor {
+    fn from_description(description: &shell::WordDescription) -> Self {
+        Self {
+            module: description.module.clone(),
+            book: description.book,
+            chapter: description.chapter,
+            verse: description.verse,
+            word_index: description.token.word_index_in_verse,
+        }
+    }
+
+    fn matches(
+        &self,
+        module: &Option<ModuleId>,
+        book: Option<BookNumber>,
+        chapter: u16,
+        verse: u16,
+        word_index: u32,
+    ) -> bool {
+        module.as_ref() == Some(&self.module)
+            && book == Some(self.book)
+            && self.chapter == chapter
+            && self.verse == verse
+            && self.word_index == word_index
+    }
 }
 
 /// Состояние модального пикера «стих → цепочка» (этап 23, упрощение
@@ -280,6 +373,8 @@ pub struct ReaderPanel {
     /// (условие из форка: hover — только когда панель закрыта).
     word_panel_visible: bool,
     word_preview: Option<(Point<Pixels>, shell::services::WordDescription)>,
+    /// Last clicked word, rendered as an optional block cursor.
+    reading_cursor: Option<ReadingCursor>,
     /// Модуль комментариев для надстрочных маркеров (из BookViewModel).
     /// Аннотации открытой книги: свои — оформление, чужие — индикатор
     /// (этап 6, architecture.md §3.6).
@@ -291,6 +386,8 @@ pub struct ReaderPanel {
     /// Теги стихов книги: (глава, стих) -> теги (цветные точки в строке,
     /// этап 21). Модуль-независимы, как цепочки.
     tag_marks: Rc<BTreeMap<(u16, u16), Vec<Tag>>>,
+    /// Personal parallel references are module-independent, like tags.
+    cross_ref_marks: Rc<std::collections::BTreeSet<(u16, u16)>>,
     /// Открытый пикер тегов (модалка поверх списка стихов).
     tag_picker: Option<TagPicker>,
     /// Открытый пикер «стих → цепочка» (модалка, этап 23).
@@ -437,6 +534,29 @@ impl ReaderPanel {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &navigation::bus(cx),
+            window,
+            |this, _, event: &navigation::WordSelected, _, cx| {
+                if this.active
+                    && this.module.as_ref() == Some(&event.description.module)
+                    && this.book == Some(event.description.book)
+                {
+                    this.reading_cursor = Some(ReadingCursor::from_description(&event.description));
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &navigation::bus(cx),
+            window,
+            |this, _, _: &navigation::WordCleared, _, cx| {
+                if this.reading_cursor.take().is_some() {
+                    cx.notify();
+                }
+            },
+        ));
+
         // Аннотации изменились (контекстное меню стиха, панель «Контекст») —
         // перечитываем оформление открытой книги.
         subscriptions.push(cx.subscribe_in(
@@ -444,6 +564,7 @@ impl ReaderPanel {
             window,
             |this, _, _: &navigation::AnnotationsChanged, _, cx| {
                 this.reload_annotations(cx);
+                this.reload_cross_ref_marks(cx);
             },
         ));
 
@@ -554,9 +675,11 @@ impl ReaderPanel {
             navigator: None,
             word_panel_visible: navigation::word_panel_visible(cx),
             word_preview: None,
+            reading_cursor: None,
             annotations: Rc::new(shell::BookAnnotations::default()),
             chain_marks: Rc::new(HashMap::new()),
             tag_marks: Rc::new(BTreeMap::new()),
+            cross_ref_marks: Rc::default(),
             tag_picker: None,
             chain_picker: None,
             _subscriptions: subscriptions,
@@ -752,6 +875,24 @@ impl ReaderPanel {
         self.position = (chapter.unwrap_or(1), verse.unwrap_or(1));
         self.error = None;
         self.word_preview = None;
+        // A cursor should be visible as soon as a passage is opened, before
+        // the user has clicked a word. Prefer the requested verse and fall
+        // back to the first verse with a word.
+        self.reading_cursor = model
+            .items
+            .iter()
+            .find(|item| item.chapter == self.position.0 && item.verse == self.position.1)
+            .into_iter()
+            .chain(model.items.iter())
+            .find_map(|item| {
+                item.clean.tokens.first().map(|token| ReadingCursor {
+                    module: model.module.clone(),
+                    book: model.book,
+                    chapter: item.chapter,
+                    verse: item.verse,
+                    word_index: token.word_index_in_verse,
+                })
+            });
         let chapters = chapter_rows.iter().map(|(chapter, _)| *chapter).collect();
         self.chapter_rows = chapter_rows;
         self.rows = Rc::new(rows);
@@ -766,6 +907,7 @@ impl ReaderPanel {
             &chapters,
         ));
         self.tag_marks = Rc::new(shell::tags::book_tag_marks(app_services(cx), model.book));
+        self.cross_ref_marks = Rc::new(shell::user_cross_ref_marks(app_services(cx), model.book));
         self.sync_module_select(window, cx);
         self.publish_location(cx);
 
@@ -821,6 +963,12 @@ impl ReaderPanel {
         cx.notify();
     }
 
+    fn reload_cross_ref_marks(&mut self, cx: &mut Context<Self>) {
+        let Some(book) = self.book else { return };
+        self.cross_ref_marks = Rc::new(shell::user_cross_ref_marks(app_services(cx), book));
+        cx.notify();
+    }
+
     /// Каноническая ссылка на стих у верхней кромки списка (для пикера
     /// тегов из Status bar).
     fn current_reference(&self) -> Option<VerseRef> {
@@ -854,11 +1002,20 @@ impl ReaderPanel {
         let color = palette::base(bible_domain::tags::DEFAULT_COLOR, cx);
         let new_color = cx.new(|cx| ColorPickerState::new(window, cx).default_value(color));
         let services = app_services(cx);
+        let references = (reference.verse..=reference.end_verse.unwrap_or(reference.verse))
+            .map(|verse| VerseRef::single(reference.book, reference.chapter, verse))
+            .collect::<Vec<_>>();
         self.tag_picker = Some(TagPicker {
-            reference,
+            references: references.clone(),
             tags: shell::tags::list_tags(services),
-            selected: shell::tags::tags_of_verse(services, &reference)
+            // A checked tag means it is applied to every selected verse.
+            selected: shell::tags::tags_of_verse(services, &references[0])
                 .into_iter()
+                .filter(|tag| references.iter().all(|reference| {
+                    shell::tags::tags_of_verse(services, reference)
+                        .iter()
+                        .any(|candidate| candidate.id == tag.id)
+                }))
                 .map(|tag| tag.id)
                 .collect(),
             filter_input,
@@ -879,8 +1036,11 @@ impl ReaderPanel {
         let Some(picker) = &mut self.tag_picker else {
             return;
         };
-        match shell::tags::toggle_verse_tag(app_services(cx), tag_id, &picker.reference) {
-            Ok(now_selected) => {
+        let now_selected = !picker.selected.contains(&tag_id);
+        match shell::tags::set_tag_for_verses(
+            app_services(cx), tag_id, &picker.references, now_selected,
+        ) {
+            Ok(()) => {
                 if now_selected {
                     picker.selected.insert(tag_id);
                 } else {
@@ -913,11 +1073,11 @@ impl ReaderPanel {
             .value()
             .map(palette::to_hex)
             .unwrap_or_else(|| bible_domain::tags::DEFAULT_COLOR.to_owned());
-        let reference = picker.reference;
+        let references = picker.references.clone();
         let services = app_services(cx);
         match shell::tags::create_tag(services, &name, &new_color) {
-            Ok(tag) => match shell::tags::toggle_verse_tag(services, tag.id, &reference) {
-                Ok(_) => {
+            Ok(tag) => match shell::tags::set_tag_for_verses(services, tag.id, &references, true) {
+                Ok(()) => {
                     picker.selected.insert(tag.id);
                     picker.error = None;
                     picker.tags = shell::tags::list_tags(services);
@@ -1136,7 +1296,7 @@ impl ReaderPanel {
 
     // --- Навигатор «книга → глава → стих» ---------------------------------
 
-    fn open_navigator(&mut self, cx: &mut Context<Self>) {
+    fn open_navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(module) = &self.module else {
             return;
         };
@@ -1144,6 +1304,20 @@ impl ReaderPanel {
         if books.is_empty() {
             return;
         }
+        let reference_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                crate::i18n::tr_static("Перейти: Рим 5 7, Rom 4 6, Ρωμ 4 6"),
+            )
+        });
+        self._subscriptions.push(cx.subscribe_in(
+            &reference_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.navigator_jump(window, cx);
+                }
+            },
+        ));
         self.navigator = Some(Navigator {
             stage: NavStage::Book,
             books: Rc::new(books),
@@ -1151,8 +1325,28 @@ impl ReaderPanel {
             picked_chapter: None,
             chapter_count: 0,
             verse_count: 0,
+            reference_input,
         });
         cx.notify();
+    }
+
+    fn navigator_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(navigator) = &self.navigator else { return };
+        let value = navigator.reference_input.read(cx).value().to_string();
+        let Some(target) = shell::navigation::parse_jump(app_services(cx), &value) else {
+            return;
+        };
+        self.navigator = None;
+        self.open_book(
+            &OpenBook {
+                module: target.module,
+                book: target.book,
+                chapter: Some(target.chapter),
+                verse: target.verse,
+            },
+            window,
+            cx,
+        );
     }
 
     fn close_navigator(&mut self, cx: &mut Context<Self>) {
@@ -1247,9 +1441,12 @@ impl ReaderPanel {
         reading_column_width: f32,
         module_is_hebrew: bool,
         word_preview_target: Option<&WeakEntity<Self>>,
+        reading_cursor: Option<&ReadingCursor>,
+        show_reading_cursor: bool,
         annotations: &Rc<shell::BookAnnotations>,
         chain_marks: &Rc<HashMap<u16, HashSet<u16>>>,
         tag_marks: &Rc<BTreeMap<(u16, u16), Vec<Tag>>>,
+        cross_ref_marks: &Rc<std::collections::BTreeSet<(u16, u16)>>,
         cx: &App,
     ) -> AnyElement {
         match row {
@@ -1308,7 +1505,8 @@ impl ReaderPanel {
                         let module = module.clone();
                         let (book_title, book_short) =
                             (book_title.to_string(), book_short.to_string());
-                        move |menu, _, _cx| {
+                        move |menu, window, cx| {
+                            let selected_range = Self::selected_verse_range(window, cx);
                             Self::verse_context_menu(
                                 menu,
                                 tab_id,
@@ -1319,6 +1517,7 @@ impl ReaderPanel {
                                 &book_title,
                                 &book_short,
                                 None,
+                                selected_range,
                             )
                         }
                     });
@@ -1364,6 +1563,8 @@ impl ReaderPanel {
                     book_title,
                     book_short,
                     word_preview_target,
+                    reading_cursor,
+                    show_reading_cursor,
                     *has_critical,
                     tag_marks
                         .get(&(chapter, verse))
@@ -1391,6 +1592,13 @@ impl ReaderPanel {
                     // Иконка-ссылка вместо глифа ⛓ (плохо читался, этап 20).
                     markers = markers.child(
                         Icon::new(gpui_kit::assets::IconName::Link)
+                            .xsmall()
+                            .text_color(cx.theme().accent),
+                    );
+                }
+                if cross_ref_marks.contains(&(chapter, verse)) {
+                    markers = markers.child(
+                        Icon::new(gpui_kit::assets::IconName::Link2)
                             .xsmall()
                             .text_color(cx.theme().accent),
                     );
@@ -1445,8 +1653,10 @@ impl ReaderPanel {
                         .ghost()
                         .xsmall()
                         .w_full()
-                        .label(crate::i18n::tr(cx, label))
-                        .icon(IconName::ChevronRight),
+                        // Keep the item typography identical to ordinary
+                        // context-menu entries; the colour palette opens on
+                        // click without a nested-menu chevron.
+                        .label(crate::i18n::tr(cx, label)),
                 )
                 .content(move |_, _, cx| {
                     let mut panel = v_flex().w(px(292.)).gap_2().p_2();
@@ -1551,6 +1761,7 @@ impl ReaderPanel {
         book_title: &str,
         book_short: &str,
         word: Option<bible_domain::verse::VerseToken>,
+        selected_range: Option<VerseRef>,
     ) -> gpui_kit::component::menu::PopupMenu {
         let (Some(module), Some(book)) = (module.clone(), book) else {
             return menu;
@@ -1576,6 +1787,28 @@ impl ReaderPanel {
                 word_index: None,
             },
         ));
+        if let Some(source) = selected_range {
+            let preferred = module.clone();
+            let tag_range = source;
+            menu = menu.item(
+                PopupMenuItem::new(crate::i18n::tr_static("Тег выделенных стихов…"))
+                    .on_click(move |_, _, cx| {
+                        navigation::request_open_tag_picker_for_tab(cx, tag_range, target_tab);
+                    }),
+            ).item(
+                PopupMenuItem::new(crate::i18n::tr_static(
+                    "Добавить параллельное место для выделенных стихов",
+                ))
+                .on_click(move |_, window, cx| {
+                    crate::verse_picker::open_for_personal_cross_ref(
+                        source,
+                        Some(preferred.clone()),
+                        window,
+                        cx,
+                    );
+                }),
+            );
+        }
         // Теги стиха (этап 21): модальный пикер активной вкладки.
         menu = menu.item(
             PopupMenuItem::new(crate::i18n::tr_static("Тег стиха…")).on_click({
@@ -1654,6 +1887,25 @@ impl ReaderPanel {
         menu
     }
 
+    fn selected_verse_range(window: &mut Window, cx: &mut App) -> Option<VerseRef> {
+        let refs = TextSelection::selected_copy(window, cx)
+            .groups
+            .into_iter()
+            .map(decode_bible_copy_group)
+            .collect::<Option<Vec<_>>>()?;
+        let (first_chapter, first_verse) = *refs.first()?;
+        let (last_chapter, last_verse) = *refs.last()?;
+        let book = app_services(cx).current_location.lock().as_ref()?.book;
+        // MyBible ranges are chapter-local. A multi-chapter drag is still a
+        // valid text selection, but cannot be represented as one record.
+        (first_chapter == last_chapter).then(|| VerseRef {
+            book,
+            chapter: first_chapter,
+            verse: first_verse,
+            end_verse: (first_verse != last_verse).then_some(last_verse),
+        })
+    }
+
     /// Текст стиха: самостоятельный SelectableText для слова и отдельный
     /// участок для пробелов/пунктуации. Подчёркивание не захватывает пробел.
     /// Слова — кликабельные
@@ -1673,6 +1925,8 @@ impl ReaderPanel {
         book_title: &str,
         book_short: &str,
         word_preview_target: Option<&WeakEntity<Self>>,
+        reading_cursor: Option<&ReadingCursor>,
+        show_reading_cursor: bool,
         has_critical: bool,
         tags: &[Tag],
         marks: Option<&shell::VerseMarks>,
@@ -1681,17 +1935,31 @@ impl ReaderPanel {
         // Бюджет участков на стих — для уникальных id и document_order.
         const CHUNK_BUDGET: usize = 4096;
 
+        // This formatting is display-only. Keep the model itself unchanged so
+        // copying, search and user annotations retain their source offsets.
+        let display = format_verse(clean);
+        let mut display_clean = clean.clone();
+        display_clean.clean_text = display.text;
+        for (token, range) in display_clean.tokens.iter_mut().zip(display.token_ranges) {
+            token.range = range;
+            token.text = display_clean.clean_text[token.range.clone()].to_owned();
+        }
+        let clean = &display_clean;
+
         // MyBible stores Hebrew in logical Unicode order. Verse words are
         // separate GPUI children, so only Hebrew-only text gets RTL child flow.
         // Greek/Russian/Latin and mixed-script text remain in normal LTR flow;
         // the Windows DirectWrite renderer handles the glyph order inside each RTL run.
         let is_hebrew = crate::bidi::is_hebrew_paragraph(&clean.clean_text);
 
-        let morphology_colors = {
+        let (morphology_colors, morphology_contrast) = {
             let settings = app_services(cx).settings.read();
-            (settings.morphology_color_scheme
-                == shell::settings::MorphologyColorScheme::PartsOfSpeech)
-                .then(|| settings.morphology_colors.clone())
+            (
+                (settings.morphology_color_scheme
+                    == shell::settings::MorphologyColorScheme::PartsOfSpeech)
+                    .then(|| settings.morphology_colors.clone()),
+                settings.morphology_color_contrast.clamp(0.6, 1.4),
+            )
         };
         let morphology_background = marks
             .and_then(|marks| marks.highlight.as_deref())
@@ -1756,10 +2024,12 @@ impl ReaderPanel {
                         token.clone(),
                     );
                     let preview = word_preview_target.cloned().filter(|_| has_data);
-                    move |event: &ClickEvent, window, cx| {
-                        if TextSelection::has_selection(window, cx) {
-                            return;
-                        }
+                    move |event: &ClickEvent, _window, cx| {
+                        // ClickEvent is emitted only for a completed tap, not
+                        // for a drag selection.  Do not reject it merely
+                        // because a previous text selection still exists:
+                        // that made the first click after selecting text look
+                        // like it had been lost.
                         let (Some(module), Some(book)) = (&module, book) else {
                             return;
                         };
@@ -1810,6 +2080,7 @@ impl ReaderPanel {
                     let book_short = book_short.to_string();
                     move |menu, window, cx| {
                         let selected_text = TextSelection::selected_text(window, cx);
+                        let selected_range = Self::selected_verse_range(window, cx);
                         let mut menu = menu
                             .item(
                                 PopupMenuItem::new(crate::i18n::tr_static("Копировать слово"))
@@ -1859,7 +2130,32 @@ impl ReaderPanel {
                                         }
                                     }),
                             )
-                            .separator()
+                            ;
+                        if let Some(source) = selected_range {
+                            let module = module.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(crate::i18n::tr_static(
+                                    "Тег выделенных стихов…",
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    navigation::request_open_tag_picker_for_tab(cx, source, tab_id);
+                                }),
+                            );
+                            menu = menu.item(
+                                PopupMenuItem::new(crate::i18n::tr_static(
+                                    "Добавить параллельное место для выделенных стихов",
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    crate::verse_picker::open_for_personal_cross_ref(
+                                        source,
+                                        module.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            );
+                        }
+                        menu = menu.separator()
                             .item(
                                 PopupMenuItem::new(crate::i18n::tr_static(
                                     "Подробнее — панель «Слово»",
@@ -1948,6 +2244,7 @@ impl ReaderPanel {
                             &book_title,
                             &book_short,
                             Some(token.clone()),
+                            None,
                         )
                     }
                 });
@@ -1972,10 +2269,19 @@ impl ReaderPanel {
                 && marks.is_none_or(|marks| marks.text_color.is_none())
                 && let (Some(colors), Some(morph)) = (&morphology_colors, token.morph.as_deref())
                 && let Some(color) =
-                    crate::morphology_colors::color(morph, colors, word_morphology_background)
+                    crate::morphology_colors::color(
+                        morph,
+                        colors,
+                        word_morphology_background,
+                        morphology_contrast,
+                    )
             {
                 word_span = word_span.text_color(color);
             }
+            let has_cursor = show_reading_cursor
+                && reading_cursor.is_some_and(|cursor| {
+                    cursor.matches(module, book, chapter, verse, token.word_index_in_verse)
+                });
             if let Some(marks) = marks {
                 for (word_ix, kind, color) in &marks.words {
                     if *word_ix != token.word_index_in_verse {
@@ -1991,6 +2297,20 @@ impl ReaderPanel {
                             .border_color(palette::underline_fg(color, cx)),
                     };
                 }
+            }
+            if has_cursor {
+                // The caret is an overlay, so it has no effect on the word's
+                // dimensions, wrapping, highlighting, or bottom underline.
+                word_span = word_span.relative().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(2.0))
+                        .rounded_full()
+                        .bg(cx.theme().accent),
+                );
             }
 
             spans.push(word_span.into_any_element());
@@ -2232,7 +2552,7 @@ impl ReaderPanel {
                     .child(self.location_label()),
             )
             .child(Icon::new(gpui_kit::component::IconName::ChevronDown).xsmall())
-            .on_click(cx.listener(|this, _, _, cx| this.open_navigator(cx)));
+            .on_click(cx.listener(|this, _, window, cx| this.open_navigator(window, cx)));
         h_flex()
             .w_full()
             .px_3()
@@ -2307,7 +2627,8 @@ impl ReaderPanel {
         let Some(picker) = &self.tag_picker else {
             return div().into_any_element();
         };
-        let reference = picker.reference;
+        let reference = picker.references[0];
+        let end_verse = picker.references.last().map(|reference| reference.verse);
         let book = if self.book_short.is_empty() {
             &self.book_title
         } else {
@@ -2319,13 +2640,29 @@ impl ReaderPanel {
             .iter()
             .any(|tag| tag.name.eq_ignore_ascii_case(&filter));
         let can_create = !filter.is_empty() && !exact_match;
-        let needle = filter.to_lowercase();
-        let visible: Vec<Tag> = picker
+        let needle = bible_domain::normalize::normalize(&filter);
+        let mut visible: Vec<(u32, Tag)> = picker
             .tags
             .iter()
-            .filter(|tag| needle.is_empty() || tag.name.to_lowercase().contains(&needle))
-            .cloned()
+            .filter_map(|tag| {
+                if needle.is_empty() {
+                    Some((0, tag.clone()))
+                } else {
+                    fuzzy_search::score(
+                        &needle,
+                        &bible_domain::normalize::normalize(&tag.name),
+                    )
+                    .map(|matched| (matched.score, tag.clone()))
+                }
+            })
             .collect();
+        if !needle.is_empty() {
+            visible.sort_by(|(left_score, left), (right_score, right)| {
+                right_score
+                    .cmp(left_score)
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+        }
 
         let swatches = div()
             .w(px(104.))
@@ -2333,7 +2670,7 @@ impl ReaderPanel {
 
         // Чипы тегов: клик — тогл на стихе.
         let mut chips = h_flex().w_full().flex_wrap().gap_1();
-        for tag in visible {
+        for (_, tag) in visible {
             let active = picker.selected.contains(&tag.id);
             let tag_id = tag.id;
             let active_bg = cx.theme().primary;
@@ -2398,8 +2735,12 @@ impl ReaderPanel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(cx.theme().foreground)
                     .child(format!(
-                        "Теги — {book} {}:{}",
-                        reference.chapter, reference.verse
+                        "Теги — {book} {}:{}{}",
+                        reference.chapter,
+                        reference.verse,
+                        end_verse.filter(|end| *end != reference.verse)
+                            .map(|end| format!("–{end}"))
+                            .unwrap_or_default(),
                     )),
             )
             .child(
@@ -2512,17 +2853,33 @@ impl ReaderPanel {
             .iter()
             .any(|chain| chain.title.eq_ignore_ascii_case(&filter));
         let can_create = !filter.is_empty() && !exact_match;
-        let needle = filter.to_lowercase();
-        let visible: Vec<shell::chains::ChainSummary> = picker
+        let needle = bible_domain::normalize::normalize(&filter);
+        let mut visible: Vec<(u32, shell::chains::ChainSummary)> = picker
             .chains
             .iter()
-            .filter(|chain| needle.is_empty() || chain.title.to_lowercase().contains(&needle))
-            .cloned()
+            .filter_map(|chain| {
+                if needle.is_empty() {
+                    Some((0, chain.clone()))
+                } else {
+                    fuzzy_search::score(
+                        &needle,
+                        &bible_domain::normalize::normalize(&chain.title),
+                    )
+                    .map(|matched| (matched.score, chain.clone()))
+                }
+            })
             .collect();
+        if !needle.is_empty() {
+            visible.sort_by(|(left_score, left), (right_score, right)| {
+                right_score
+                    .cmp(left_score)
+                    .then_with(|| left.title.cmp(&right.title))
+            });
+        }
 
         // Список цепочек: клик — сохранить узел в конец этой цепочки.
         let mut rows = v_flex().w_full().gap_1();
-        for chain in visible {
+        for (_, chain) in visible {
             let chain_id = chain.id.clone();
             rows = rows.child(
                 h_flex()
@@ -2769,6 +3126,12 @@ impl ReaderPanel {
             ))
             .child(
                 div()
+                    .px_3()
+                    .pt_2()
+                    .child(Input::new(&navigator.reference_input)),
+            )
+            .child(
+                div()
                     .id("nav-book-grid")
                     .w_full()
                     .min_h_0()
@@ -3001,7 +3364,9 @@ impl Render for ReaderPanel {
             let annotations = self.annotations.clone();
             let chain_marks = self.chain_marks.clone();
             let tag_marks = self.tag_marks.clone();
-            let (reading_font, reading_size, reading_line_spacing, reading_column_width) = {
+            let cross_ref_marks = self.cross_ref_marks.clone();
+            let reading_cursor = self.reading_cursor.clone();
+            let (reading_font, reading_size, reading_line_spacing, reading_column_width, show_reading_cursor) = {
                 let settings = app_services(cx).settings.read();
                 let interface_scale = if settings.interface_scale.is_finite() {
                     settings.interface_scale.clamp(0.8, 1.6)
@@ -3018,11 +3383,28 @@ impl Render for ReaderPanel {
                 } else {
                     0.0
                 };
+                let hebrew_font_scale = if settings.hebrew_font_scale.is_finite() {
+                    settings.hebrew_font_scale.clamp(1.0, 2.0)
+                } else {
+                    1.15
+                };
+                let reading_size = if settings.reading_font_size > 0.0 {
+                    settings.reading_font_size
+                        * interface_scale
+                        * if module_is_hebrew { hebrew_font_scale } else { 1.0 }
+                } else if module_is_hebrew {
+                    // text_sm is 14 px at the base rem; spell it out here so
+                    // the Hebrew coefficient also works with the default size.
+                    14.0 * interface_scale * hebrew_font_scale
+                } else {
+                    0.0
+                };
                 (
                     settings.reading_font_family.clone(),
-                    settings.reading_font_size * interface_scale,
+                    reading_size,
                     reading_line_spacing,
                     reading_column_width,
+                    settings.show_reading_cursor,
                 )
             };
             let verses = list(self.list_state.clone(), move |ix, _, cx| {
@@ -3040,9 +3422,12 @@ impl Render for ReaderPanel {
                     reading_column_width,
                     module_is_hebrew,
                     reader.as_ref(),
+                    reading_cursor.as_ref(),
+                    show_reading_cursor,
                     &annotations,
                     &chain_marks,
                     &tag_marks,
+                    &cross_ref_marks,
                     cx,
                 )
             })
@@ -3051,6 +3436,26 @@ impl Render for ReaderPanel {
             div()
                 .relative()
                 .size_full()
+                .on_scroll(cx.listener(|_this, event: &ScrollEvent, _, cx| {
+                    if !event.modifiers.secondary(cx) {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(px(16.)).y;
+                    // Ignore tiny high-frequency trackpad deltas. A wheel
+                    // notch still changes exactly one pixel, while settings
+                    // are not rewritten dozens of times per gesture.
+                    if delta.abs() < px(12.) {
+                        return;
+                    }
+                    let step = if delta > px(0.) { 1.0 } else { -1.0 };
+                    let current = app_services(cx).settings.read().reading_font_size;
+                    if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
+                        settings.reading_font_size = (current + step).clamp(10.0, 48.0);
+                    }) {
+                        navigation::notify_settings_changed(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(verses)
                 .vertical_scrollbar(&self.list_state)
                 .into_any_element()

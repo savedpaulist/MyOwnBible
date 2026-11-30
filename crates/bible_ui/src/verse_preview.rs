@@ -130,7 +130,7 @@ pub(crate) fn display_text(raw: &str, critical: bool) -> String {
         .replace("<p/>", "\n")
         .replace("</p>", "\n");
     let parsed = bible_domain::verse::parse_verse_full(&raw, false, false, critical);
-    let text = crate::text::unescape_markup_entities(&parsed.clean_text);
+    let text = crate::verse_formatting::format_text(&parsed.clean_text);
     text.trim().to_owned()
 }
 

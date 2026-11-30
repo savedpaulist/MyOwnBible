@@ -336,6 +336,25 @@ fn english(russian: &str) -> &str {
         "Семейство шрифта" => "Font family",
         "Размер шрифта" => "Font size",
         "Цветовая схема морфологии" => "Morphology color scheme",
+        "График употребляемости" => "Usage chart",
+        "Независимый шрифт окна графика употребляемости. Значение «По умолчанию» наследует шрифт интерфейса." => {
+            "Independent font for the usage-chart window. Default inherits the interface font."
+        }
+        "Размер текста окна графика. Значение «По умолчанию» использует размер интерфейса." => {
+            "Usage-chart text size. Default uses the interface size."
+        }
+        "Отображать курсор" => "Show cursor",
+        "Показывать блочный курсор в стиле VIM на выбранном слове." => {
+            "Show a VIM-style block cursor on the selected word."
+        }
+        "Масштаб текста иврита" => "Hebrew text scale",
+        "Положительный коэффициент для увеличения текста в еврейских модулях." => {
+            "Positive multiplier that enlarges text in Hebrew modules."
+        }
+        "Контрастность морфологии" => "Morphology contrast",
+        "Регулирует яркость и насыщенность цветов раскраски морфологии." => {
+            "Adjusts the brightness and saturation of morphology highlighting colours."
+        }
         "Критический аппарат" => "Critical apparatus",
         "Номера стихов" => "Verse numbers",
         "Открывать ссылки" => "Open links",

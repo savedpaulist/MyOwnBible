@@ -705,7 +705,7 @@ impl SharedRegistry {
         use sqlez::statement::Statement;
 
         let db = ReadOnlyDb::open(&module.path)?;
-        let query = query.trim().to_lowercase();
+        let query = bible_domain::normalize::normalize(query.trim());
         db.with(|connection| {
             let has_definition = include_definition
                 && !query.is_empty()
@@ -721,19 +721,41 @@ impl SharedRegistry {
             };
             let mut stmt = Statement::prepare(connection, sql)?;
             let mut topics = Vec::new();
+            let mut fuzzy_candidates = Vec::new();
             while !cancelled() {
                 let Some((topic, body)) = stmt.next_row::<(String, Option<String>)>()? else {
                     break;
                 };
-                if topic.to_lowercase().contains(&query)
-                    || body.is_some_and(|body| {
-                        crate::search_index::article_search_text(&body, &module.id)
-                            .to_lowercase()
-                            .contains(&query)
-                    })
+                let topic_text = bible_domain::normalize::normalize(&topic);
+                let body_text = body.map(|body| {
+                    bible_domain::normalize::normalize(&crate::search_index::article_search_text(
+                        &body, &module.id,
+                    ))
+                });
+                if topic_text.contains(&query)
+                    || body_text
+                        .as_deref()
+                        .is_some_and(|body| body.contains(&query))
                 {
                     topics.push(topic);
+                } else if !query.is_empty() {
+                    let searchable = match body_text {
+                        Some(body) => format!("{topic_text} {body}"),
+                        None => topic_text,
+                    };
+                    fuzzy_candidates.push((topic, searchable));
                 }
+            }
+            if topics.is_empty() && !query.is_empty() && !cancelled() {
+                topics.extend(
+                    fuzzy_search::rank(
+                        &query,
+                        fuzzy_candidates.iter().map(|(_, searchable)| searchable),
+                    )
+                    .into_iter()
+                    .take(100)
+                    .map(|matched| fuzzy_candidates[matched.index].0.clone()),
+                );
             }
             Ok(topics)
         })
@@ -774,27 +796,35 @@ impl VerseSource for SharedRegistry {
 }
 
 fn scan_modules_dir(modules_dir: &Path) -> Result<Vec<PathBuf>> {
-    let read_dir = std::fs::read_dir(modules_dir)
-        .with_context(|| format!("reading {}", modules_dir.display()))?;
     let mut paths = Vec::new();
+    scan_modules_tree(modules_dir, &mut paths)?;
+    paths.sort();
+    Ok(paths)
+}
+
+/// MyBible collections are commonly grouped into language/category folders.
+/// Follow real directories recursively, but never directory symlinks: that
+/// prevents cycles and keeps the configured folder as the only search root.
+fn scan_modules_tree(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    let read_dir = std::fs::read_dir(directory)
+        .with_context(|| format!("reading {}", directory.display()))?;
     for entry in read_dir {
         let entry = entry.context("reading directory entry")?;
+        let file_type = entry.file_type().context("reading entry type")?;
         let path = entry.path();
-        if !path.is_file() {
+        if file_type.is_dir() {
+            scan_modules_tree(&path, paths)?;
             continue;
         }
-        match path
-            .extension()
-            .and_then(OsStr::to_str)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
+        if !file_type.is_file() {
+            continue;
+        }
+        match path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
             Some("sqlite3") | Some("sqlite") => paths.push(path),
             _ => {}
         }
     }
-    paths.sort();
-    Ok(paths)
+    Ok(())
 }
 
 /// Классификация модуля по набору таблиц и info (перенесено из форка).

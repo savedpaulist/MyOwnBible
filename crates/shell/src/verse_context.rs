@@ -227,6 +227,28 @@ pub fn user_cross_refs(services: &AppServices, location: &CurrentLocation) -> Ve
         .collect()
 }
 
+/// Verse positions carrying at least one personal parallel reference.
+pub fn user_cross_ref_marks(
+    services: &AppServices,
+    book: bible_domain::ids::BookNumber,
+) -> std::collections::BTreeSet<(u16, u16)> {
+    let Some(store) = &services.user_cross_refs else {
+        return Default::default();
+    };
+    store.sources_for_book(book).map_or_else(
+        |error| {
+            log::error!("read personal cross-reference marks: {error:#}");
+            Default::default()
+        },
+        |sources| {
+            sources
+                .into_iter()
+                .flat_map(|(chapter, start, end)| (start..=end.unwrap_or(start)).map(move |verse| (chapter, verse)))
+                .collect()
+        },
+    )
+}
+
 pub fn add_user_cross_ref(
     services: &AppServices,
     source: VerseRef,

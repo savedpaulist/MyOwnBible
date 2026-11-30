@@ -544,7 +544,7 @@ impl SettingsPanel {
 
     /// Сохранить изменение до публикации события. Ошибки не проглатываются:
     /// если settings.json нельзя записать, новое значение не считается применённым.
-    fn persist_settings(cx: &mut App, patch: impl FnOnce(&mut shell::settings::Settings)) -> bool {
+    pub(crate) fn persist_settings(cx: &mut App, patch: impl FnOnce(&mut shell::settings::Settings)) -> bool {
         match shell::settings::update(app_services(cx), patch) {
             Ok(()) => {
                 set_save_status(
@@ -1021,6 +1021,7 @@ impl SettingsPanel {
         let count = fonts.len();
         let ui_fonts = Self::font_options(fonts, &current.ui_font_family);
         let bible_fonts = Self::font_options(fonts, &current.reading_font_family);
+        let usage_chart_fonts = Self::font_options(fonts, &current.usage_chart_font_family);
         let notes_fonts = Self::font_options(fonts, &current.notes_font_family);
         let panel_fonts = Self::font_options(fonts, &current.side_panel_font_family);
 
@@ -1477,6 +1478,39 @@ impl SettingsPanel {
                         )
                         .description(crate::i18n::tr(cx, "Размер основного текста иврита, греческого и переводов Библии.")),
                     ]),
+                    SettingGroup::new().title(crate::i18n::tr(cx, "График употребляемости")).items([
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Семейство шрифта"),
+                            SettingField::scrollable_dropdown(
+                                usage_chart_fonts,
+                                |cx: &App| app_services(cx).settings.read().usage_chart_font_family.clone().into(),
+                                |value, cx| {
+                                    let family = value.to_string();
+                                    if Self::persist_settings(cx, move |s| s.usage_chart_font_family = family) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .description(crate::i18n::tr(cx, "Независимый шрифт окна графика употребляемости. Значение «По умолчанию» наследует шрифт интерфейса.")),
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Размер шрифта"),
+                            SettingField::dropdown(
+                                Self::font_size_options(true),
+                                |cx: &App| {
+                                    let size = app_services(cx).settings.read().usage_chart_font_size;
+                                    if size > 0.0 { format!("{}", size.round() as u32).into() } else { "".into() }
+                                },
+                                |value, cx| {
+                                    let size = value.parse::<f32>().unwrap_or(0.0).clamp(0.0, 40.0);
+                                    if Self::persist_settings(cx, move |s| s.usage_chart_font_size = size) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .description(crate::i18n::tr(cx, "Размер текста окна графика. Значение «По умолчанию» использует размер интерфейса.")),
+                    ]),
                     Self::font_profile(crate::i18n::tr(cx, "Левое меню"), cx, left_fonts,
                         |s| &s.left_panel_font_family, |s, family| s.left_panel_font_family = family,
                         |s| s.left_panel_font_size, |s, size| s.left_panel_font_size = size),
@@ -1541,6 +1575,42 @@ impl SettingsPanel {
                 SettingPage::new(crate::i18n::tr(cx, "Чтение")).groups([
                     SettingGroup::new().title(crate::i18n::tr(cx, "Содержание текста")).items([
                         SettingItem::new(
+                            crate::i18n::tr(cx, "Отображать курсор"),
+                            SettingField::checkbox(
+                                |cx: &App| app_services(cx).settings.read().show_reading_cursor,
+                                |value, cx| {
+                                    if Self::persist_settings(cx, move |s| s.show_reading_cursor = value) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .description(crate::i18n::tr(cx, "Показывать блочный курсор в стиле VIM на выбранном слове.")),
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Масштаб текста иврита"),
+                            SettingField::dropdown(
+                                vec![
+                                    ("1.00".into(), "100 %".into()),
+                                    ("1.05".into(), "105 %".into()),
+                                    ("1.10".into(), "110 %".into()),
+                                    ("1.15".into(), "115 %".into()),
+                                    ("1.20".into(), "120 %".into()),
+                                    ("1.25".into(), "125 %".into()),
+                                    ("1.30".into(), "130 %".into()),
+                                    ("1.40".into(), "140 %".into()),
+                                    ("1.50".into(), "150 %".into()),
+                                ],
+                                |cx: &App| format!("{:.2}", app_services(cx).settings.read().hebrew_font_scale.clamp(1.0, 2.0)).into(),
+                                |value, cx| {
+                                    let scale = value.parse::<f32>().unwrap_or(1.15).clamp(1.0, 2.0);
+                                    if Self::persist_settings(cx, move |s| s.hebrew_font_scale = scale) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .description(crate::i18n::tr(cx, "Положительный коэффициент для увеличения текста в еврейских модулях.")),
+                        SettingItem::new(
                             crate::i18n::tr(cx, "Подсветка морфологии"),
                             SettingField::dropdown(
                                 vec![("off".into(), crate::i18n::tr_static("Выкл").into()), ("parts_of_speech".into(), crate::i18n::tr_static("По частям речи").into())],
@@ -1561,6 +1631,26 @@ impl SettingsPanel {
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Цвета можно переопределить в разделе morphology_colors файла settings.json.")),
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Контрастность морфологии"),
+                            SettingField::dropdown(
+                                vec![
+                                    ("0.60".into(), "60 %".into()),
+                                    ("0.80".into(), "80 %".into()),
+                                    ("1.00".into(), "100 %".into()),
+                                    ("1.20".into(), "120 %".into()),
+                                    ("1.40".into(), "140 %".into()),
+                                ],
+                                |cx: &App| format!("{:.2}", app_services(cx).settings.read().morphology_color_contrast.clamp(0.6, 1.4)).into(),
+                                |value, cx| {
+                                    let contrast = value.parse::<f32>().unwrap_or(1.0).clamp(0.6, 1.4);
+                                    if Self::persist_settings(cx, move |s| s.morphology_color_contrast = contrast) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .description(crate::i18n::tr(cx, "Регулирует яркость и насыщенность цветов раскраски морфологии.")),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Критический аппарат"),
                             SettingField::checkbox(
@@ -1599,6 +1689,17 @@ impl SettingsPanel {
                                 |cx: &App| app_services(cx).settings.read().copy_bible_include_reference,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| s.copy_bible_include_reference = value) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Библия: брать текст в кавычки"),
+                            SettingField::checkbox(
+                                |cx: &App| app_services(cx).settings.read().copy_bible_quote_text,
+                                |value, cx| {
+                                    if Self::persist_settings(cx, move |s| s.copy_bible_quote_text = value) {
                                         navigation::notify_settings_changed(cx);
                                     }
                                 },

@@ -19,8 +19,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -63,6 +64,21 @@ impl SelectItem for DictOption {
 
     fn value(&self) -> &Self::Value {
         &self.id
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let query = bible_domain::normalize::normalize(query);
+        if query.is_empty() {
+            return true;
+        }
+        let text = format!(
+            "{} {}",
+            self.id
+                .as_ref()
+                .map_or_else(|| "Авто".to_string(), ToString::to_string),
+            self.description.as_deref().unwrap_or_default(),
+        );
+        fuzzy_search::matches(&query, &bible_domain::normalize::normalize(&text))
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -160,7 +176,13 @@ impl ContextPanel {
                 window,
                 |this, _, event: &WordSelected, _, cx| {
                     this.word = Some(event.description.clone());
-                    this.open_section = Some(SECTION_WORD);
+                    // Changing a verse may also select the word under the
+                    // pointer. Do not let that incidental update replace the
+                    // section the reader deliberately left open; only the
+                    // initial/default Word section remains Word.
+                    if this.open_section.is_none() {
+                        this.open_section = Some(SECTION_WORD);
+                    }
                     cx.notify();
                 },
             ),
@@ -674,7 +696,7 @@ impl ContextPanel {
             let module_key = module.to_string();
             let open = self.open_translations.contains(&module_key);
             let label = entry.label.clone();
-            let text = entry.text.clone();
+            let text = crate::verse_formatting::format_text(&entry.text);
 
             let trigger = {
                 let weak = weak.clone();
@@ -704,17 +726,25 @@ impl ContextPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(foreground)
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .text_color(muted)
-                            .child(module_key.clone()),
+                            .overflow_hidden()
+                            .child(
+                                HoverCard::new(ElementId::Name(format!("translation-info-{module_key}").into()))
+                                    .trigger(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(foreground)
+                                            .truncate()
+                                            .child(label.clone()),
+                                    )
+                                    .content({
+                                        let detail = format!("{label}\n{module_key}");
+                                        move |_, _, cx| div().p_2().text_sm().text_color(cx.theme().foreground).child(detail.clone())
+                                    }),
+                            ),
                     )
                     .on_click(move |_, _, cx| {
                         _ = weak.update(cx, |this, cx| {
@@ -871,17 +901,25 @@ impl ContextPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(foreground)
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .text_color(muted)
-                            .child(format!("{module_key} · {anchor}")),
+                            .overflow_hidden()
+                            .child(
+                                HoverCard::new(ElementId::Name(format!("commentary-info-{key}").into()))
+                                    .trigger(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(foreground)
+                                            .truncate()
+                                            .child(label.clone()),
+                                    )
+                                    .content({
+                                        let detail = format!("{label}\n{module_key} · {anchor}");
+                                        move |_, _, cx| div().p_2().text_sm().text_color(cx.theme().foreground).child(detail.clone())
+                                    }),
+                            ),
                     )
                     .on_click(move |_, _, cx| {
                         _ = weak.update(cx, |this, cx| {
@@ -949,6 +987,7 @@ impl ContextPanel {
                             picked.reference,
                         )?;
                         let _ = owner.update(cx, |this, cx| this.refresh_user_cross_refs(cx));
+                        navigation::notify_annotations_changed(cx);
                         Ok(())
                     },
                     window,
@@ -1003,7 +1042,10 @@ impl ContextPanel {
                                         reference,
                                     );
                                     match result {
-                                        Ok(()) => this.refresh_user_cross_refs(cx),
+                                        Ok(()) => {
+                                            this.refresh_user_cross_refs(cx);
+                                            navigation::notify_annotations_changed(cx);
+                                        }
                                         Err(error) => {
                                             this.cross_ref_error = Some(error.to_string());
                                             cx.notify();
@@ -1170,7 +1212,9 @@ impl ContextPanel {
             )
             .child(
                 div()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 14.0)))
+                    // Section titles are deliberately one step larger than
+                    // nested translation/commentary rows (12 px).
+                    .text_size(px(crate::ui_scale::panel_font_size(cx, 16.0)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(cx.theme().foreground)
                     .child(title),
@@ -1335,7 +1379,21 @@ impl Render for ContextPanel {
             "Заметки",
         ];
 
-        let mut body = v_flex().size_full().min_w_0();
+        let mut body = v_flex().size_full().min_w_0().on_scroll(|event: &ScrollEvent, _, cx| {
+            if !event.modifiers.secondary(cx) {
+                return;
+            }
+            let delta = event.delta.pixel_delta(px(16.)).y;
+            if delta.abs() < px(12.) { return; }
+            let step = if delta > px(0.) { 1.0 } else { -1.0 };
+            let current = app_services(cx).settings.read().side_panel_font_size;
+            if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
+                settings.side_panel_font_size = (current + step).clamp(10.0, 32.0);
+            }) {
+                navigation::notify_settings_changed(cx);
+                cx.stop_propagation();
+            }
+        });
         body = body.child(self.render_header(cx));
         // Оформление слова/стиха открывается локально у контекстного меню
         // чтения и больше не занимает место в правой панели.
@@ -1364,16 +1422,20 @@ impl Render for ContextPanel {
                     wrapper.flex_none().into_any_element()
                 } else {
                     wrapper
-                        .flex_shrink(1.0)
-                        .overflow_y_scrollbar()
+                        // Keep the section strictly content-sized. In
+                        // particular, the Strong's selector is the final
+                        // element of «Слово», with no invented space below.
+                        .flex_none()
                         .into_any_element()
                 };
                 body = body.child(wrapper);
             }
         }
         let font_family = crate::ui_scale::panel_font_family(cx);
-        body.when(!font_family.is_empty(), |root| {
-            root.font_family(font_family)
-        })
+        // The panel itself owns scrolling. Individual sections therefore
+        // retain their natural height (no phantom space below «Слово»), while
+        // every section stays reachable when their combined content is tall.
+        body.when(!font_family.is_empty(), |root| root.font_family(font_family))
+            .overflow_y_scrollbar()
     }
 }

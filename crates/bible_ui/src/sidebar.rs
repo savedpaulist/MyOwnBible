@@ -1726,6 +1726,19 @@ impl Render for SidebarView {
                     .min_h_0()
                     .border_r_1()
                     .border_color(cx.theme().border)
+                    .on_scroll(|event: &ScrollEvent, _, cx| {
+                        if !event.modifiers.secondary(cx) { return; }
+                        let delta = event.delta.pixel_delta(px(16.)).y;
+                        if delta.abs() < px(12.) { return; }
+                        let step = if delta > px(0.) { 1.0 } else { -1.0 };
+                        let current = app_services(cx).settings.read().left_panel_font_size;
+                        if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
+                            settings.left_panel_font_size = (current + step).clamp(10.0, 32.0);
+                        }) {
+                            navigation::notify_settings_changed(cx);
+                            cx.stop_propagation();
+                        }
+                    })
                     .child(content)
                     .child(
                         resize_handle("sidebar-content-resize", Axis::Horizontal)

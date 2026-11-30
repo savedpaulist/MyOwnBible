@@ -68,6 +68,19 @@ impl UserCrossRefs {
             .collect())
     }
 
+    /// Source verses in a book that have at least one personal cross-reference.
+    /// A range source marks every verse it covers.
+    pub fn sources_for_book(&self, book: BookNumber) -> Result<Vec<(u16, u16, Option<u16>)>> {
+        let conn = self.0.lock();
+        let rows: Vec<(i64, i64, i64)> = conn.select_bound(
+            "SELECT chapter, verse, verse_end FROM cross_references WHERE book = ? GROUP BY chapter, verse, verse_end",
+        )?(book.0)?;
+        Ok(rows
+            .into_iter()
+            .map(|(chapter, verse, end)| (chapter as u16, verse as u16, (end > verse).then_some(end as u16)))
+            .collect())
+    }
+
     pub fn add(&self, source: VerseRef, target: VerseRef) -> Result<()> {
         anyhow::ensure!(source != target, "Выберите другой стих.");
         let conn = self.0.lock();

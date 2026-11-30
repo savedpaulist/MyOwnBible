@@ -8,6 +8,7 @@ license.workspace = true
 gpui-kit = "0.10.0"
 shell.workspace = true
 bible_domain.workspace = true
+fuzzy_search.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true

@@ -73,6 +73,10 @@ pub struct Settings {
     pub reading_font_family: String,
     /// Размер текста Библии в px. 0.0 — использовать базовый размер темы.
     pub reading_font_size: f32,
+    /// Показывать блочный курсор на последнем выбранном слове в чтении.
+    pub show_reading_cursor: bool,
+    /// Дополнительный положительный масштаб текста в еврейских модулях.
+    pub hebrew_font_scale: f32,
     /// Independent typography for Markdown note editor and preview.
     pub notes_font_family: String,
     pub notes_font_size: f32,
@@ -91,11 +95,19 @@ pub struct Settings {
     /// Global help markers/tooltips can be hidden by experienced users.
     pub show_feature_hints: bool,
     pub copy_bible_include_reference: bool,
+    /// Wrap copied Bible text in typographic quotes.
+    #[serde(default = "default_copy_bible_quote_text")]
+    pub copy_bible_quote_text: bool,
     pub copy_dictionary_include_reference: bool,
     pub copy_commentary_include_reference: bool,
     pub copy_reference_position: CopyReferencePosition,
     pub morphology_color_scheme: MorphologyColorScheme,
     pub morphology_colors: std::collections::BTreeMap<String, String>,
+    /// Интенсивность (яркость и насыщенность) раскраски морфологии.
+    pub morphology_color_contrast: f32,
+    /// Отдельный профиль типографики окна «График употребляемости».
+    pub usage_chart_font_family: String,
+    pub usage_chart_font_size: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -174,6 +186,8 @@ impl Default for Settings {
             ui_font_size: 16.0,
             reading_font_family: String::new(),
             reading_font_size: 0.0,
+            show_reading_cursor: true,
+            hebrew_font_scale: 1.15,
             notes_font_family: String::new(),
             notes_font_size: 16.0,
             interface_scale: 1.0,
@@ -184,14 +198,20 @@ impl Default for Settings {
             reading_column_width: 0.0,
             show_feature_hints: true,
             copy_bible_include_reference: true,
+            copy_bible_quote_text: true,
             copy_dictionary_include_reference: true,
             copy_commentary_include_reference: true,
             copy_reference_position: CopyReferencePosition::End,
             morphology_color_scheme: MorphologyColorScheme::Off,
             morphology_colors: Default::default(),
+            morphology_color_contrast: 1.0,
+            usage_chart_font_family: String::new(),
+            usage_chart_font_size: 0.0,
         }
     }
 }
+
+fn default_copy_bible_quote_text() -> bool { true }
 
 fn system_interface_language() -> InterfaceLanguage {
     let is_russian = sys_locale::get_locale().is_some_and(|locale| {
@@ -510,6 +530,8 @@ mod tests {
         assert_eq!(settings.side_panel_font_scale, 1.3);
         assert_eq!(settings.reading_font_family, "");
         assert_eq!(settings.reading_font_size, 0.0);
+        assert!(settings.show_reading_cursor);
+        assert_eq!(settings.hebrew_font_scale, 1.15);
         assert_eq!(settings.notes_font_family, "");
         assert_eq!(settings.notes_font_size, 16.0);
         assert_eq!(settings.reading_column_width, 880.0);
@@ -534,6 +556,9 @@ mod tests {
         assert_eq!(settings.side_panel_font_scale, 1.0);
         assert_eq!(settings.reading_line_spacing, 1.0);
         assert_eq!(settings.reading_column_width, 0.0);
+        assert_eq!(settings.morphology_color_contrast, 1.0);
+        assert_eq!(settings.usage_chart_font_family, "");
+        assert_eq!(settings.usage_chart_font_size, 0.0);
         assert!(settings.show_feature_hints);
         assert!(settings.copy_bible_include_reference);
         assert_eq!(settings.copy_reference_position, CopyReferencePosition::End);

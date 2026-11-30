@@ -102,6 +102,26 @@ pub fn toggle_verse_tag(services: &AppServices, tag_id: i64, reference: &VerseRe
     }
 }
 
+/// Applies one tag uniformly to a consecutive selection. A range is expanded
+/// here rather than stored as a range because the MyBible tag schema records
+/// one canonical verse per row.
+pub fn set_tag_for_verses(
+    services: &AppServices,
+    tag_id: i64,
+    references: &[VerseRef],
+    selected: bool,
+) -> Result<()> {
+    let store = store(services)?;
+    for reference in references {
+        if selected {
+            store.add_verse(tag_id, reference)?;
+        } else {
+            store.remove_verse(tag_id, reference)?;
+        }
+    }
+    Ok(())
+}
+
 /// Все места с тегом, по канону (список стихов тега в менюшке).
 pub fn verses_of_tag(services: &AppServices, tag_id: i64) -> Vec<VerseRef> {
     services

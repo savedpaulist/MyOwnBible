@@ -1630,6 +1630,12 @@ impl Element for List {
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                // Cmd on macOS / Ctrl on Windows and Linux is reserved by the
+                // application for contextual font scaling. Do not move the
+                // list underneath the pointer while that gesture is active.
+                if event.modifiers.secondary(cx) {
+                    return;
+                }
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(

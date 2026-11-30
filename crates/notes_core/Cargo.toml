@@ -16,6 +16,7 @@ rayon = "1"
 log.workspace = true
 sqlez.workspace = true
 parking_lot.workspace = true
+fuzzy_search.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]

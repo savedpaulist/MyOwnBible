@@ -20,7 +20,7 @@ use gpui_kit::component::{Icon, IconName, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use bible_domain::ids::{BookNumber, ModuleId};
+use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
 use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
 use bible_domain::search::Corpus;
 
@@ -85,6 +85,11 @@ enum ResultRow {
 enum ResultAction {
     Verse(OpenBook),
     Topic(ModuleId, String),
+    Commentary {
+        module: ModuleId,
+        reference: VerseRef,
+        highlight_terms: Vec<String>,
+    },
 }
 
 #[derive(Default)]
@@ -330,7 +335,7 @@ impl SearchPanel {
                                     .map(|group| group.hits.len())
                                     .sum::<usize>();
                         }
-                        if respect_diacritics {
+                        if respect_diacritics && results.fuzzy_corrections.is_empty() {
                             let needle = raw_input.trim().to_lowercase();
                             let contains = |text: &str| text.to_lowercase().contains(&needle);
                             for group in &mut results.verse_groups {
@@ -839,7 +844,11 @@ impl SearchPanel {
                     chapter: Some(hit.chapter),
                     verse: Some(hit.verse),
                 });
-                (hit.label.clone(), hit.text.as_str(), Some(action))
+                (
+                    hit.label.clone(),
+                    crate::verse_formatting::format_text(&hit.text),
+                    Some(action),
+                )
             }
             ResultRow::Hit(ResultKind::Dictionary, group, hit) => {
                 let hit = &results.dictionary_groups[group].hits[hit];
@@ -848,27 +857,21 @@ impl SearchPanel {
                     |word| format!("{} · {word}", hit.topic),
                 );
                 let action = ResultAction::Topic(hit.module.clone(), hit.topic.clone());
-                (label, hit.snippet.as_str(), Some(action))
+                (label, hit.snippet.clone(), Some(action))
             }
             ResultRow::Hit(ResultKind::Commentary, group, hit) => {
                 let hit = &results.commentary_groups[group].hits[hit];
-                let services = app_services_arc(cx);
-                let active = services
-                    .current_location
-                    .lock()
-                    .as_ref()
-                    .map(|location| location.module.clone());
-                let action = active
-                    .or_else(|| services.default_translation())
-                    .map(|module| {
-                        ResultAction::Verse(OpenBook {
-                            module,
-                            book: hit.book,
-                            chapter: Some(hit.chapter_from),
-                            verse: Some(hit.verse_from),
-                        })
-                    });
-                (hit.label.clone(), hit.snippet.as_str(), action)
+                let action = ResultAction::Commentary {
+                    module: hit.module.clone(),
+                    reference: VerseRef {
+                        book: hit.book,
+                        chapter: hit.chapter_from,
+                        verse: hit.verse_from,
+                        end_verse: hit.verse_to,
+                    },
+                    highlight_terms: results.highlight_terms.clone(),
+                };
+                (hit.label.clone(), hit.snippet.clone(), Some(action))
             }
         };
         div()
@@ -894,7 +897,7 @@ impl SearchPanel {
                     .child(
                         div()
                             .text_size(px(crate::ui_scale::panel_font_size(cx, 13.0)))
-                            .child(Self::highlighted_text(text, &results.highlight_terms, cx)),
+                            .child(Self::highlighted_text(&text, &results.highlight_terms, cx)),
                     )
                     .on_click(move |_, _, cx| match &action {
                         Some(ResultAction::Verse(open)) => {
@@ -903,6 +906,16 @@ impl SearchPanel {
                         Some(ResultAction::Topic(module, topic)) => {
                             navigation::request_open_topic(cx, module.clone(), topic.clone())
                         }
+                        Some(ResultAction::Commentary {
+                            module,
+                            reference,
+                            highlight_terms,
+                        }) => navigation::request_open_commentary_with_highlight(
+                            cx,
+                            module.clone(),
+                            *reference,
+                            highlight_terms.clone(),
+                        ),
                         None => {}
                     }),
             )
@@ -1008,6 +1021,24 @@ impl SearchPanel {
                     format!("Найдено: {}", results.hit_count)
                 }),
         );
+        if !results.fuzzy_corrections.is_empty() {
+            let substitutions = results
+                .fuzzy_corrections
+                .iter()
+                .map(|(typed, found)| format!("{typed} → {found}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            header = header.child(
+                div()
+                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                    .text_color(accent)
+                    .child(if crate::i18n::is_english(cx) {
+                        format!("Typo correction: {substitutions}")
+                    } else {
+                        format!("С учётом опечатки: {substitutions}")
+                    }),
+            );
+        }
         if !results.building.is_empty() {
             header = header.child(
                 div()

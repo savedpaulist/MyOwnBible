@@ -38,6 +38,7 @@ struct UsageWindow {
     description: shell::WordDescription,
     result: Option<Result<shell::WordUsageViewModel, String>>,
     _task: Task<()>,
+    _settings: Subscription,
 }
 
 impl UsageWindow {
@@ -48,6 +49,11 @@ impl UsageWindow {
     ) -> Self {
         let services = app_services_arc(cx);
         let request = description.clone();
+        let settings = cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |_, _, _: &crate::navigation::SettingsChanged, _, cx| cx.notify(),
+        );
         let task = cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
@@ -64,10 +70,30 @@ impl UsageWindow {
             description,
             result: None,
             _task: task,
+            _settings: settings,
         }
     }
 
-    fn chart(&self, model: &shell::WordUsageViewModel, cx: &App) -> AnyElement {
+    fn typography(cx: &App) -> (String, f32, f32) {
+        let services = app_services_arc(cx);
+        let settings = services.settings.read();
+        let font_size = if settings.usage_chart_font_size.is_finite()
+            && settings.usage_chart_font_size > 0.0
+        {
+            settings.usage_chart_font_size.clamp(10.0, 40.0)
+        } else {
+            settings.ui_font_size.clamp(10.0, 40.0)
+        };
+        (settings.usage_chart_font_family.clone(), font_size, font_size / 16.0)
+    }
+
+    fn chart(
+        &self,
+        model: &shell::WordUsageViewModel,
+        font_family: &str,
+        font_scale: f32,
+        cx: &App,
+    ) -> AnyElement {
         let maximum = model
             .books
             .iter()
@@ -91,6 +117,7 @@ impl UsageWindow {
             let book_title = book.long_name.clone();
             let book_short = book.short_name.clone();
             let hits = book.hits.clone();
+            let hover_font = font_family.to_string();
             let bar = HoverCard::new(("usage-book-hover", book.book.0 as usize))
                 .open_delay(std::time::Duration::from_millis(180))
                 .trigger(
@@ -104,7 +131,11 @@ impl UsageWindow {
                         .hover(|style| style.bg(cx.theme().primary)),
                 )
                 .content(move |_, _, cx| {
-                    let mut list = v_flex().w(px(480.)).max_h(px(430.)).gap_1().p_2().child(
+                    let mut list = v_flex().w(px(480.)).max_h(px(430.)).gap_1().p_2();
+                    if !hover_font.is_empty() {
+                        list = list.font_family(hover_font.clone());
+                    }
+                    list = list.child(
                         h_flex()
                             .w_full()
                             .items_baseline()
@@ -112,13 +143,13 @@ impl UsageWindow {
                             .pb_1()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(px(15.0 * font_scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(book_title.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.0 * font_scale))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("{} стихов", hits.len())),
                             ),
@@ -156,9 +187,9 @@ impl UsageWindow {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(12.0 * font_scale))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(hit.text.clone()),
+                                        .child(crate::verse_formatting::format_text(&hit.text)),
                                 )
                                 .on_click(move |_, _, cx| {
                                     crate::navigation::request_open_book_in_new_tab(
@@ -183,7 +214,7 @@ impl UsageWindow {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(11.0 * font_scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
                             .child(book.count.to_string()),
@@ -192,7 +223,7 @@ impl UsageWindow {
                     .child(
                         div()
                             .h(px(34.))
-                            .text_size(px(11.0))
+                            .text_size(px(11.0 * font_scale))
                             .text_center()
                             .text_color(cx.theme().muted_foreground)
                             .child(book.short_name.clone()),
@@ -211,7 +242,7 @@ impl UsageWindow {
                     .items_end()
                     .pr_2()
                     .pb(px(38.0))
-                    .text_size(px(11.0))
+                    .text_size(px(11.0 * font_scale))
                     .text_color(cx.theme().muted_foreground)
                     .child(maximum.to_string())
                     .child((maximum / 2).to_string())
@@ -230,6 +261,7 @@ impl Render for UsageWindow {
             .interface_scale
             .clamp(0.8, 1.6);
         window.set_rem_size(px(16.0 * scale));
+        let (chart_font, chart_font_size, chart_font_scale) = Self::typography(cx);
         let title = format!("Употребляемость: {}", self.description.word);
         let body = match &self.result {
             None => v_flex()
@@ -260,7 +292,7 @@ impl Render for UsageWindow {
                         .gap_3()
                         .child(
                             div()
-                                .text_size(px(20.0))
+                                .text_size(px(20.0 * chart_font_scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("{} · {}", model.query, model.module)),
                         )
@@ -274,12 +306,18 @@ impl Render for UsageWindow {
                             }
                         ))),
                 )
-                .child(div().flex_1().min_h_0().child(self.chart(model, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.chart(model, &chart_font, chart_font_scale, cx)),
+                )
                 .into_any_element(),
         };
-        v_flex()
+        let mut root = v_flex()
             .size_full()
             .bg(cx.theme().background)
+            .text_size(px(chart_font_size))
             .child(
                 TitleBar::new().child(
                     h_flex()
@@ -290,6 +328,10 @@ impl Render for UsageWindow {
                         .child(title),
                 ),
             )
-            .child(body)
+            .child(body);
+        if !chart_font.is_empty() {
+            root = root.font_family(chart_font);
+        }
+        root
     }
 }

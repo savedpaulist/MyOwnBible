@@ -33,6 +33,7 @@ pub mod theme;
 pub mod ui_scale;
 mod usage;
 mod verse_picker;
+mod verse_formatting;
 mod verse_preview;
 pub mod workspace;
 mod workspace_tabs;
@@ -67,6 +68,10 @@ pub fn run() {
                 KeyBinding::new("ctrl-p", navigation::OpenVerseJump, None),
                 KeyBinding::new("ctrl-shift-p", navigation::OpenCommandPalette, None),
                 KeyBinding::new("ctrl-t", navigation::NewReadingTab, None),
+                // `ctrl` maps to Command on macOS in GPUI key bindings.
+                KeyBinding::new("ctrl-+", navigation::IncreaseInterfaceScale, None),
+                KeyBinding::new("ctrl-=", navigation::IncreaseInterfaceScale, None),
+                KeyBinding::new("ctrl--", navigation::DecreaseInterfaceScale, None),
             ]);
 
             // Глобалы приложения: сервисы (модули, настройки) и шина навигации.

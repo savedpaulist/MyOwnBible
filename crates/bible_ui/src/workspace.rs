@@ -255,7 +255,13 @@ impl WorkspaceView {
             |this, _, event: &crate::navigation::OpenCommentary, window, cx| {
                 let module = event.module.clone();
                 let reference = event.reference;
-                this.open_commentary_tab(module, reference, window, cx);
+                this.open_commentary_tab(
+                    module,
+                    reference,
+                    event.highlight_terms.clone(),
+                    window,
+                    cx,
+                );
             },
         )
         .detach();
@@ -700,7 +706,7 @@ impl WorkspaceView {
                         )
                     },
                 );
-                self.open_commentary_tab(request.module.clone(), reference, window, cx);
+                self.open_commentary_tab(request.module.clone(), reference, Vec::new(), window, cx);
             }
             // Параллельные ссылки и прочие виды: их покрывает секция
             // «Параллельные» панели «Verse» — отдельной вкладки не делаем.
@@ -743,6 +749,7 @@ impl WorkspaceView {
         &mut self,
         module: bible_domain::ids::ModuleId,
         reference: bible_domain::ids::VerseRef,
+        highlight_terms: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -750,7 +757,9 @@ impl WorkspaceView {
         self.open_articles
             .retain(|_, weak| weak.upgrade().is_some());
         if let Some(tab) = self.open_articles.get(&key).and_then(|weak| weak.upgrade()) {
-            tab.update(cx, |tab, cx| tab.scroll_commentary_to(reference, cx));
+            tab.update(cx, |tab, cx| {
+                tab.scroll_commentary_to_with_highlight(reference, highlight_terms.clone(), cx)
+            });
             let id = PanelId::from(tab.entity_id());
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(id, window, cx);
@@ -758,7 +767,12 @@ impl WorkspaceView {
             return;
         }
 
-        let tab = cx.new(|cx| ArticleTab::new_commentary_at(cx, module, reference));
+        let tab = cx.new(|cx| ArticleTab::new_commentary_at(
+            cx,
+            module,
+            reference,
+            highlight_terms,
+        ));
         let id = PanelId::from(tab.entity_id());
         self.open_articles.insert(key, tab.downgrade());
         self.dock_area.update(cx, |area, cx| {
@@ -992,6 +1006,22 @@ impl Render for WorkspaceView {
                     this.new_reading_tab(window, cx);
                 }),
             )
+            .on_action(|_: &crate::navigation::IncreaseInterfaceScale, _, cx| {
+                let current = crate::services::app_services(cx).settings.read().interface_scale;
+                if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
+                    settings.interface_scale = (current + 0.1).clamp(0.8, 1.6);
+                }) {
+                    crate::navigation::notify_settings_changed(cx);
+                }
+            })
+            .on_action(|_: &crate::navigation::DecreaseInterfaceScale, _, cx| {
+                let current = crate::services::app_services(cx).settings.read().interface_scale;
+                if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
+                    settings.interface_scale = (current - 0.1).clamp(0.8, 1.6);
+                }) {
+                    crate::navigation::notify_settings_changed(cx);
+                }
+            })
             .child(title_bar)
             .child(
                 // Левая менюшка (этап 15) — вне DockArea: узкая полоса

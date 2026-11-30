@@ -65,6 +65,9 @@ pub struct SearchResultsViewModel {
     pub dictionary_groups: Vec<SearchModuleGroup<DictionarySearchHit>>,
     pub commentary_groups: Vec<SearchModuleGroup<CommentarySearchHit>>,
     pub hit_count: usize,
+    /// Non-empty only when exact FTS produced no hit and the typo fallback
+    /// substituted vocabulary terms from the selected source indexes.
+    pub fuzzy_corrections: Vec<(String, String)>,
     /// Модули, индекс которых прямо сейчас строит другой поток.
     pub building: Vec<String>,
 }
@@ -222,6 +225,103 @@ pub fn search_sources(
         }));
     }
 
+    let mut fuzzy_corrections = Vec::new();
+    if all_verse_hits.is_empty() && dictionary_hits.is_empty() && commentary_hits.is_empty() {
+        if let Some(words) = fuzzy_words(input) {
+            for meta in &translations {
+                if let Some((expr, corrections)) = fuzzy_expr(&words, |word| {
+                    index.fuzzy_bible_terms(meta, word, 3)
+                })? {
+                    fuzzy_corrections.extend(corrections);
+                    for row in index.search_module(meta, &expr, corpus.book_range())? {
+                        let book_name = short_names
+                            .get(&(row.module.to_string(), row.book.0))
+                            .cloned()
+                            .unwrap_or_else(|| format!("Кн{}", row.book.0));
+                        all_verse_hits.push(SearchHit {
+                            label: format!("{book_name} {}:{}", row.chapter, row.verse),
+                            text: strip_strong_tail(&row.text),
+                            module: row.module,
+                            book: row.book,
+                            chapter: row.chapter,
+                            verse: row.verse,
+                        });
+                    }
+                }
+            }
+            for meta in &dictionaries {
+                if let Some((expr, corrections)) = fuzzy_expr(&words, |word| {
+                    index.fuzzy_dictionary_terms(meta, word, 3)
+                })? {
+                    fuzzy_corrections.extend(corrections);
+                    dictionary_hits.extend(
+                        index
+                            .search_dictionary_module(meta, &expr)?
+                            .into_iter()
+                            .map(|row: DictionarySearchRow| DictionarySearchHit {
+                                module: row.module,
+                                topic: row.topic,
+                                lexeme: row.lexeme,
+                                snippet: row.snippet,
+                            }),
+                    );
+                }
+            }
+            for meta in &commentaries {
+                if let Some((expr, corrections)) = fuzzy_expr(&words, |word| {
+                    index.fuzzy_commentary_terms(meta, word, 3)
+                })? {
+                    fuzzy_corrections.extend(corrections);
+                    for row in index.search_commentary_module(meta, &expr)? {
+                        let short = fallback_book_names
+                            .get(&row.book.0)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Кн{}", row.book.0));
+                        let range = match (row.chapter_to, row.verse_to) {
+                            (Some(chapter), Some(verse))
+                                if chapter != row.chapter_from || verse != row.verse_from =>
+                            {
+                                format!("–{chapter}:{verse}")
+                            }
+                            (_, Some(verse)) if verse != row.verse_from => format!("–{verse}"),
+                            _ => String::new(),
+                        };
+                        commentary_hits.push(CommentarySearchHit {
+                            module: row.module,
+                            book: row.book,
+                            chapter_from: row.chapter_from,
+                            verse_from: row.verse_from,
+                            chapter_to: row.chapter_to,
+                            verse_to: row.verse_to,
+                            label: format!("{short} {}:{}{range}", row.chapter_from, row.verse_from),
+                            snippet: row.snippet,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fuzzy_corrections.sort();
+    fuzzy_corrections.dedup();
+    let highlight_terms = if fuzzy_corrections.is_empty() {
+        query.highlight_terms
+    } else {
+        let mut terms: Vec<_> = fuzzy_corrections
+            .iter()
+            .map(|(_, corrected)| corrected.clone())
+            .collect();
+        terms.sort();
+        terms.dedup();
+        terms
+    };
+    all_verse_hits.sort_by(|a, b| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.book.cmp(&b.book))
+            .then_with(|| a.chapter.cmp(&b.chapter))
+            .then_with(|| a.verse.cmp(&b.verse))
+    });
     let descriptions: HashMap<String, Option<String>> = catalog
         .iter()
         .map(|meta| (meta.id.to_string(), meta.description.clone()))
@@ -249,14 +349,54 @@ pub fn search_sources(
 
     Ok(SearchResultsViewModel {
         input: input.to_string(),
-        highlight_terms: query.highlight_terms,
+        highlight_terms,
         hits: all_verse_hits,
         verse_groups,
         dictionary_groups,
         commentary_groups,
         hit_count,
+        fuzzy_corrections,
         building,
     })
+}
+
+fn fuzzy_words(input: &str) -> Option<Vec<String>> {
+    if input.contains(['"', '(', ')'])
+        || input.split_whitespace().any(|word| {
+            matches!(word, "OR" | "NOT" | "AND") || word.starts_with('-')
+        })
+    {
+        return None;
+    }
+    let query = search::parse_query(input)?;
+    let words: Vec<_> = query
+        .highlight_terms
+        .into_iter()
+        .map(|word| bible_domain::normalize::normalize(&word))
+        .filter(|word| word.chars().count() >= 3)
+        .collect();
+    (!words.is_empty()).then_some(words)
+}
+
+fn fuzzy_expr(
+    words: &[String],
+    mut terms_for: impl FnMut(&str) -> Result<Vec<String>>,
+) -> Result<Option<(String, Vec<(String, String)>)>> {
+    let mut clauses = Vec::with_capacity(words.len());
+    let mut corrections = Vec::new();
+    for word in words {
+        let terms = terms_for(word)?;
+        let Some(best) = terms.first() else {
+            return Ok(None);
+        };
+        corrections.push((word.clone(), best.clone()));
+        clauses.push(if terms.len() == 1 {
+            best.clone()
+        } else {
+            format!("( {} )", terms.join(" OR "))
+        });
+    }
+    Ok(Some((clauses.join(" "), corrections)))
 }
 
 fn group_hits_by_module<T: Clone>(
@@ -542,6 +682,22 @@ mod tests {
         search_bible(&services, "Бог", None, Corpus::All).unwrap();
         let meta2 = index.module_meta(&ModuleId::from("T")).unwrap().unwrap();
         assert_eq!(meta.built_at, meta2.built_at);
+    }
+
+    #[test]
+    fn misspelled_word_falls_back_to_the_vocabulary() {
+        let temp = TempDir::new("typo");
+        write_module(&temp.0, "T");
+        let services = services(&temp.0);
+
+        let result = search_bible(&services, "возлюбтл", None, Corpus::All).unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].label, "Ин 3:16");
+        assert!(
+            result
+                .fuzzy_corrections
+                .contains(&("возлюбтл".to_string(), "возлюбил".to_string()))
+        );
     }
 
     #[test]

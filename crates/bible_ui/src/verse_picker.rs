@@ -44,6 +44,8 @@ fn parse_reference_queries(
                 (!needle.is_empty()
                     && (short.starts_with(&needle)
                         || long.starts_with(&needle)
+                        || fuzzy_search::matches(&needle, &short)
+                        || fuzzy_search::matches(&needle, &long)
                         || short.contains(&needle)
                         || long.contains(&needle)))
                 .then_some(book.book_number)
@@ -100,6 +102,14 @@ fn reference_hits(
             }
         }
     }
+    // Keep deterministic ordering; the active module is promoted by the UI.
+    hits.sort_by(|left, right| {
+        left.module
+            .cmp(&right.module)
+            .then_with(|| left.book.cmp(&right.book))
+            .then_with(|| left.chapter.cmp(&right.chapter))
+            .then_with(|| left.verse.cmp(&right.verse))
+    });
     Ok(hits)
 }
 
@@ -148,6 +158,27 @@ pub(crate) fn open(
         }
         dialog.title(title).width(px(820.)).child(picker.clone())
     });
+}
+
+/// Pick a target for a personal parallel reference. `source` may cover a
+/// consecutive range; it is stored as one MyBible-compatible record.
+pub(crate) fn open_for_personal_cross_ref(
+    source: VerseRef,
+    preferred: Option<ModuleId>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open(
+        "Добавить параллельное место",
+        preferred,
+        move |picked, _, cx| {
+            shell::verse_context::add_user_cross_ref(app_services(cx), source, picked.reference)?;
+            crate::navigation::notify_annotations_changed(cx);
+            Ok(())
+        },
+        window,
+        cx,
+    );
 }
 
 /// Append a Scripture address to an existing comma-separated field.
@@ -395,7 +426,13 @@ impl VersePicker {
             let _ = this.update_in(window, |this, _, cx| {
                 this.reference_searching = false;
                 match result {
-                    Ok(hits) => {
+                    Ok(mut hits) => {
+                        // The selected module is a priority, never a filter.
+                        // It starts as the module of the reader tab that
+                        // opened this dialog.
+                        if let Some(preferred) = &this.module {
+                            hits.sort_by_key(|hit| hit.module != *preferred);
+                        }
                         this.reference_list.reset(hits.len());
                         this.reference_hits = Rc::new(hits);
                     }
@@ -741,15 +778,6 @@ impl VersePicker {
     fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
         use bible_domain::ids::OLD_TESTAMENT_BOUNDARY;
         let reference_query = self.reference_input.read(cx).value();
-        if !reference_query.trim().is_empty() {
-            return v_flex()
-                .size_full()
-                .min_h_0()
-                .gap_2()
-                .child(Input::new(&self.reference_input).small())
-                .child(self.render_reference_results(cx))
-                .into_any_element();
-        }
         let modules = Self::render_dropdown(
             "verse-picker-module",
             "Модуль Библии",
@@ -758,6 +786,16 @@ impl VersePicker {
             cx,
             Self::pick_module,
         );
+        if !reference_query.trim().is_empty() {
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .gap_2()
+                .child(Input::new(&self.reference_input).small())
+                .child(modules)
+                .child(self.render_reference_results(cx))
+                .into_any_element();
+        }
         let mut body = v_flex()
             .gap_2()
             .p_1()
@@ -894,7 +932,9 @@ impl VersePicker {
                                 reference: VerseRef::single(hit.book, hit.chapter, hit.verse),
                             };
                             let weak = weak.clone();
-                            let text = crate::text::unescape_markup_entities(&hit.text);
+                            // Reference search is deliberately a normal Bible
+                            // rendering: no Strong's numbers or morphology.
+                            let text = crate::verse_preview::plain_text(&hit.text);
                             v_flex()
                                 .id(("verse-picker-reference-hit", index))
                                 .p_2()
@@ -969,7 +1009,7 @@ impl VersePicker {
                                 reference: VerseRef::single(hit.book, hit.chapter, hit.verse),
                             };
                             let weak = weak.clone();
-                            let text = crate::text::unescape_markup_entities(&hit.text);
+                            let text = crate::verse_preview::plain_text(&hit.text);
                             v_flex()
                                 .id(("verse-picker-hit", index))
                                 .p_2()

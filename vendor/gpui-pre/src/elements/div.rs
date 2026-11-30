@@ -3399,6 +3399,12 @@ impl Interactivity {
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    // The app uses the platform secondary modifier (Cmd on
+                    // macOS, Ctrl elsewhere) for contextual font scaling.
+                    // Keep the content stationary during that gesture.
+                    if event.modifiers.secondary(cx) {
+                        return;
+                    }
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);

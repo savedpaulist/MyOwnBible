@@ -54,7 +54,9 @@ pub(crate) fn row_background(index: usize, cx: &App) -> Hsla {
 /// Shared, deliberately high-contrast pointer state for hand-built rows.
 pub(crate) fn hover_background(cx: &App) -> Hsla {
     use gpui_kit::component::ActiveTheme as _;
-    cx.theme().list_hover
+    // Alternating rows use `list_even`, selection uses accent. Keep hover on
+    // a clearly separate warm surface so it cannot be confused with either.
+    cx.theme().danger.opacity(0.12)
 }
 
 pub(crate) fn icon_size(cx: &App) -> Pixels {

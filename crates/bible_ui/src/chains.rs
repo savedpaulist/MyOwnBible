@@ -20,6 +20,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, popover::Popover};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use gpui_kit::assets::IconName;
 
 use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
 use bible_domain::ports::VerseSource as _;
@@ -611,12 +612,26 @@ impl ChainsPanel {
             let theme = cx.theme();
             (theme.muted_foreground, theme.border, theme.danger)
         };
-        let filter = self.filter_input.read(cx).value().trim().to_lowercase();
-        let visible: Vec<&shell::chains::ChainSummary> = self
+        let filter = bible_domain::normalize::normalize(self.filter_input.read(cx).value().trim());
+        let mut visible: Vec<_> = self
             .list
             .iter()
-            .filter(|chain| filter.is_empty() || chain.title.to_lowercase().contains(&filter))
+            .filter_map(|chain| {
+                if filter.is_empty() {
+                    Some((0, chain))
+                } else {
+                    fuzzy_search::score(&filter, &bible_domain::normalize::normalize(&chain.title))
+                        .map(|matched| (matched.score, chain))
+                }
+            })
             .collect();
+        if !filter.is_empty() {
+            visible.sort_by(|(left_score, left), (right_score, right)| {
+                right_score
+                    .cmp(left_score)
+                    .then_with(|| left.title.cmp(&right.title))
+            });
+        }
 
         let mut list_column = v_flex().w_full().gap_px();
         if visible.is_empty() {
@@ -632,7 +647,7 @@ impl ChainsPanel {
                     }),
             );
         }
-        for chain in visible {
+        for (_, chain) in visible {
             let id = chain.id.clone();
             let id_for_delete = chain.id.clone();
             let title = if chain.title.trim().is_empty() {
@@ -926,9 +941,42 @@ impl ChainsPanel {
             view.node.assertion.clone()
         };
 
+        // Compact edit/remove controls belong in the upper-right corner of a
+        // node. The structural actions remain in reading order: a cause above
+        // the node, a consequence below it.
+        let edit_id = node_id_for_delete.clone();
+        let delete_id = node_id_for_delete.clone();
+        let node_actions = h_flex()
+            .w_full()
+            .justify_end()
+            .gap_1()
+            .child(
+                Button::new(SharedString::from(format!("chain-edit-{edit_id}")))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Pencil)
+                    .text_color(cx.theme().accent)
+                    .tooltip(crate::i18n::tr_static("Изменить"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_form(Placement::Edit { node: edit_id.clone() }, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("chain-node-del-{delete_id}")))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .text_color(cx.theme().danger)
+                    .tooltip(crate::i18n::tr_static("Удалить"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_node(&delete_id, cx);
+                    })),
+            );
+
         let mut column = v_flex()
             .w_full()
             .gap_1()
+            .child(node_actions)
             .child(chips)
             .child(self.render_module_picker(Some(view), cx))
             .child(
@@ -976,38 +1024,7 @@ impl ChainsPanel {
                                 );
                             })),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "chain-edit-{node_id_for_delete}"
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label(crate::i18n::tr_static("Изменить"))
-                        .on_click(cx.listener({
-                            let node_id = node_id_for_delete.clone();
-                            move |this, _, window, cx| {
-                                this.start_form(
-                                    Placement::Edit {
-                                        node: node_id.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "chain-node-del-{node_id_for_delete}"
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label("✕")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = node_id_for_delete.clone();
-                            this.delete_node(&id, cx);
-                        })),
-                    ),
+                    ,
             );
         for (source, target, label) in outgoing {
             column = column.child(

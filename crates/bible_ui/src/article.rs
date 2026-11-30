@@ -30,6 +30,93 @@ pub fn blocks_to_html(blocks: &[ContentBlock]) -> String {
     blocks_to_html_with_lead_word(blocks, false)
 }
 
+/// Normalizes terms received from a search result.  Keeping this near the HTML
+/// serializer ensures that the viewer never attempts to mark an empty string
+/// or duplicates an overlapping match.
+pub(crate) fn search_highlight_terms(terms: &[String]) -> Vec<String> {
+    let mut terms = terms
+        .iter()
+        .map(|term| term.trim().to_string())
+        .filter(|term| !term.is_empty())
+        .collect::<Vec<_>>();
+    terms.sort_by_key(|term| std::cmp::Reverse(term.chars().count()));
+    terms.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    terms
+}
+
+/// Marks matches in text nodes only. The generated commentary HTML contains
+/// links and formatting tags, so a plain string replacement could corrupt an
+/// href or split an existing tag. This tiny tokenizer copies tags and entities
+/// verbatim, while wrapping only visible text in the supported `<mark>` tag.
+pub(crate) fn highlight_search_html(html: &str, terms: &[String]) -> String {
+    if terms.is_empty() {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0;
+    while cursor < html.len() {
+        if html.as_bytes()[cursor] == b'<' {
+            let end = html[cursor..]
+                .find('>')
+                .map(|offset| cursor + offset + 1)
+                .unwrap_or(html.len());
+            out.push_str(&html[cursor..end]);
+            cursor = end;
+            continue;
+        }
+        let end = html[cursor..]
+            .find('<')
+            .map(|offset| cursor + offset)
+            .unwrap_or(html.len());
+        highlight_html_text(&html[cursor..end], terms, &mut out);
+        cursor = end;
+    }
+    out
+}
+
+fn highlight_html_text(text: &str, terms: &[String], out: &mut String) {
+    let mut cursor = 0;
+    while cursor < text.len() {
+        // HTML entities are one visible character. Do not inject a mark into
+        // their spelling (for example into `&amp;`).
+        if text.as_bytes()[cursor] == b'&'
+            && let Some(end) = text[cursor..].find(';')
+        {
+            let end = cursor + end + 1;
+            out.push_str(&text[cursor..end]);
+            cursor = end;
+            continue;
+        }
+        let matched = terms
+            .iter()
+            .filter_map(|term| starts_with_casefolded(&text[cursor..], term))
+            .max();
+        if let Some(length) = matched {
+            out.push_str("<mark>");
+            out.push_str(&text[cursor..cursor + length]);
+            out.push_str("</mark>");
+            cursor += length;
+        } else {
+            let ch = text[cursor..].chars().next().expect("valid UTF-8 cursor");
+            out.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+}
+
+fn starts_with_casefolded(text: &str, term: &str) -> Option<usize> {
+    let mut text = text.char_indices();
+    let mut end = 0;
+    for wanted in term.chars() {
+        let (offset, actual) = text.next()?;
+        if !actual.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+        end = offset + actual.len_utf8();
+    }
+    Some(end)
+}
+
 /// Сериализация статьи для компактной панели «Слово».
 ///
 /// В узкой колонке границы абзацев плохо различимы, особенно когда модуль
@@ -508,5 +595,17 @@ mod tests {
             marks: TextMarks::default(),
         }])]);
         assert_eq!(html, "<p>a &lt; b &amp; &quot;c&quot;</p>");
+    }
+
+    #[test]
+    fn search_highlight_marks_visible_text_but_not_html() {
+        let terms = search_highlight_terms(&["Слово".to_string()]);
+        assert_eq!(
+            highlight_search_html(
+                r#"<p><a href="bibleown://dict/word">СЛОВО</a> &amp; слово</p>"#,
+                &terms,
+            ),
+            r#"<p><a href="bibleown://dict/word"><mark>СЛОВО</mark></a> &amp; <mark>слово</mark></p>"#,
+        );
     }
 }
