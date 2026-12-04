@@ -13,8 +13,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::setting::{
-    SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -58,6 +59,7 @@ pub struct SettingsPanel {
     status: Option<String>,
     pages: Option<Vec<SettingPage>>,
     system_fonts: Option<Vec<String>>,
+    mobile_page: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -87,10 +89,17 @@ impl Render for SettingsWindow {
             .clamp(0.8, 1.6);
         window.set_rem_size(px(16.0 * scale));
         let initial_setup = self.initial_setup;
+        let mobile = cfg!(target_os = "android");
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .child(
+            .children(mobile.then(|| {
+                div()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .bg(cx.theme().background)
+            }))
+            .children((!mobile).then(|| {
                 TitleBar::new().child(
                     h_flex()
                         .h_full()
@@ -106,8 +115,31 @@ impl Render for SettingsWindow {
                         } else {
                             crate::i18n::tr(cx, "Настройки").to_string()
                         }),
-                ),
-            )
+                )
+            }))
+            .children(mobile.then(|| {
+                h_flex()
+                    .h(px(48.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::i18n::tr(cx, "Настройки").to_string()),
+                    )
+                    .child(
+                        Button::new("close-mobile-settings")
+                            .ghost()
+                            .small()
+                            .label(crate::i18n::tr(cx, "Закрыть настройки"))
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+            }))
             .when(initial_setup, |this| {
                 this.child(
                     v_flex()
@@ -191,10 +223,17 @@ pub fn open_settings_window(cx: &mut App) {
             window_size.height = window_size.height.min(available.height * 0.9);
         }
         let bounds = Bounds::centered(None, window_size, cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.0), px(480.0))),
-            ..TitleBar::window_options()
+        let options = if cfg!(target_os = "android") {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            }
+        } else {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.0), px(480.0))),
+                ..TitleBar::window_options()
+            }
         };
         let result = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| SettingsWindow::new(window, cx))
@@ -282,6 +321,7 @@ impl SettingsPanel {
             status: None,
             pages: None,
             system_fonts: None,
+            mobile_page: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -544,7 +584,10 @@ impl SettingsPanel {
 
     /// Сохранить изменение до публикации события. Ошибки не проглатываются:
     /// если settings.json нельзя записать, новое значение не считается применённым.
-    pub(crate) fn persist_settings(cx: &mut App, patch: impl FnOnce(&mut shell::settings::Settings)) -> bool {
+    pub(crate) fn persist_settings(
+        cx: &mut App,
+        patch: impl FnOnce(&mut shell::settings::Settings),
+    ) -> bool {
         match shell::settings::update(app_services(cx), patch) {
             Ok(()) => {
                 set_save_status(
@@ -1812,11 +1855,76 @@ impl Render for SettingsPanel {
         if self.pages.is_none() {
             self.pages = Some(self.build_pages(cx));
         }
-        let settings =
-            Settings::new("bibleown-settings").pages(self.pages.iter().flatten().cloned());
+        let mobile = cfg!(target_os = "android");
+        let page_labels = [
+            crate::i18n::tr(cx, "Общие").to_string(),
+            crate::i18n::tr(cx, "Внешний вид").to_string(),
+            crate::i18n::tr(cx, "Редактор своей темы").to_string(),
+            crate::i18n::tr(cx, "Шрифты").to_string(),
+            crate::i18n::tr(cx, "Чтение").to_string(),
+            crate::i18n::tr(cx, "Копирование").to_string(),
+            crate::i18n::tr(cx, "Синхронизация").to_string(),
+            crate::i18n::tr(cx, "Переходы").to_string(),
+        ];
+        let page_count = self.pages.as_ref().map_or(0, Vec::len);
+        self.mobile_page = self.mobile_page.min(page_count.saturating_sub(1));
+        let selected_page = self.mobile_page;
+        let settings = Settings::new(if mobile {
+            format!("bibleown-settings-mobile-{selected_page}")
+        } else {
+            "bibleown-settings".to_string()
+        })
+        .pages(self.pages.iter().flatten().cloned())
+        .when(mobile, |settings| {
+            settings
+                .sidebar_width(px(0.))
+                .sidebar_size_range(px(0.)..px(1.))
+                .default_selected_index(SelectIndex {
+                    page_ix: selected_page,
+                    group_ix: None,
+                })
+        });
+        let mobile_page_menu = mobile.then(|| {
+            let weak = cx.weak_entity();
+            Button::new("mobile-settings-page-menu")
+                .w_full()
+                .justify_between()
+                .label(
+                    page_labels
+                        .get(selected_page)
+                        .cloned()
+                        .unwrap_or_else(|| crate::i18n::tr(cx, "Настройки").to_string()),
+                )
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (page_ix, label) in page_labels.iter().cloned().enumerate() {
+                        let weak = weak.clone();
+                        let label = if page_ix == selected_page {
+                            format!("✓ {label}")
+                        } else {
+                            label
+                        };
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |panel, cx| {
+                                panel.mobile_page = page_ix;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    menu
+                })
+        });
         v_flex()
             .size_full()
             .min_h_0()
+            .children(mobile_page_menu.map(|menu| {
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(menu)
+            }))
             .when_some(self.status.clone(), |this, status| {
                 this.child(
                     div()

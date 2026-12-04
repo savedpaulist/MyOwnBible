@@ -1,0 +1,12 @@
+{
+  "installed": {
+    "client_id": "108525654331-tlkmug1o0m2nefre3r2bkmn8hoopceic.apps.googleusercontent.com",
+    "project_id": "bibleown",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "client_secret": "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",
+    "redirect_uris": [
+      "http://localhost"
+    ]
+  }
+}

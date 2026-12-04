@@ -1,0 +1,93 @@
+use crate::android::jni::{self as jni_helpers, JniExt, JniResultExt as _};
+use jni::objects::JValue;
+
+pub fn launch_url(url: &str) -> Result<bool, String> {
+    let url = url.to_owned();
+    jni_helpers::with_env(|env| {
+        let activity = jni_helpers::activity(env)?;
+
+        let intent = create_view_intent(env, &url)?;
+
+        // activity.startActivity(intent)
+        let started = env
+            .call_method(
+                &activity,
+                jni::jni_str!("startActivity"),
+                jni::jni_sig!("(Landroid/content/Intent;)V"),
+                &[JValue::Object(&intent)],
+            )
+            .or_catch(
+                env,
+                jni::jni_str!("android/content/ActivityNotFoundException"),
+            )?;
+        Ok(started.is_some())
+    })
+}
+
+pub fn can_launch_url(url: &str) -> Result<bool, String> {
+    let url = url.to_owned();
+    jni_helpers::with_env(|env| {
+        let context = jni_helpers::application_context(env)?;
+
+        let intent = create_view_intent(env, &url)?;
+
+        // context.getPackageManager()
+        let pm = env
+            .call_method(
+                &context,
+                jni::jni_str!("getPackageManager"),
+                jni::jni_sig!("()Landroid/content/pm/PackageManager;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .or_clear(env)?;
+        if pm.is_null() {
+            return Err("getPackageManager returned null".into());
+        }
+
+        // pm.resolveActivity(intent, 0)
+        let resolved = env
+            .call_method(
+                &pm,
+                jni::jni_str!("resolveActivity"),
+                jni::jni_sig!("(Landroid/content/Intent;I)Landroid/content/pm/ResolveInfo;"),
+                &[JValue::Object(&intent), JValue::Int(0)],
+            )
+            .and_then(|v| v.l())
+            .or_clear(env)?;
+        Ok(!resolved.is_null())
+    })
+}
+
+/// Create an Intent(ACTION_VIEW, Uri.parse(url)).
+fn create_view_intent<'local>(
+    env: &mut jni::Env<'local>,
+    url: &str,
+) -> Result<jni::objects::JObject<'local>, String> {
+    // Uri.parse(url)
+    let jurl = env.new_string(url).e()?;
+    let uri = env
+        .call_static_method(
+            jni::jni_str!("android/net/Uri"),
+            jni::jni_str!("parse"),
+            jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+            &[JValue::Object(&jurl)],
+        )
+        .and_then(|v| v.l())
+        .or_clear(env)?;
+    if uri.is_null() {
+        return Err(format!("Uri.parse returned null for: {url}"));
+    }
+
+    // new Intent(ACTION_VIEW, uri)
+    let action_view = env.new_string("android.intent.action.VIEW").e()?;
+    let intent = env
+        .new_object(
+            jni::jni_str!("android/content/Intent"),
+            jni::jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
+            &[JValue::Object(&action_view), JValue::Object(&uri)],
+        )
+        .or_clear(env)?;
+
+    Ok(intent)
+}

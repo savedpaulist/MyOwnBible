@@ -13,7 +13,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::dock::{
     DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin, PanelId, panel_handle,
 };
-use gpui_kit::component::{ActiveTheme as _, IconName, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, TitleBar};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -40,7 +40,15 @@ const DOCK_ID: &str = "main-dock";
 // в левую менюшку (этап 15, sidebar.rs).
 // v6: settings moved from a central dock tab to a dedicated window.
 // v7: search moved from the bottom dock into the persistent left sidebar.
-const DOCK_VERSION: usize = 7;
+const DOCK_VERSION: usize = if cfg!(target_os = "android") { 9 } else { 7 };
+
+fn context_dock_placement() -> DockPlacement {
+    if cfg!(target_os = "android") {
+        DockPlacement::Bottom
+    } else {
+        DockPlacement::Right
+    }
+}
 
 pub struct WorkspaceView {
     dock_area: Entity<DockArea>,
@@ -64,6 +72,13 @@ pub struct WorkspaceView {
     /// Левая менюшка (этап 15): иконки остаются видимыми, контент
     /// раздела раскрывается/скрывается внутри SidebarView.
     sidebar: Entity<SidebarView>,
+    /// Android uses the sidebar as an overlay drawer instead of reserving
+    /// permanent horizontal space for the desktop rail.
+    mobile_sidebar_open: bool,
+    /// Full-screen Android settings surface. It deliberately stays in the
+    /// existing native window: closing a second GPUI window can stall the
+    /// Android event loop.
+    mobile_settings: Option<Entity<crate::settings::SettingsPanel>>,
     /// Открытые вкладки статей/комментариев (этап 15.2): ключ дедупликации
     /// → вкладка. Повторный клик по той же теме активирует существующую.
     /// Мёртвые WeakEntity вычищаются при ближайшем открытии.
@@ -97,7 +112,8 @@ impl WorkspaceView {
         // Hover-статья слова нужна только при закрытом правом dock. Панель
         // хранит это состояние централизованно, чтобы восстановленные и
         // позднее созданные вкладки чтения не зависели от порядка событий.
-        let right_panel_visible = dock_area.read(cx).is_dock_open(DockPlacement::Right);
+        let context_placement = context_dock_placement();
+        let right_panel_visible = dock_area.read(cx).is_dock_open(context_placement);
         crate::navigation::set_word_panel_visible(cx, right_panel_visible);
 
         // Debounce-запись раскладки: LayoutChanged летит на каждое
@@ -105,7 +121,7 @@ impl WorkspaceView {
         cx.subscribe_in(
             &dock_area,
             window,
-            |this, dock_area, event: &DockEvent, window, cx| {
+            move |this, dock_area, event: &DockEvent, window, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     let bottom_empty = dock_area
                         .read(cx)
@@ -116,7 +132,7 @@ impl WorkspaceView {
                             area.remove_dock(DockPlacement::Bottom, window, cx);
                         });
                     }
-                    let right_panel_visible = dock_area.read(cx).is_dock_open(DockPlacement::Right);
+                    let right_panel_visible = dock_area.read(cx).is_dock_open(context_placement);
                     crate::navigation::set_word_panel_visible(cx, right_panel_visible);
                     this.schedule_layout_save(&dock_area, window, cx);
                 }
@@ -154,6 +170,21 @@ impl WorkspaceView {
             &crate::navigation::bus(cx),
             window,
             |_, _, _: &crate::navigation::SettingsChanged, _, cx| cx.notify(),
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, _: &crate::navigation::CloseContextDock, window, cx| {
+                if this
+                    .dock_area
+                    .read(cx)
+                    .is_dock_open(context_dock_placement())
+                {
+                    this.toggle_dock(context_dock_placement(), window, cx);
+                }
+            },
         )
         .detach();
 
@@ -287,7 +318,7 @@ impl WorkspaceView {
             window,
             |this, _, event: &crate::navigation::OpenVerseSection, window, cx| {
                 let created =
-                    this.reveal_panel(ContextPanel::NAME, DockPlacement::Right, window, cx);
+                    this.reveal_panel(ContextPanel::NAME, context_dock_placement(), window, cx);
                 if created {
                     crate::navigation::bus(cx).update(cx, |_, cx| cx.emit(*event));
                 }
@@ -344,6 +375,8 @@ impl WorkspaceView {
             indexing_label: None,
             active_reader: None,
             sidebar,
+            mobile_sidebar_open: false,
+            mobile_settings: None,
             open_articles: HashMap::new(),
             open_notes: HashMap::new(),
             _save_layout_task: None,
@@ -381,6 +414,7 @@ impl WorkspaceView {
     fn reset_default_layout(dock_area: &Entity<DockArea>, window: &mut Window, cx: &mut App) {
         let reader = cx.new(|cx| ReaderPanel::new(window, cx));
         let context = cx.new(|cx| ContextPanel::new(window, cx));
+        let context_placement = context_dock_placement();
 
         dock_area.update(cx, |area, cx| {
             area.set_center(
@@ -389,14 +423,17 @@ impl WorkspaceView {
                 cx,
             );
             area.set_dock(
-                DockPlacement::Right,
+                context_placement,
                 DockLayout::tabs().panel_view(panel_handle(context), cx),
                 window,
                 cx,
             );
-            area.set_dock_size(DockPlacement::Right, px(320.), window, cx);
-            for placement in [DockPlacement::Left, DockPlacement::Right] {
+            area.set_dock_size(context_placement, px(320.), window, cx);
+            for placement in [DockPlacement::Left, context_placement] {
                 area.set_dock_collapsible(placement, true, window, cx);
+            }
+            if cfg!(target_os = "android") {
+                area.toggle_dock(context_placement, window, cx);
             }
         });
     }
@@ -540,6 +577,13 @@ impl WorkspaceView {
                         }
                         ChainsPanel::NAME => {
                             let panel = cx.new(|cx| ChainsPanel::new(window, cx));
+                            let id = PanelId::from(panel.entity_id());
+                            area.add_panel_view(panel_handle(panel), fallback, None, window, cx);
+                            id
+                        }
+                        crate::settings::SettingsPanel::NAME => {
+                            let panel =
+                                cx.new(|cx| crate::settings::SettingsPanel::new(window, cx));
                             let id = PanelId::from(panel.entity_id());
                             area.add_panel_view(panel_handle(panel), fallback, None, window, cx);
                             id
@@ -767,12 +811,8 @@ impl WorkspaceView {
             return;
         }
 
-        let tab = cx.new(|cx| ArticleTab::new_commentary_at(
-            cx,
-            module,
-            reference,
-            highlight_terms,
-        ));
+        let tab =
+            cx.new(|cx| ArticleTab::new_commentary_at(cx, module, reference, highlight_terms));
         let id = PanelId::from(tab.entity_id());
         self.open_articles.insert(key, tab.downgrade());
         self.dock_area.update(cx, |area, cx| {
@@ -831,7 +871,73 @@ impl WorkspaceView {
         can_forward: bool,
         location_label: Option<String>,
         cx: &mut Context<Self>,
-    ) -> TitleBar {
+    ) -> AnyElement {
+        if cfg!(target_os = "android") {
+            let location = location_label.unwrap_or_else(|| "BibleOWN".to_string());
+            let bottom = Button::new("mobile-toggle-bottom-panel")
+                .ghost()
+                .xsmall()
+                .w(px(44.))
+                .h(px(44.))
+                .child(Icon::new(IconName::PanelBottom).small())
+                .accessibility_label(crate::i18n::tr(cx, "Нижняя панель"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_dock(context_dock_placement(), window, cx);
+                }));
+            let left = Button::new("mobile-toggle-left-panel")
+                .ghost()
+                .xsmall()
+                .w(px(44.))
+                .h(px(44.))
+                .child(Icon::new(IconName::Menu).small())
+                .accessibility_label(crate::i18n::tr(cx, "Левая панель"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mobile_sidebar_open = !this.mobile_sidebar_open;
+                    if this.mobile_sidebar_open {
+                        this.sidebar
+                            .update(cx, |sidebar, cx| sidebar.show_content(cx));
+                    }
+                    cx.notify();
+                }));
+            let settings = Button::new("mobile-open-settings")
+                .ghost()
+                .xsmall()
+                .w(px(44.))
+                .h(px(44.))
+                .child(Icon::new(IconName::Settings).small())
+                .accessibility_label(crate::i18n::tr(cx, "Настройки"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.mobile_settings.is_none() {
+                        this.mobile_settings =
+                            Some(cx.new(|cx| crate::settings::SettingsPanel::new(window, cx)));
+                    }
+                    this.mobile_sidebar_open = false;
+                    cx.notify();
+                }));
+            return h_flex()
+                .id("mobile-title-bar")
+                .w_full()
+                .h(px(48.))
+                .flex_shrink_0()
+                .items_center()
+                .px_1()
+                .border_b_1()
+                .border_color(cx.theme().title_bar_border)
+                .bg(cx.theme().title_bar)
+                .child(left)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_center()
+                        .text_sm()
+                        .truncate()
+                        .child(location),
+                )
+                .child(bottom)
+                .child(settings)
+                .into_any_element();
+        }
         let back = icon_button(
             "history-back",
             IconName::ArrowLeft,
@@ -890,6 +996,7 @@ impl WorkspaceView {
                     .children(location_runner),
             )
             .child(div().flex_1())
+            .into_any_element()
     }
 }
 
@@ -971,11 +1078,18 @@ impl Render for WorkspaceView {
         let right_panel_toggle = icon_button(
             "toggle-right-dock-edge",
             IconName::PanelRight,
-            crate::i18n::tr(cx, "Правая панель"),
+            crate::i18n::tr(
+                cx,
+                if cfg!(target_os = "android") {
+                    "Нижняя панель"
+                } else {
+                    "Правая панель"
+                },
+            ),
             cx,
         )
         .on_click(cx.listener(|this, _, window, cx| {
-            this.toggle_dock(DockPlacement::Right, window, cx);
+            this.toggle_dock(context_dock_placement(), window, cx);
         }));
         let workspace_root = div()
             .id("workspace")
@@ -1007,7 +1121,10 @@ impl Render for WorkspaceView {
                 }),
             )
             .on_action(|_: &crate::navigation::IncreaseInterfaceScale, _, cx| {
-                let current = crate::services::app_services(cx).settings.read().interface_scale;
+                let current = crate::services::app_services(cx)
+                    .settings
+                    .read()
+                    .interface_scale;
                 if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
                     settings.interface_scale = (current + 0.1).clamp(0.8, 1.6);
                 }) {
@@ -1015,13 +1132,20 @@ impl Render for WorkspaceView {
                 }
             })
             .on_action(|_: &crate::navigation::DecreaseInterfaceScale, _, cx| {
-                let current = crate::services::app_services(cx).settings.read().interface_scale;
+                let current = crate::services::app_services(cx)
+                    .settings
+                    .read()
+                    .interface_scale;
                 if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
                     settings.interface_scale = (current - 0.1).clamp(0.8, 1.6);
                 }) {
                     crate::navigation::notify_settings_changed(cx);
                 }
             })
+            .children(
+                cfg!(target_os = "android")
+                    .then(|| div().h(px(32.)).flex_shrink_0().bg(cx.theme().background)),
+            )
             .child(title_bar)
             .child(
                 // Левая менюшка (этап 15) — вне DockArea: узкая полоса
@@ -1029,7 +1153,7 @@ impl Render for WorkspaceView {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar.clone())
+                    .children((!cfg!(target_os = "android")).then(|| self.sidebar.clone()))
                     .child(
                         div()
                             .flex_1()
@@ -1037,18 +1161,82 @@ impl Render for WorkspaceView {
                             .h_full()
                             .child(self.dock_area.clone()),
                     )
+                    .when(!cfg!(target_os = "android"), |layout| {
+                        layout.child(
+                            v_flex()
+                                .h_full()
+                                .w(px(36.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .pt_1()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().sidebar)
+                                .child(right_panel_toggle),
+                        )
+                    }),
+            )
+            .children(
+                (cfg!(target_os = "android") && self.mobile_sidebar_open).then(|| {
+                    let sidebar = self.sidebar.clone();
+                    div()
+                        .absolute()
+                        .top(px(80.))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .bg(black().opacity(0.42))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.mobile_sidebar_open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .h_full()
+                                .w_full()
+                                .max_w(px(410.))
+                                .bg(cx.theme().background)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(sidebar),
+                        )
+                }),
+            )
+            .children(self.mobile_settings.clone().map(|settings| {
+                v_flex()
+                    .absolute()
+                    .inset_0()
+                    .bg(cx.theme().background)
+                    .child(div().h(px(32.)).flex_shrink_0().bg(cx.theme().background))
                     .child(
-                        v_flex()
-                            .h_full()
-                            .w(px(36.))
+                        h_flex()
+                            .h(px(48.))
+                            .w_full()
                             .flex_shrink_0()
                             .items_center()
-                            .pt_1()
-                            .border_l_1()
+                            .px_3()
+                            .border_b_1()
                             .border_color(cx.theme().border)
-                            .bg(cx.theme().sidebar)
-                            .child(right_panel_toggle),
-                    ),
-            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(crate::i18n::tr(cx, "Настройки")),
+                            )
+                            .child(
+                                Button::new("close-mobile-settings")
+                                    .ghost()
+                                    .small()
+                                    .label(crate::i18n::tr(cx, "Закрыть настройки"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mobile_settings = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(settings))
+            }))
     }
 }

@@ -11,6 +11,9 @@ use crate::{AxisExt as _, InteractiveElementExt, TestSupportExt as _, theme::Act
 
 // Keep the painted divider at one pixel, but make the invisible grab band
 // forgiving enough for high-DPI displays and touchpads.
+#[cfg(target_os = "android")]
+pub(crate) const HANDLE_PADDING: Pixels = px(23.);
+#[cfg(not(target_os = "android"))]
 pub(crate) const HANDLE_PADDING: Pixels = px(7.);
 pub(crate) const HANDLE_SIZE: Pixels = px(1.);
 

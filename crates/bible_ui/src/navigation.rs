@@ -132,6 +132,10 @@ pub enum VerseSection {
 #[derive(Debug, Clone, Copy)]
 pub struct OpenVerseSection(pub VerseSection);
 
+/// Android close affordance in the bottom context panel.
+#[derive(Debug, Clone, Copy)]
+pub struct CloseContextDock;
+
 /// Пользовательские аннотации изменились (выделение/подчёркивание/цвет,
 /// комментарий к стиху). Чтение и панель «Контекст» перечитывают данные
 /// (architecture.md §5.3: add_annotation/remove_annotation).
@@ -299,6 +303,7 @@ impl EventEmitter<SearchExecute> for Navigation {}
 impl EventEmitter<OpenChain> for Navigation {}
 impl EventEmitter<ChainsChanged> for Navigation {}
 impl EventEmitter<OpenVerseSection> for Navigation {}
+impl EventEmitter<CloseContextDock> for Navigation {}
 impl EventEmitter<TagsChanged> for Navigation {}
 impl EventEmitter<OpenTagPicker> for Navigation {}
 impl EventEmitter<OpenChainPicker> for Navigation {}
@@ -324,6 +329,10 @@ pub fn init(cx: &mut App) {
 
 pub fn bus(cx: &App) -> Entity<Navigation> {
     cx.global::<NavBus>().0.clone()
+}
+
+pub fn request_close_context_dock(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(CloseContextDock));
 }
 
 pub fn history(cx: &App) -> Entity<HistoryStore> {

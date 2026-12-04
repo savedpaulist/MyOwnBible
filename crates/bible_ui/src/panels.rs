@@ -15,6 +15,7 @@ use crate::note_tab::{NoteTab, NoteTabPayload};
 use crate::notes::NotesPanel;
 use crate::reader::ReaderPanel;
 pub use crate::search::SearchPanel;
+use crate::settings::SettingsPanel;
 
 /// Регистрация всех типов панелей для восстановления раскладки.
 /// Вызывается один раз при старте приложения, до открытия окон.
@@ -102,6 +103,9 @@ pub fn register_all(cx: &mut App) {
     });
     register_panel(cx, ContextPanel::NAME, |_, window, cx| {
         panel_handle(cx.new(|cx| ContextPanel::new(window, cx)))
+    });
+    register_panel(cx, SettingsPanel::NAME, |_, window, cx| {
+        panel_handle(cx.new(|cx| SettingsPanel::new(window, cx)))
     });
     register_panel(cx, ChainsPanel::NAME, |_, window, cx| {
         panel_handle(cx.new(|cx| ChainsPanel::new(window, cx)))

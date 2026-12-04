@@ -1,0 +1,137 @@
+[workspace]
+members = [
+    "crates/fuzzy_search",
+    "crates/bible_domain",
+    "crates/mybible",
+    "crates/notes_core",
+    "crates/app_state",
+    "crates/shell",
+    "crates/bible_ui",
+    "crates/bible_android",
+    "vendor/sqlez",
+    "vendor/sqlez_macros",
+    "vendor/collections",
+    "vendor/path",
+    "vendor/gpui_util",
+    "vendor/gpui-mobile",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1"
+env_logger = "0.11"
+log = "0.4"
+parking_lot = "0.12.1"
+uuid = { version = "1.1", features = ["serde", "v7"] }
+chrono = "0.4"
+fuzzy_search = { path = "crates/fuzzy_search" }
+
+bible_domain = { path = "crates/bible_domain" }
+mybible = { path = "crates/mybible" }
+notes_core = { path = "crates/notes_core" }
+app_state = { path = "crates/app_state" }
+shell = { path = "crates/shell" }
+bible_ui = { path = "crates/bible_ui" }
+
+sqlez = { path = "vendor/sqlez" }
+sqlez_macros = { path = "vendor/sqlez_macros" }
+collections = { path = "vendor/collections" }
+
+# Скорость итераций, как в gpui-kit: тяжёлые библиотеки текста и раскладки
+# оптимизируем даже в dev, иначе отрисовка текста неприлично медленная.
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+resvg = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+smol = { opt-level = 3 }
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-pre-sum-tree = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+ropey = { opt-level = 3 }
+markdown = { opt-level = 3 }
+
+# --- Вендорные патчи -------------------------------------------------------
+# gpui-base 0.10.0 с патчем BibleOWN: тултип ссылки TextView привязан
+# к позиции появления, а не следует за указателем (src/text/inline.rs,
+# src/text/state.rs, помечено "BibleOWN patch"). При обновлении gpui-kit
+# проверить версию gpui-base и перенести патч.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
+gpui-base = { path = "vendor/gpui-base" }
+gpui-pre-wgpu = { path = "vendor/gpui-mobile/vendor/gpui-pre-wgpu" }
+
+[profile.release]
+strip = "symbols"
+
+# Android debug APKs are installed for interactive UI testing. Keep Gradle's
+# debuggable package, but optimize Rust enough for text layout and scrolling to
+# behave like the eventual release build on a phone.
+[profile.android-dev]
+inherits = "dev"
+opt-level = 2
+debug = "limited"
+strip = "debuginfo"
+
+# --- Само приложение: тонкий бинарник, вся логика в крейтах ---
+
+[package]
+name = "bibleown"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Runs the Android workspace composition on a desktop GPUI backend.  This is
+# intentionally a presentation-only switch: it lets us iterate on touch-sized
+# layout before the external Android host is available.
+mobile-layout-preview = ["bible_ui/mobile-layout-preview"]
+
+[dependencies]
+bible_ui.workspace = true
+shell.workspace = true
+
+# GPUI 0.3.12 precompiles its Metal library with a macOS 12 deployment
+# target. Compile the same shader source at application startup on macOS so
+# BibleOWN can run on Catalina (10.15) as well. The vendored macOS backend also
+# uses the legacy NSWorkspace file-type API instead of the macOS 11-only
+# UniformTypeIdentifiers framework.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-pre-platform = { version = "=0.3.12", features = ["runtime_shaders"] }
+
+[build-dependencies]
+embed-resource = "3.0"
+
+# Bundle metadata is retained for compatible third-party packagers. The
+# supported Catalina workflow uses scripts/build-macos.sh and the same assets.
+[package.metadata.bundle]
+name = "BibleOWN"
+identifier = "com.bibleown.desktop"
+icon = [
+    "resources/branding/windows/mob.ico",
+    "resources/branding/macos/mob.icns",
+    "resources/branding/mob-logo-master-1024.png",
+]
+category = "Education"
+short_description = "Bible study, notes, and synchronization"
+# Keep both common metadata spellings so optional packagers also emit 10.15.
+osx_minimum_system_version = "10.15"
+
+[package.metadata.bundle.osx]
+minimum_system_version = "10.15"

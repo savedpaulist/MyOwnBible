@@ -108,7 +108,47 @@ pub(crate) fn text_link(
     reference: VerseRef,
     preferred: Option<ModuleId>,
     cx: &App,
-) -> TextView {
+) -> AnyElement {
+    if cfg!(target_os = "android") {
+        let preview = read_clean(app_services(cx), &reference, preferred.clone())
+            .map(|(module, text)| (module.to_string(), text))
+            .unwrap_or_else(|| ("Модуль".to_string(), "Стих не найден.".to_string()));
+        let follow_preferred = preferred.clone();
+        return gpui_kit::component::hover_card::HoverCard::new(id)
+            .trigger(
+                div()
+                    .cursor_pointer()
+                    .text_size(px(crate::ui_scale::panel_font_size(cx, 14.)))
+                    .text_color(cx.theme().link)
+                    .child(label),
+            )
+            .content(move |_, _, cx| {
+                let preferred = follow_preferred.clone();
+                v_flex()
+                    .w(px(320.))
+                    .max_h(px(240.))
+                    .gap_2()
+                    .p_3()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(preview.0.clone()),
+                    )
+                    .child(div().text_sm().child(preview.1.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().accent)
+                            .child(crate::i18n::tr_static("Нажмите, чтобы перейти")),
+                    )
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        follow(reference, preferred.clone(), cx)
+                    })
+            })
+            .into_any_element();
+    }
     let html = article::blocks_to_html(&[ContentBlock::Paragraph(vec![ContentInline::Link {
         target: LinkTarget::Bible(reference),
         label,
@@ -116,6 +156,7 @@ pub(crate) fn text_link(
     with_preview_in(TextView::html(id, html), preferred.clone())
         .text_size(px(crate::ui_scale::panel_font_size(cx, 14.)))
         .on_link_click(move |_, _, _, cx| follow(reference, preferred.clone(), cx))
+        .into_any_element()
 }
 
 pub(crate) fn plain_text(raw: &str) -> String {

@@ -87,7 +87,76 @@ impl DockAreaRenderer for WorkspaceDock {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        self.base.render_dock(dock, content, window, cx)
+        let rendered = self.base.render_dock(dock, content, window, cx);
+        if !cfg!(target_os = "android")
+            || dock.placement() != DockPlacement::Bottom
+            || !dock.is_open()
+        {
+            return rendered;
+        }
+
+        let dock = dock.clone();
+        let touch_drag = Rc::new(Cell::new(None::<(Point<Pixels>, Pixels)>));
+        let touch_layer = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                let dock = dock.clone();
+                let touch_drag = touch_drag.clone();
+                window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                    if !phase.bubble() {
+                        return;
+                    }
+                    if event.phase == TouchPhase::Started {
+                        if window.default_prevented() || !hitbox.is_hovered(window) {
+                            return;
+                        }
+                        window.prevent_default();
+                        touch_drag.set(Some((event.start_position, dock.size())));
+                    }
+                    let Some((start, initial_size)) = touch_drag.get() else {
+                        return;
+                    };
+                    if event.start_position != start {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    match event.phase {
+                        TouchPhase::Started | TouchPhase::Moved => {
+                            let viewport_height = window.viewport_size().height;
+                            let maximum = (viewport_height - px(120.)).max(px(96.));
+                            let next = (initial_size + start.y - event.position.y)
+                                .max(px(96.))
+                                .min(maximum);
+                            dock.resize_to(point(px(0.), viewport_height - next), window, cx);
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => {
+                            touch_drag.set(None);
+                            dock.end_resize(window, cx);
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h(px(36.));
+        div()
+            .relative()
+            .size_full()
+            .child(rendered)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(6.))
+                    .bg(cx.theme().border),
+            )
+            .child(touch_layer)
+            .into_any_element()
     }
     fn build_placeholder(
         &self,
@@ -327,7 +396,7 @@ fn sized_tabs(
                 .items_center()
                 .children(panel.title_suffix(window, cx))
                 .children(panel.toolbar_buttons(window, cx).into_iter().flatten())
-                .child(
+                .children((!cfg!(target_os = "android")).then(|| {
                     Button::new("workspace-sized-tab-menu")
                         .ghost()
                         .xsmall()
@@ -356,8 +425,8 @@ fn sized_tabs(
                                 );
                             }
                             menu
-                        }),
-                )
+                        })
+                }))
         });
     let bar = TabBar::new("workspace-sized-tabs")
         .with_size(size)

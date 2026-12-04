@@ -1576,7 +1576,8 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::assets::IconName;
-        let collapsed = self.collapsed;
+        let mobile = cfg!(target_os = "android");
+        let collapsed = if mobile { true } else { self.collapsed };
         let rail_background = cx.theme().sidebar;
         let rail_foreground = cx.theme().sidebar_foreground;
         let menu = [
@@ -1673,7 +1674,7 @@ impl Render for SidebarView {
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_content(cx))),
             )
-            .child(
+            .children((!mobile).then(|| {
                 rail_button(
                     "open-settings",
                     IconName::Settings,
@@ -1681,12 +1682,13 @@ impl Render for SidebarView {
                     !collapsed,
                     false,
                 )
-                .on_click(|_, _, cx| crate::settings::open_settings_window(cx)),
-            );
+                .on_click(|_, _, cx| crate::settings::open_settings_window(cx))
+            }));
         let section = self.section;
         let content = self.render_content(cx);
         let mut layout = h_flex()
             .h_full()
+            .when(mobile, |layout| layout.w_full())
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<ResizeSidebar>, _, cx| {
                     let drag = event.drag(cx);
@@ -1720,16 +1722,21 @@ impl Render for SidebarView {
             layout = layout.child(
                 div()
                     .relative()
-                    .w(self.content_width)
+                    .when(!mobile, |content| content.w(self.content_width))
+                    .when(mobile, |content| content.flex_1().min_w_0())
                     .flex_shrink_0()
                     .h_full()
                     .min_h_0()
                     .border_r_1()
                     .border_color(cx.theme().border)
                     .on_scroll(|event: &ScrollEvent, _, cx| {
-                        if !event.modifiers.secondary(cx) { return; }
+                        if !event.modifiers.secondary(cx) {
+                            return;
+                        }
                         let delta = event.delta.pixel_delta(px(16.)).y;
-                        if delta.abs() < px(12.) { return; }
+                        if delta.abs() < px(12.) {
+                            return;
+                        }
                         let step = if delta > px(0.) { 1.0 } else { -1.0 };
                         let current = app_services(cx).settings.read().left_panel_font_size;
                         if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
