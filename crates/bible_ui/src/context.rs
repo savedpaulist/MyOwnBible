@@ -17,7 +17,7 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, TabGroup};
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -100,6 +100,7 @@ impl SelectItem for DictOption {
 
 pub struct ContextPanel {
     focus_handle: FocusHandle,
+    tab_group: Option<WeakEntity<TabGroup>>,
     word: Option<shell::WordDescription>,
     context: Option<shell::VerseContextViewModel>,
     /// Активный стих целиком — из него строится якорь комментария
@@ -272,6 +273,7 @@ impl ContextPanel {
 
         let mut this = Self {
             focus_handle: cx.focus_handle(),
+            tab_group: None,
             word: None,
             context,
             location,
@@ -1384,14 +1386,49 @@ impl ContextPanel {
                     .primary()
                     .small()
                     .compact()
+                    .w(px(44.))
                     .h(px(36.))
-                    .px_2()
-                    .label(crate::i18n::tr(cx, "Слово ⋮"))
+                    .px_0()
+                    .label("…")
                     .accessibility_label(crate::i18n::tr_static("Контекстное меню слова"))
                     .dropdown_menu(move |menu, _, _| {
                         crate::reader::ReaderPanel::word_preview_menu(menu, description.clone())
                     })
             });
+        let zoom_group = self.tab_group.as_ref().and_then(WeakEntity::upgrade);
+        let zoomed = zoom_group
+            .as_ref()
+            .is_some_and(|group| group.read(cx).is_zoomed());
+        let zoom = zoom_group.map(|group| {
+            Button::new("mobile-context-zoom")
+                .ghost()
+                .small()
+                .compact()
+                .w(px(40.))
+                .h(px(36.))
+                .icon(if zoomed {
+                    gpui_kit::assets::IconName::ZoomOut
+                } else {
+                    gpui_kit::assets::IconName::ZoomIn
+                })
+                .accessibility_label(if zoomed {
+                    crate::i18n::tr(cx, "Восстановить размер")
+                } else {
+                    crate::i18n::tr(cx, "Развернуть вкладку")
+                })
+                .on_click(move |_, window, cx| {
+                    group.update(cx, |group, cx| group.toggle_zoom(window, cx));
+                })
+        });
+        let close = Button::new("mobile-context-close")
+            .ghost()
+            .small()
+            .compact()
+            .w(px(40.))
+            .h(px(36.))
+            .icon(IconName::Close)
+            .accessibility_label(crate::i18n::tr_static("Закрыть нижнюю панель"))
+            .on_click(|_, _, cx| navigation::request_close_context_dock(cx));
 
         h_flex()
             .w_full()
@@ -1404,16 +1441,8 @@ impl ContextPanel {
             .child(section_menu)
             .children(word_actions)
             .child(div().flex_1())
-            .child(
-                Button::new("close-mobile-context-panel")
-                    .ghost()
-                    .small()
-                    .w(px(36.))
-                    .h(px(36.))
-                    .icon(IconName::Close)
-                    .accessibility_label(crate::i18n::tr_static("Закрыть нижнюю панель"))
-                    .on_click(|_, _, cx| navigation::request_close_context_dock(cx)),
-            )
+            .children(zoom)
+            .child(close)
             .into_any_element()
     }
 
@@ -1504,16 +1533,6 @@ impl ContextPanel {
                     .text_color(cx.theme().muted_foreground)
                     .child(context.module.to_string()),
             )
-            .children(crate::mobile::is_mobile_layout().then(|| {
-                Button::new("close-mobile-context-panel")
-                    .ghost()
-                    .small()
-                    .w(px(44.))
-                    .h(px(44.))
-                    .icon(IconName::Close)
-                    .accessibility_label(crate::i18n::tr_static("Закрыть нижнюю панель"))
-                    .on_click(|_, _, cx| navigation::request_close_context_dock(cx))
-            }))
             .into_any_element()
     }
 }
@@ -1530,14 +1549,19 @@ impl BasePanel for ContextPanel {
     fn panel_name(&self) -> &'static str {
         Self::NAME
     }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
+        self.tab_group = Some(group);
+    }
 }
 
 impl Panel for ContextPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.context
-            .as_ref()
-            .map(|context| context.reference_label.clone())
-            .unwrap_or_default()
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::tr(cx, "Контекст").to_string().into())
+    }
+
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::i18n::tr(cx, "Контекст").to_string()
     }
 }
 

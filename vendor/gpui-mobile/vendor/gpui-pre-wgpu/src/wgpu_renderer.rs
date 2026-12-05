@@ -94,7 +94,7 @@ struct GammaParams {
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
-    _pad: u32,
+    direct_text_mask: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -1466,7 +1466,9 @@ impl WgpuRendererCore {
             grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
             subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
             is_bgr: self.is_bgr as u32,
-            _pad: 0,
+            direct_text_mask: (cfg!(target_os = "android")
+                && self.adapter_info.backend == wgpu::Backend::Gl)
+                as u32,
         };
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],

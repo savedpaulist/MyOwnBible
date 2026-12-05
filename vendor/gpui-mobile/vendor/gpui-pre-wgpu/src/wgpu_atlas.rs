@@ -33,6 +33,7 @@ struct WgpuAtlasTextures {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     max_texture_size: u32,
+    monochrome_texture_format: wgpu::TextureFormat,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
     pending_uploads: Vec<PendingUpload>,
@@ -56,6 +57,7 @@ impl WgpuAtlas {
             device,
             queue,
             max_texture_size,
+            monochrome_texture_format: wgpu::TextureFormat::R8Unorm,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
             pending_uploads: Vec::new(),
@@ -64,11 +66,23 @@ impl WgpuAtlas {
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
-        Self::new(
+        let atlas = Self::new(
             context.device.clone(),
             context.queue.clone(),
             context.color_texture_format(),
-        )
+        );
+        if matches!(
+            context.backend(),
+            crate::WgpuBackend::Gl | crate::WgpuBackend::Native(wgpu::Backend::Gl)
+        ) {
+            // Some Android Adreno GL drivers expose R8Unorm but return zeroes
+            // when the texture is sampled, leaving every glyph invisible. A
+            // four-channel atlas is slightly larger but uses the best-tested
+            // texture path and also avoids driver crashes during font changes.
+            atlas.0.lock().backend.monochrome_texture_format =
+                context.color_texture_format();
+        }
+        atlas
     }
 
     pub fn before_frame(&self) {
@@ -104,6 +118,14 @@ impl WgpuAtlas {
         self.0.lock().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
+            textures.monochrome_texture_format = if matches!(
+                context.backend(),
+                crate::WgpuBackend::Gl | crate::WgpuBackend::Native(wgpu::Backend::Gl)
+            ) {
+                context.color_texture_format()
+            } else {
+                wgpu::TextureFormat::R8Unorm
+            };
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
@@ -198,7 +220,7 @@ impl WgpuAtlasTextures {
 
         let size = min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE);
         let format = match kind {
-            AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
+            AtlasTextureKind::Monochrome => self.monochrome_texture_format,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
 
@@ -258,7 +280,7 @@ impl WgpuAtlasTextures {
         let data = self
             .storage
             .get(id)
-            .map(|texture| swizzle_upload_data(bytes, texture.format))
+            .map(|texture| upload_data(bytes, id.kind, texture.format))
             .unwrap_or_else(|| bytes.to_vec());
 
         self.pending_uploads
@@ -379,7 +401,14 @@ impl WgpuAtlasTexture {
     }
 }
 
-fn swizzle_upload_data(bytes: &[u8], format: wgpu::TextureFormat) -> Vec<u8> {
+fn upload_data(
+    bytes: &[u8],
+    kind: AtlasTextureKind,
+    format: wgpu::TextureFormat,
+) -> Vec<u8> {
+    if kind == AtlasTextureKind::Monochrome && format != wgpu::TextureFormat::R8Unorm {
+        return bytes.iter().flat_map(|&alpha| [alpha; 4]).collect();
+    }
     match format {
         wgpu::TextureFormat::Rgba8Unorm => {
             let mut data = bytes.to_vec();
@@ -398,6 +427,18 @@ mod tests {
     use gpui::block_on;
     use gpui::{ImageId, RenderImageParams};
     use std::sync::Arc;
+
+    #[test]
+    fn expands_monochrome_masks_for_rgba_atlas() {
+        assert_eq!(
+            upload_data(
+                &[0, 64, 255],
+                AtlasTextureKind::Monochrome,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            [0, 0, 0, 0, 64, 64, 64, 64, 255, 255, 255, 255]
+        );
+    }
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         block_on(async {

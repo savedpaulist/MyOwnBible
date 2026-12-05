@@ -29,6 +29,7 @@ use crate::context::ContextPanel;
 use crate::note_tab::NoteTab;
 use crate::panels::SearchPanel;
 use crate::reader::ReaderPanel;
+use crate::services::app_services;
 use crate::sidebar::SidebarView;
 
 /// Идентификатор и версия схемы раскладки. Версию поднимаем, когда дефолтная
@@ -174,6 +175,32 @@ impl WorkspaceView {
             &crate::navigation::bus(cx),
             window,
             |_, _, _: &crate::navigation::SettingsChanged, _, cx| cx.notify(),
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, event: &crate::navigation::OpenMobileUsage, window, cx| {
+                if let Some(reader) = this.active_reader.as_ref().and_then(WeakEntity::upgrade) {
+                    reader.update(cx, |reader, cx| {
+                        reader.open_usage(event.0.clone(), window, cx)
+                    });
+                }
+                this.mobile_sidebar_open = false;
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, _: &crate::navigation::CloseMobileUsage, window, cx| {
+                if let Some(reader) = this.active_reader.as_ref().and_then(WeakEntity::upgrade) {
+                    reader.update(cx, |reader, cx| reader.close_usage(window, cx));
+                }
+            },
         )
         .detach();
 
@@ -372,7 +399,7 @@ impl WorkspaceView {
                     let label = Self::indexing_label(cx);
                     if label != this.indexing_label {
                         this.indexing_label = label;
-                        cx.notify();
+                        cx.refresh_windows();
                     }
                 });
                 if updated.is_err() {
@@ -437,6 +464,61 @@ impl WorkspaceView {
         }
         label.push('…');
         Some(label)
+    }
+
+    fn handle_scroll_hotkey(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_focused_text_input() {
+            return;
+        }
+        let keystroke = event.keystroke.unparse(cx.platform_info().os);
+        let settings = app_services(cx).settings.read();
+        let command = if settings.scroll_up_hotkey.as_deref() == Some(keystroke.as_str()) {
+            Some((false, settings.scroll_up_mode))
+        } else if settings.scroll_down_hotkey.as_deref() == Some(keystroke.as_str()) {
+            Some((true, settings.scroll_down_mode))
+        } else {
+            None
+        };
+        drop(settings);
+        let Some((down, mode)) = command else {
+            return;
+        };
+        let Some(panel) = self.dock_area.read(cx).focused_panel(window, cx) else {
+            return;
+        };
+        let handled = match panel.panel_name(cx) {
+            ReaderPanel::NAME => {
+                panel
+                    .view()
+                    .downcast::<ReaderPanel>()
+                    .ok()
+                    .is_some_and(|reader| {
+                        reader.update(cx, |reader, cx| reader.scroll_from_hotkey(down, mode, cx));
+                        true
+                    })
+            }
+            ArticleTab::NAME => panel
+                .view()
+                .downcast::<ArticleTab>()
+                .ok()
+                .is_some_and(|article| {
+                    article.update(cx, |article, cx| article.scroll_from_hotkey(down, mode, cx));
+                    true
+                }),
+            NoteTab::NAME => panel.view().downcast::<NoteTab>().ok().is_some_and(|note| {
+                note.update(cx, |note, cx| note.scroll_from_hotkey(down, mode, cx));
+                true
+            }),
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
     }
 
     /// Дефолтная раскладка (architecture.md §6.1): справа «Verse», снизу
@@ -1130,6 +1212,7 @@ impl Render for WorkspaceView {
                 root.font_family(ui_font_family)
             });
         workspace_root
+            .on_key_down(cx.listener(Self::handle_scroll_hotkey))
             .on_action(|_: &crate::navigation::NavigateBack, _, cx| {
                 crate::navigation::history_go_back(cx);
             })

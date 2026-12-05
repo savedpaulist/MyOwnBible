@@ -13,11 +13,13 @@ use serde_json::{Value, json};
 use crate::services::app_services;
 
 const EVERFOREST_JSON: &str = include_str!("../assets/themes/everforest.json");
+const E_INK_JSON: &str = include_str!("../assets/themes/e_ink.json");
 include!(concat!(env!("OUT_DIR"), "/embedded_zed_themes.rs"));
 
 /// Theme applied when a saved theme has disappeared or cannot be loaded.
 pub const DEFAULT_THEME: &str = "Everforest Dark Hard";
 pub const CUSTOM_THEME_NAME: &str = "Моя тема";
+const PREVIEW_THEME_FAMILY: &str = "__preview__";
 
 /// Every independently configurable token used by BibleOWN's generated
 /// palettes. Component-specific foregrounds and interaction states remain
@@ -98,6 +100,9 @@ pub fn init(cx: &mut App) {
     if let Err(error) = ThemeRegistry::global_mut(cx).load_themes_from_str(EVERFOREST_JSON) {
         log::error!("failed to load built-in themes: {error:#}");
         return;
+    }
+    if let Err(error) = ThemeRegistry::global_mut(cx).load_themes_from_str(E_INK_JSON) {
+        log::error!("failed to load E-ink theme: {error:#}");
     }
 
     load_zed_themes(cx);
@@ -183,13 +188,44 @@ pub fn generate_from_background(
 ) -> Result<Vec<String>, String> {
     let user_name = normalise_user_theme_name(user_name);
     let names = register_generated_themes(background, &user_name, cx)?;
+    let selected = names
+        .first()
+        .cloned()
+        .ok_or_else(|| "Не удалось создать аналоговую тему".to_string())?;
     let background = normalise_hex(background)?;
     shell::settings::update(app_services(cx), |settings| {
         settings.theme_generator_background = background;
         settings.theme_generator_name = user_name;
+        settings.theme = selected.clone();
     })
     .map_err(|error| error.to_string())?;
+    apply(&selected, cx);
     Ok(names)
+}
+
+/// Apply the analogous generated palette without touching settings.json.
+/// The temporary family is hidden from the theme chooser and is replaced on
+/// every slider movement, so live preview does not create persistent themes.
+pub fn preview_analogous(background: &str, cx: &mut App) -> Result<(), String> {
+    // ThemeRegistry intentionally never overwrites an existing name. Reusing
+    // one preview name therefore kept applying the very first slider value.
+    // Give each RGB value a deterministic hidden family: moving the sliders
+    // repeatedly now applies every intermediate colour, while revisiting the
+    // same colour reuses its already registered preview.
+    let preview_family = preview_family_name(background)?;
+    let names = register_generated_themes(background, &preview_family, cx)?;
+    let name = names
+        .first()
+        .ok_or_else(|| "Не удалось создать предпросмотр темы".to_string())?;
+    apply(name, cx);
+    Ok(())
+}
+
+fn preview_family_name(background: &str) -> Result<String, String> {
+    Ok(format!(
+        "{PREVIEW_THEME_FAMILY}-{}",
+        normalise_hex(background)?.trim_start_matches('#')
+    ))
 }
 
 fn register_generated_themes(
@@ -442,8 +478,28 @@ pub fn available(cx: &App) -> Vec<SharedString> {
     ThemeRegistry::global(cx)
         .sorted_themes()
         .into_iter()
+        .filter(|config| !config.name.contains(PREVIEW_THEME_FAMILY))
         .map(|config| config.name.clone())
         .collect()
+}
+
+/// Select the previous or next registered theme, wrapping at both ends.
+pub fn select_adjacent(forward: bool, cx: &mut App) {
+    let themes = available(cx);
+    if themes.is_empty() {
+        return;
+    }
+    let current = app_services(cx).settings.read().theme.clone();
+    let index = themes
+        .iter()
+        .position(|name| name.as_ref() == current)
+        .unwrap_or(0);
+    let next = if forward {
+        (index + 1) % themes.len()
+    } else {
+        index.checked_sub(1).unwrap_or(themes.len() - 1)
+    };
+    select(themes[next].as_ref(), cx);
 }
 
 /// Apply one registered palette and the saved global typography.
@@ -888,8 +944,25 @@ mod tests {
     use super::{
         CUSTOM_THEME_FIELDS, DEFAULT_THEME, EMBEDDED_ZED_THEMES, EVERFOREST_JSON,
         convert_zed_theme_family, hsl_to_rgb, normalise_hex, normalise_user_theme_name,
-        parse_zed_json, rgb_from_hex, rgb_hex, rgb_to_hsl, rotate_hue, wrap_hue,
+        parse_zed_json, preview_family_name, rgb_from_hex, rgb_hex, rgb_to_hsl, rotate_hue,
+        wrap_hue,
     };
+
+    #[test]
+    fn live_preview_uses_a_stable_name_per_colour() {
+        assert_eq!(
+            preview_family_name("#112233").unwrap(),
+            "__preview__-112233"
+        );
+        assert_ne!(
+            preview_family_name("#112233").unwrap(),
+            preview_family_name("#122233").unwrap()
+        );
+        assert_eq!(
+            preview_family_name("#112233").unwrap(),
+            preview_family_name("112233").unwrap()
+        );
+    }
 
     #[test]
     fn embedded_theme_set_parses_with_six_themes() {

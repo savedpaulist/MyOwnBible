@@ -63,11 +63,33 @@ pub(crate) fn page() -> SettingPage {
         ]),
         SettingGroup::new().title(crate::i18n::tr_static("Перенос данных")).items([
             SettingItem::render(|_, _, cx| {
-                v_flex().gap_2()
+                let mobile = crate::mobile::is_mobile_layout();
+                let export = path_button(
+                    "sync-export",
+                    crate::i18n::tr_static("Экспортировать…"),
+                    PathAction::Export,
+                    cx,
+                )
+                .when(mobile, |button| button.w_full().h(px(44.)));
+                let import = path_button(
+                    "sync-import",
+                    crate::i18n::tr_static("Импортировать…"),
+                    PathAction::Import,
+                    cx,
+                )
+                .when(mobile, |button| button.w_full().h(px(44.)));
+                let actions = if mobile {
+                    v_flex().w_full()
+                } else {
+                    h_flex()
+                }
+                .min_w_0()
+                .gap_2()
+                .child(export)
+                .child(import);
+                v_flex().w_full().min_w_0().gap_2()
                     .child(crate::i18n::tr_static("Экспорт создаёт папку с заметками Markdown и файлом bibleown.json. Для экспорта и импорта Google Drive не требуется."))
-                    .child(h_flex().gap_2()
-                        .child(path_button("sync-export", crate::i18n::tr_static("Экспортировать…"), PathAction::Export, cx))
-                        .child(path_button("sync-import", crate::i18n::tr_static("Импортировать…"), PathAction::Import, cx)))
+                    .child(actions)
                     .when_some(cx.global::<SyncUi>().message.clone(), |this, message| this.child(message))
             }),
         ]),
@@ -75,6 +97,7 @@ pub(crate) fn page() -> SettingPage {
 }
 
 fn render_connection(cx: &App) -> AnyElement {
+    let mobile = crate::mobile::is_mobile_layout();
     let ui = cx.global::<SyncUi>();
     let status = ui.service.status();
     let running = ui.running || status.busy;
@@ -86,7 +109,65 @@ fn render_connection(cx: &App) -> AnyElement {
         crate::i18n::tr_static("Google Drive отключён")
     };
     let theme = cx.theme();
-    v_flex().gap_2()
+    let actions = if mobile { v_flex().w_full() } else { h_flex() }
+        .min_w_0()
+        .gap_2()
+        .when(!status.connected, |this| {
+            this.child(
+                Button::new("sync-sign-in")
+                    .small()
+                    .primary()
+                    .when(mobile, |button| button.w_full().h(px(44.)))
+                    .label(crate::i18n::tr(cx, "Подключить Google Drive"))
+                    .disabled(running || !status.configured)
+                    .on_click(|_, _, cx| sign_in(cx)),
+            )
+            .when(!status.bundled_client, |this| {
+                this.child(
+                    path_button(
+                        "sync-config",
+                        crate::i18n::tr_static("OAuth-клиент…"),
+                        PathAction::Configure,
+                        cx,
+                    )
+                    .when(mobile, |button| button.w_full().h(px(44.))),
+                )
+            })
+        })
+        .when(status.connected, |this| {
+            this.child(
+                Button::new("sync-now")
+                    .small()
+                    .primary()
+                    .when(mobile, |button| button.w_full().h(px(44.)))
+                    .label(crate::i18n::tr(cx, "Синхронизировать сейчас"))
+                    .disabled(running)
+                    .on_click(|_, _, cx| sync_now(cx)),
+            )
+            .child(
+                Button::new("sync-sign-in-again")
+                    .small()
+                    .when(mobile, |button| button.w_full().h(px(44.)))
+                    .label(crate::i18n::tr(cx, "Переподключить…"))
+                    .disabled(running)
+                    .on_click(|_, _, cx| sign_in(cx)),
+            )
+            .child(
+                Button::new("sync-sign-out")
+                    .small()
+                    .ghost()
+                    .when(mobile, |button| button.w_full().h(px(44.)))
+                    .label(crate::i18n::tr(cx, "Выйти из Google-аккаунта"))
+                    .disabled(running)
+                    .on_click(|_, _, cx| {
+                        run(cx, |service, _| {
+                            service.disconnect()?;
+                            Ok(Outcome::default())
+                        })
+                    }),
+            )
+        });
+    v_flex().w_full().min_w_0().gap_2()
         .child(crate::i18n::tr_static("Заметки из выбранной папки и записи для изучения Библии синхронизируются напрямую с вашим Google Drive."))
         .child(div().text_color(theme.muted_foreground).child(state))
         .when_some(status.last_success.filter(|_| status.connected), |this, time| {
@@ -106,23 +187,7 @@ fn render_connection(cx: &App) -> AnyElement {
             this.child(div().text_color(theme.muted_foreground).child(label))
         })
         .when_some(status.error, |this, error| this.child(div().text_color(theme.danger).child(error)))
-        .child(h_flex().gap_2()
-            .when(!status.connected, |this| this
-                .child(Button::new("sync-sign-in").small().primary().label(crate::i18n::tr(cx, "Подключить Google Drive"))
-                    .disabled(running || !status.configured)
-                    .on_click(|_, _, cx| sign_in(cx)))
-                .when(!status.bundled_client, |this| this
-                    .child(path_button("sync-config", crate::i18n::tr_static("OAuth-клиент…"), PathAction::Configure, cx))))
-            .when(status.connected, |this| this
-                .child(Button::new("sync-now").small().primary().label(crate::i18n::tr(cx, "Синхронизировать сейчас"))
-                    .disabled(running).on_click(|_, _, cx| sync_now(cx)))
-                .child(Button::new("sync-sign-in-again").small().label(crate::i18n::tr(cx, "Переподключить…"))
-                    .disabled(running).on_click(|_, _, cx| sign_in(cx)))
-                .child(Button::new("sync-sign-out").small().ghost().label(crate::i18n::tr(cx, "Выйти из Google-аккаунта"))
-                    .disabled(running).on_click(|_, _, cx| run(cx, |service, _| {
-                        service.disconnect()?;
-                        Ok(Outcome::default())
-                    })))))
+        .child(actions)
         .when(!status.configured, |this| this.child(
             div().text_color(theme.muted_foreground).child(crate::i18n::tr(cx, "Выберите JSON-файл OAuth-клиента Google типа Desktop app.")),
         ))

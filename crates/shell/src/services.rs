@@ -303,6 +303,7 @@ pub fn word_usage(
         .as_ref()
         .map(|strong| description.strong.clone().unwrap_or_else(|| strong.clone()))
         .unwrap_or_else(|| description.word.clone());
+    let show_critical_text = services.settings.read().show_critical_text;
     let mut registry = services.registry.lock();
     let books = registry.books_of(&description.module);
     let mut rows = Vec::with_capacity(books.len());
@@ -313,7 +314,8 @@ pub fn word_usage(
         let mut count = 0usize;
         let mut hits = Vec::new();
         for (chapter, verse, raw) in verses {
-            let parsed = bible_domain::verse::parse_verse_full(&raw, false, false, true);
+            let parsed =
+                bible_domain::verse::parse_verse_full(&raw, false, false, show_critical_text);
             let occurrences = parsed
                 .tokens
                 .iter()

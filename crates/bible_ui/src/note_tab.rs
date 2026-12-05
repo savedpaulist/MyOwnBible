@@ -18,7 +18,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::base::{TextView, TextViewState, h_flex, v_flex};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
@@ -52,6 +52,7 @@ pub struct NoteTab {
     relpath: String,
     title: String,
     editor: Option<Entity<EditorState>>,
+    preview_text: Entity<TextViewState>,
     mode: NoteMode,
     /// Есть несохранённые правки.
     dirty: bool,
@@ -136,11 +137,13 @@ impl NoteTab {
         })
         .detach();
 
+        let preview_text = cx.new(|cx| TextViewState::markdown("", cx).scrollable(true));
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             relpath: String::new(),
             title: "Заметка".to_string(),
             editor: None,
+            preview_text,
             mode: NoteMode::Edit,
             dirty: false,
             external_conflict: false,
@@ -158,6 +161,27 @@ impl NoteTab {
         };
         this.subscribe_index(cx);
         this
+    }
+
+    pub(crate) fn scroll_from_hotkey(
+        &mut self,
+        down: bool,
+        mode: shell::settings::HotkeyScrollMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != NoteMode::Preview {
+            return;
+        }
+        let state = self.preview_text.read(cx);
+        let height = state.list_state().viewport_bounds().size.height;
+        let distance = match mode {
+            shell::settings::HotkeyScrollMode::Verse => height / 2.,
+            shell::settings::HotkeyScrollMode::Page => height,
+        };
+        state
+            .list_state()
+            .scroll_by(if down { distance } else { -distance });
+        cx.notify();
     }
 
     fn notes_index(cx: &App) -> Option<NotesHandle> {
@@ -565,7 +589,13 @@ impl Render for NoteTab {
                 .into_any_element(),
             NoteMode::Preview => {
                 let markdown = editor.read(cx).value().to_string();
-                crate::note_markup::preview("note-tab-preview", &markdown, &self.relpath, cx)
+                let markdown = crate::note_markup::preview_source(&markdown, &self.relpath, cx);
+                self.preview_text
+                    .update(cx, |state, cx| state.set_text(&markdown, cx));
+                crate::article::linked_text_view(TextView::new(&self.preview_text), cx)
+                    .scrollable(true)
+                    .size_full()
+                    .p_3()
                     .into_any_element()
             }
         };

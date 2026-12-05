@@ -186,7 +186,8 @@ pub fn android_meta_caps_lock(meta_state: i32) -> bool {
 /// Convert an Android key code to a GPUI key name string.
 ///
 /// Returns `None` for key codes that should be ignored (e.g. pure modifier
-/// keys, volume buttons, etc.).
+/// keys). Volume buttons are surfaced so apps can assign them as e-reader
+/// page-turn controls.
 pub fn android_keycode_to_key(key_code: i32) -> Option<String> {
     let key = match key_code {
         // Letters
@@ -262,6 +263,9 @@ pub fn android_keycode_to_key(key_code: i32) -> Option<String> {
         AKEYCODE_INSERT => "insert",
         AKEYCODE_PAGE_UP => "pageup",
         AKEYCODE_PAGE_DOWN => "pagedown",
+        AKEYCODE_VOLUME_UP => "volumeup",
+        AKEYCODE_VOLUME_DOWN => "volumedown",
+        AKEYCODE_VOLUME_MUTE => "volumemute",
 
         // Function keys
         AKEYCODE_F1 => "f1",
@@ -303,8 +307,7 @@ pub fn android_keycode_to_key(key_code: i32) -> Option<String> {
         AKEYCODE_SHIFT_LEFT | AKEYCODE_SHIFT_RIGHT | AKEYCODE_CTRL_LEFT | AKEYCODE_CTRL_RIGHT
         | AKEYCODE_ALT_LEFT | AKEYCODE_ALT_RIGHT | AKEYCODE_META_LEFT | AKEYCODE_META_RIGHT
         | AKEYCODE_FUNCTION | AKEYCODE_CAPS_LOCK | AKEYCODE_NUM_LOCK | AKEYCODE_SCROLL_LOCK
-        | AKEYCODE_VOLUME_UP | AKEYCODE_VOLUME_DOWN | AKEYCODE_VOLUME_MUTE | AKEYCODE_HOME
-        | AKEYCODE_SYSRQ | AKEYCODE_BREAK => return None,
+        | AKEYCODE_HOME | AKEYCODE_SYSRQ | AKEYCODE_BREAK => return None,
 
         // Unknown / unmapped
         _ => return None,
@@ -516,10 +519,19 @@ mod tests {
     }
 
     #[test]
-    fn volume_keys_are_ignored() {
-        assert_eq!(android_keycode_to_key(AKEYCODE_VOLUME_UP), None);
-        assert_eq!(android_keycode_to_key(AKEYCODE_VOLUME_DOWN), None);
-        assert_eq!(android_keycode_to_key(AKEYCODE_VOLUME_MUTE), None);
+    fn volume_keys_are_assignable() {
+        assert_eq!(
+            android_keycode_to_key(AKEYCODE_VOLUME_UP),
+            Some("volumeup".into())
+        );
+        assert_eq!(
+            android_keycode_to_key(AKEYCODE_VOLUME_DOWN),
+            Some("volumedown".into())
+        );
+        assert_eq!(
+            android_keycode_to_key(AKEYCODE_VOLUME_MUTE),
+            Some("volumemute".into())
+        );
     }
 
     #[test]

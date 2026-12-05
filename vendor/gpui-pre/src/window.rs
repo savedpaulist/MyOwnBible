@@ -2606,6 +2606,13 @@ impl Window {
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
 
+    /// Whether the current focus target owns a platform text-input session.
+    /// Host-level shortcuts use this to avoid consuming keys while the user
+    /// is typing in an editor or text field.
+    pub fn has_focused_text_input(&self) -> bool {
+        self.focused_text_input.is_some()
+    }
+
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
     /// previously focused element that can still receive focus, making it a suitable target
     /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.

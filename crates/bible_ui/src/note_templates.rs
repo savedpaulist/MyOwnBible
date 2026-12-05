@@ -9,6 +9,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, TitleBar,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use shell::notes::{NoteTemplate, NotesHandle};
@@ -172,9 +173,11 @@ impl NoteTemplatesWindow {
         input: Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut row = h_flex().gap_1().items_center().child(
+        let mobile = crate::mobile::is_mobile_layout();
+        let mut row = h_flex().flex_wrap().gap_1().items_center().child(
             div()
-                .w(px(100.))
+                .when(mobile, |label| label.w_full())
+                .when(!mobile, |label| label.w(px(100.)))
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         );
@@ -199,9 +202,11 @@ impl NoteTemplatesWindow {
         input: Entity<TextareaState>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut row = h_flex().gap_1().items_center().child(
+        let mobile = crate::mobile::is_mobile_layout();
+        let mut row = h_flex().flex_wrap().gap_1().items_center().child(
             div()
-                .w(px(100.))
+                .when(mobile, |label| label.w_full())
+                .when(!mobile, |label| label.w(px(100.)))
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         );
@@ -223,14 +228,14 @@ impl NoteTemplatesWindow {
 
 impl Render for NoteTemplatesWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mobile = crate::mobile::is_mobile_layout();
         let folders = shell::notes::list_folders(&self.notes).unwrap_or_default();
         let list = v_flex()
             .id("note-templates-list")
-            .w(px(220.))
-            .h_full()
+            .when(mobile, |list| list.w_full().max_h(px(180.)).border_b_1())
+            .when(!mobile, |list| list.w(px(220.)).h_full().border_r_1())
             .p_2()
             .gap_1()
-            .border_r_1()
             .border_color(cx.theme().border)
             .child(
                 Button::new("template-new")
@@ -254,9 +259,8 @@ impl Render for NoteTemplatesWindow {
             .id("note-template-form")
             .flex_1()
             .min_w_0()
-            .h_full()
-            .p_4()
-            .gap_3()
+            .when(mobile, |form| form.w_full().p_2().gap_2())
+            .when(!mobile, |form| form.h_full().p_4().gap_3())
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Имя шаблона"))
             .child(Input::new(&self.name))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Название новой заметки"))
@@ -316,10 +320,29 @@ impl Render for NoteTemplatesWindow {
                     ),
             )
             .overflow_y_scrollbar();
+        let body = if mobile {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .flex_col()
+                .overflow_y_scrollbar()
+                .child(list)
+                .child(form)
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(form)
+                .into_any_element()
+        };
+
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .child(
+            .children(mobile.then(|| div().h(px(32.)).flex_shrink_0().bg(cx.theme().background)))
+            .children((!mobile).then(|| {
                 TitleBar::new().child(
                     h_flex()
                         .h_full()
@@ -327,9 +350,35 @@ impl Render for NoteTemplatesWindow {
                         .items_center()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Шаблоны заметок"),
-                ),
-            )
-            .child(h_flex().flex_1().min_h_0().child(list).child(form))
+                )
+            }))
+            .children(mobile.then(|| {
+                h_flex()
+                    .h(px(48.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Шаблоны заметок"),
+                    )
+                    .child(
+                        Button::new("close-mobile-note-templates")
+                            .ghost()
+                            .small()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .icon(gpui_kit::assets::IconName::X)
+                            .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+            }))
+            .child(body)
     }
 }
 
@@ -346,11 +395,29 @@ pub fn open(cx: &mut App) {
         return;
     }
     cx.defer(move |cx| {
-        let bounds = Bounds::centered(None, size(px(860.), px(650.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(700.), px(520.))),
-            ..TitleBar::window_options()
+        let mobile = crate::mobile::is_mobile_layout();
+        let mut window_size = if mobile {
+            size(px(412.), px(820.))
+        } else {
+            size(px(860.), px(650.))
+        };
+        if let Some(display) = cx.primary_display() {
+            let available = display.bounds().size;
+            window_size.width = window_size.width.min(available.width * 0.96);
+            window_size.height = window_size.height.min(available.height * 0.96);
+        }
+        let bounds = Bounds::centered(None, window_size, cx);
+        let options = if mobile {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            }
+        } else {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(700.), px(520.))),
+                ..TitleBar::window_options()
+            }
         };
         if let Err(error) = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| NoteTemplatesWindow::new(notes.clone(), window, cx))

@@ -163,10 +163,12 @@ impl Render for SearchSourcesWindow {
         let picker = self
             .panel
             .update(cx, |panel, cx| panel.render_source_picker(cx));
+        let mobile = crate::mobile::is_mobile_layout();
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .child(
+            .children(mobile.then(|| div().h(px(32.)).flex_shrink_0().bg(cx.theme().background)))
+            .children((!mobile).then(|| {
                 TitleBar::new().child(
                     h_flex()
                         .h_full()
@@ -174,13 +176,42 @@ impl Render for SearchSourcesWindow {
                         .items_center()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(crate::i18n::tr(cx, "Источники и книги поиска")),
-                ),
-            )
+                )
+            }))
+            .children(mobile.then(|| {
+                h_flex()
+                    .h(px(48.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(crate::i18n::tr(cx, "Источники и книги поиска")),
+                    )
+                    .child(
+                        Button::new("close-mobile-search-sources")
+                            .ghost()
+                            .small()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .icon(gpui_kit::assets::IconName::X)
+                            .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+            }))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .p_3()
+                    .when(mobile, |content| content.p_2())
+                    .when(!mobile, |content| content.p_3())
                     .child(picker)
                     .overflow_y_scrollbar(),
             )
@@ -197,12 +228,29 @@ fn open_sources_window(panel: Entity<SearchPanel>, cx: &mut App) {
         return;
     }
     cx.defer(move |cx| {
-        let window_size = size(px(620.0), px(720.0));
+        let mobile = crate::mobile::is_mobile_layout();
+        let mut window_size = if mobile {
+            size(px(412.0), px(820.0))
+        } else {
+            size(px(620.0), px(720.0))
+        };
+        if let Some(display) = cx.primary_display() {
+            let available = display.bounds().size;
+            window_size.width = window_size.width.min(available.width * 0.96);
+            window_size.height = window_size.height.min(available.height * 0.96);
+        }
         let bounds = Bounds::centered(None, window_size, cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(420.0), px(420.0))),
-            ..TitleBar::window_options()
+        let options = if mobile {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            }
+        } else {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(420.0), px(420.0))),
+                ..TitleBar::window_options()
+            }
         };
         if let Err(error) = gpui_kit::open_window(options, cx, |_, cx| {
             cx.new(|_| SearchSourcesWindow { panel })
@@ -433,11 +481,9 @@ impl SearchPanel {
         let highlights = text.split_whitespace().filter_map(|word| {
             let start = offset + text[offset..].find(word)?;
             offset = start + word.len();
-            let normalized: String = word
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect();
+            let normalized = bible_domain::normalize::normalize(
+                word.trim_matches(|character: char| !character.is_alphanumeric()),
+            );
             terms
                 .iter()
                 .any(|term| normalized.starts_with(term))
@@ -522,46 +568,56 @@ impl SearchPanel {
     }
 
     fn render_source_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mobile = crate::mobile::is_mobile_layout();
         let modules = app_services_arc(cx).registry.modules();
         let all: BTreeSet<_> = modules
             .iter()
             .filter(|meta| source_category(meta.kind).is_some())
             .map(|meta| meta.id.clone())
             .collect();
-        let mut picker = v_flex().w_full().gap_4().child(
+        let mut picker = v_flex()
+            .w_full()
+            .gap(if mobile { px(8.) } else { px(16.) })
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(crate::ui_scale::panel_font_size(cx, 18.0)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::i18n::tr(cx, "Источники")),
+                    )
+                    .child(
+                        Button::new("sources-all")
+                            .xsmall()
+                            .label(crate::i18n::tr(cx, "Выбрать все"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.excluded_sources.clear();
+                                this.run_search(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sources-none")
+                            .xsmall()
+                            .label(crate::i18n::tr(cx, "Снять все"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.excluded_sources = all.clone();
+                                this.run_search(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        let mut source_tiles =
             h_flex()
                 .w_full()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(crate::ui_scale::panel_font_size(cx, 18.0)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(crate::i18n::tr(cx, "Источники")),
-                )
-                .child(
-                    Button::new("sources-all")
-                        .xsmall()
-                        .label(crate::i18n::tr(cx, "Выбрать все"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.excluded_sources.clear();
-                            this.run_search(window, cx);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("sources-none")
-                        .xsmall()
-                        .label(crate::i18n::tr(cx, "Снять все"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.excluded_sources = all.clone();
-                            this.run_search(window, cx);
-                            cx.notify();
-                        })),
-                ),
-        );
-        let mut source_tiles = h_flex().w_full().flex_wrap().items_start().gap_3();
+                .flex_wrap()
+                .items_start()
+                .gap(if mobile { px(8.) } else { px(12.) });
         for category in ["Библия", "Комментарии", "Словари"] {
             let open = self.source_categories.contains(category);
             let category_ids: BTreeSet<_> = modules
@@ -573,9 +629,10 @@ impl SearchPanel {
                 .iter()
                 .all(|id| !self.excluded_sources.contains(id));
             let mut tile = v_flex()
-                .w(px(270.))
-                .min_w(px(230.))
-                .max_w(px(340.))
+                .when(mobile, |tile| tile.w_full().min_w_0())
+                .when(!mobile, |tile| {
+                    tile.w(px(270.)).min_w(px(230.)).max_w(px(340.))
+                })
                 .border_1()
                 .border_color(cx.theme().border)
                 .rounded_lg()
@@ -586,7 +643,8 @@ impl SearchPanel {
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .p_3()
+                        .when(mobile, |header| header.p_2())
+                        .when(!mobile, |header| header.p_3())
                         .child(
                             h_flex()
                                 .id(ElementId::Name(format!("source-tile-{category}").into()))
@@ -685,7 +743,12 @@ impl SearchPanel {
             .default_translation()
             .map(|module| app_services_arc(cx).registry.lock().books_of(&module))
             .unwrap_or_default();
-        let mut book_tiles = h_flex().w_full().flex_wrap().items_start().gap_3();
+        let mut book_tiles =
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_start()
+                .gap(if mobile { px(8.) } else { px(12.) });
         for (group, from, to) in BOOK_GROUPS {
             let group_books: Vec<_> = books
                 .iter()
@@ -704,9 +767,10 @@ impl SearchPanel {
                 .map(|book| BookNumber(book.book_number))
                 .collect::<Vec<_>>();
             let mut tile = v_flex()
-                .w(px(270.))
-                .min_w(px(230.))
-                .max_w(px(340.))
+                .when(mobile, |tile| tile.w_full().min_w_0())
+                .when(!mobile, |tile| {
+                    tile.w(px(270.)).min_w(px(230.)).max_w(px(340.))
+                })
                 .border_1()
                 .border_color(cx.theme().border)
                 .rounded_lg()
@@ -717,7 +781,8 @@ impl SearchPanel {
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .p_3()
+                        .when(mobile, |header| header.p_2())
+                        .when(!mobile, |header| header.p_3())
                         .child(
                             h_flex()
                                 .id(ElementId::Name(format!("book-tile-{group}").into()))

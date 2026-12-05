@@ -15,7 +15,10 @@
       <sourceFolder url="file://$MODULE_DIR$/vendor/sqlez/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/vendor/sqlez_macros/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/mybible/examples" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/bible_android/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/fuzzy_search/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/vendor/gpui-mobile/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/vendor/gpui-mobile/tests" isTestSource="true" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

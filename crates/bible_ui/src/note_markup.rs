@@ -513,6 +513,14 @@ fn destination(
 }
 
 pub(crate) fn preview(id: &'static str, raw: &str, relpath: &str, cx: &App) -> TextView {
+    let markdown = preview_source(raw, relpath, cx);
+    article::linked_text_view(TextView::markdown(id, markdown), cx)
+        .scrollable(true)
+        .size_full()
+        .p_3()
+}
+
+pub(crate) fn preview_source(raw: &str, relpath: &str, cx: &App) -> String {
     let links = wikilink::scan(raw);
     let notes = if links
         .iter()
@@ -522,13 +530,9 @@ pub(crate) fn preview(id: &'static str, raw: &str, relpath: &str, cx: &App) -> T
     } else {
         Vec::new()
     };
-    let markdown = render_links(raw, links, |target| {
+    render_links(raw, links, |target| {
         destination(target, relpath, &notes, cx)
-    });
-    article::linked_text_view(TextView::markdown(id, markdown), cx)
-        .scrollable(true)
-        .size_full()
-        .p_3()
+    })
 }
 
 fn render_links(

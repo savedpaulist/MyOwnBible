@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,7 +17,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::setting::{
     SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -33,8 +33,15 @@ enum FontPreviewTarget {
     SidePanels,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HotkeyTarget {
+    ScrollUp,
+    ScrollDown,
+}
+
 static LAST_SETTINGS_SAVE_STATUS: StdMutex<Option<String>> = StdMutex::new(None);
 static SETTINGS_WINDOW_OPENING: AtomicBool = AtomicBool::new(false);
+static REINDEX_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn set_save_status(message: String) {
     if let Ok(mut status) = LAST_SETTINGS_SAVE_STATUS.lock() {
@@ -60,6 +67,9 @@ pub struct SettingsPanel {
     pages: Option<Vec<SettingPage>>,
     system_fonts: Option<Vec<String>>,
     mobile_page: usize,
+    capturing_hotkey: Option<HotkeyTarget>,
+    /// Theme active before the first live generator preview.
+    theme_before_preview: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -305,7 +315,25 @@ impl SettingsPanel {
             },
         );
 
-        let mut subscriptions = vec![settings_subscription];
+        let theme_preview_subscription = cx.subscribe(
+            &theme_background_picker,
+            |this, _, event: &ColorPickerEvent, cx| {
+                let ColorPickerEvent::Change(Some(color)) = event else {
+                    return;
+                };
+                if this.theme_before_preview.is_none() {
+                    this.theme_before_preview =
+                        Some(app_services(cx).settings.read().theme.clone());
+                }
+                let color = crate::annotations::to_hex(*color);
+                if let Err(error) = crate::theme::preview_analogous(&color, cx) {
+                    this.status = Some(format!("Не удалось показать тему: {error}"));
+                }
+                cx.refresh_windows();
+            },
+        );
+
+        let mut subscriptions = vec![settings_subscription, theme_preview_subscription];
         for (_, picker) in &custom_theme_pickers {
             subscriptions.push(cx.subscribe(picker, |this, _, _: &ColorPickerEvent, cx| {
                 // The preview alongside the picker is rendered by the
@@ -326,8 +354,239 @@ impl SettingsPanel {
             pages: None,
             system_fonts: None,
             mobile_page: 0,
+            capturing_hotkey: None,
+            theme_before_preview: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn cancel_theme_preview(&mut self, cx: &mut Context<Self>) {
+        let theme = self
+            .theme_before_preview
+            .take()
+            .unwrap_or_else(|| app_services(cx).settings.read().theme.clone());
+        crate::theme::apply(&theme, cx);
+        self.status = Some(crate::i18n::tr(cx, "Предпросмотр отменён").to_string());
+        cx.refresh_windows();
+    }
+
+    fn hotkey_label(value: Option<&str>, cx: &App) -> String {
+        match value {
+            None => crate::i18n::tr(cx, "Не назначена").to_string(),
+            Some("volumeup") => crate::i18n::tr(cx, "Громкость +").to_string(),
+            Some("volumedown") => crate::i18n::tr(cx, "Громкость −").to_string(),
+            Some("volumemute") => crate::i18n::tr(cx, "Отключение звука").to_string(),
+            Some(key) => Keystroke::parse_with_os(key, cx.platform_info().os)
+                .map(|key| key.display(cx.platform_info().os).to_string())
+                .unwrap_or_else(|_| key.to_string()),
+        }
+    }
+
+    fn hotkey_assignment_item(
+        panel: &WeakEntity<Self>,
+        target: HotkeyTarget,
+        title: &'static str,
+    ) -> SettingItem {
+        let panel = panel.clone();
+        SettingItem::render(move |_options, _window, cx| {
+            let mobile = crate::mobile::is_mobile_layout();
+            let capturing = panel
+                .upgrade()
+                .is_some_and(|panel| panel.read(cx).capturing_hotkey == Some(target));
+            let settings = app_services(cx).settings.read();
+            let assigned = match target {
+                HotkeyTarget::ScrollUp => settings.scroll_up_hotkey.as_deref(),
+                HotkeyTarget::ScrollDown => settings.scroll_down_hotkey.as_deref(),
+            };
+            let assigned = Self::hotkey_label(assigned, cx);
+            drop(settings);
+            let assign_id = match target {
+                HotkeyTarget::ScrollUp => "assign-scroll-up-hotkey",
+                HotkeyTarget::ScrollDown => "assign-scroll-down-hotkey",
+            };
+            let clear_id = match target {
+                HotkeyTarget::ScrollUp => "clear-scroll-up-hotkey",
+                HotkeyTarget::ScrollDown => "clear-scroll-down-hotkey",
+            };
+            let assign_panel = panel.clone();
+            let clear_panel = panel.clone();
+            let summary = v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(crate::i18n::tr(cx, title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(assigned),
+                );
+            let assign = Button::new(assign_id)
+                .small()
+                .when(mobile, |button| button.w_full().h(px(44.)))
+                .label(if capturing {
+                    crate::i18n::tr(cx, "Нажмите клавишу…")
+                } else {
+                    crate::i18n::tr(cx, "Назначить клавишу")
+                })
+                .on_click(move |_, window, cx| {
+                    let _ = assign_panel.update(cx, |panel, cx| {
+                        panel.capturing_hotkey = Some(target);
+                        panel.focus_handle.focus(window, cx);
+                        cx.notify();
+                    });
+                });
+            let clear = Button::new(clear_id)
+                .ghost()
+                .small()
+                .when(mobile, |button| button.w_full().h(px(44.)))
+                .label(crate::i18n::tr(cx, "Сбросить"))
+                .on_click(move |_, _, cx| {
+                    let cleared = Self::persist_settings(cx, move |settings| match target {
+                        HotkeyTarget::ScrollUp => settings.scroll_up_hotkey = None,
+                        HotkeyTarget::ScrollDown => settings.scroll_down_hotkey = None,
+                    });
+                    if cleared {
+                        let _ = clear_panel.update(cx, |panel, cx| {
+                            panel.capturing_hotkey = None;
+                            cx.notify();
+                        });
+                    }
+                });
+            if mobile {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(summary)
+                    .child(assign)
+                    .child(clear)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(summary)
+                    .child(assign)
+                    .child(clear)
+                    .into_any_element()
+            }
+        })
+    }
+
+    fn handle_hotkey_capture(
+        &mut self,
+        event: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.capturing_hotkey else {
+            return;
+        };
+        let key = event.keystroke.unparse(cx.platform_info().os);
+        if Self::persist_settings(cx, move |settings| match target {
+            HotkeyTarget::ScrollUp => {
+                settings.scroll_up_hotkey = Some(key.clone());
+                if settings.scroll_down_hotkey.as_deref() == Some(key.as_str()) {
+                    settings.scroll_down_hotkey = None;
+                }
+            }
+            HotkeyTarget::ScrollDown => {
+                settings.scroll_down_hotkey = Some(key.clone());
+                if settings.scroll_up_hotkey.as_deref() == Some(key.as_str()) {
+                    settings.scroll_up_hotkey = None;
+                }
+            }
+        }) {
+            self.capturing_hotkey = None;
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn theme_selection_item(panel: &WeakEntity<Self>) -> SettingItem {
+        let panel = panel.clone();
+        SettingItem::new(
+            crate::i18n::tr_static("Цветовая тема"),
+            SettingField::render(move |_options, _window, cx| {
+                let current = app_services(cx).settings.read().theme.clone();
+                let previewing = panel
+                    .upgrade()
+                    .is_some_and(|panel| panel.read(cx).theme_before_preview.is_some());
+                let display_name = if previewing {
+                    crate::i18n::tr(cx, "Предпросмотр: Аналоговая").to_string()
+                } else {
+                    current.clone()
+                };
+                let previous_panel = panel.clone();
+                let next_panel = panel.clone();
+                let menu_panel = panel.clone();
+                let selected = current.clone();
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("previous-colour-theme")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronLeft)
+                            .accessibility_label(crate::i18n::tr(cx, "Предыдущая тема"))
+                            .on_click(move |_, _, cx| {
+                                crate::theme::select_adjacent(false, cx);
+                                let _ = previous_panel.update(cx, |panel, cx| {
+                                    panel.theme_before_preview = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("colour-theme-menu")
+                            .small()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .max_w(px(360.))
+                            .justify_between()
+                            .label(display_name)
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                for name in crate::theme::available(cx) {
+                                    let name = name.to_string();
+                                    let checked = name == selected;
+                                    let selected_name = name.clone();
+                                    let panel = menu_panel.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(name).checked(checked).on_click(
+                                            move |_, _, cx| {
+                                                crate::theme::select(&selected_name, cx);
+                                                let _ = panel.update(cx, |panel, cx| {
+                                                    panel.theme_before_preview = None;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu.scrollable(true)
+                            }),
+                    )
+                    .child(
+                        Button::new("next-colour-theme")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronRight)
+                            .accessibility_label(crate::i18n::tr(cx, "Следующая тема"))
+                            .on_click(move |_, _, cx| {
+                                crate::theme::select_adjacent(true, cx);
+                                let _ = next_panel.update(cx, |panel, cx| {
+                                    panel.theme_before_preview = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+            }),
+        )
     }
 
     fn generated_theme_item(
@@ -339,88 +598,133 @@ impl SettingsPanel {
         let name_input = name_input.clone();
         let picker = picker.clone();
         SettingItem::render(move |_options, _window, cx| {
-            let panel = panel.clone();
+            let mobile = crate::mobile::is_mobile_layout();
+            let create_panel = panel.clone();
+            let cancel_panel = panel.clone();
             let name_input = name_input.clone();
             let picker = picker.clone();
+            let create_picker = picker.clone();
+            let create_name_input = name_input.clone();
+            let preview_active = panel
+                .upgrade()
+                .is_some_and(|panel| panel.read(cx).theme_before_preview.is_some());
+            let name_label = div()
+                .when(!mobile, |this| this.w(px(120.)).flex_shrink_0())
+                .text_sm()
+                .child(crate::i18n::tr(cx, "Название"));
+            let name_field = div().flex_1().min_w_0().child(Input::new(&name_input));
+            let color_label = div()
+                .when(!mobile, |this| this.w(px(120.)).flex_shrink_0())
+                .text_sm()
+                .child(crate::i18n::tr(cx, "Базовый цвет"));
+            let color_field = div()
+                .flex_1()
+                .min_w_0()
+                .child(ColorSelect::new(&picker).small().w_full());
+            let create = Button::new("generate-colour-harmonies")
+                .xsmall()
+                .when(mobile, |button| button.w_full().h(px(44.)))
+                .label(crate::i18n::tr(cx, "Создать тему"))
+                .on_click(move |_, _, cx| {
+                    let value = create_picker
+                        .read(cx)
+                        .value()
+                        .map(crate::annotations::to_hex)
+                        .unwrap_or_else(|| "#272E33".to_string());
+                    let name = create_name_input.read(cx).value().trim().to_string();
+                    let result = crate::theme::generate_from_background(&value, &name, cx);
+                    let _ = create_panel.update(cx, |this, cx| {
+                        match result {
+                            Ok(names) => {
+                                this.theme_before_preview = None;
+                                this.status = Some(format!(
+                                    "Создано {} вариантов USER+{}. Выбрана аналоговая тема.",
+                                    names.len(),
+                                    if name.is_empty() {
+                                        "Моя тема"
+                                    } else {
+                                        &name
+                                    }
+                                ));
+                                navigation::notify_settings_changed(cx);
+                            }
+                            Err(error) => {
+                                this.status = Some(format!("Не удалось собрать тему: {error}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            let cancel = Button::new("cancel-colour-harmony-preview")
+                .ghost()
+                .xsmall()
+                .when(mobile, |button| button.w_full().h(px(44.)))
+                .disabled(!preview_active)
+                .label(crate::i18n::tr(cx, "Отмена"))
+                .on_click(move |_, _, cx| {
+                    let _ = cancel_panel.update(cx, |this, cx| {
+                        this.cancel_theme_preview(cx);
+                    });
+                });
+            let name_row = if mobile {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(name_label)
+                    .child(name_field)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(name_label)
+                    .child(name_field)
+                    .into_any_element()
+            };
+            let color_row = if mobile {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(color_label)
+                    .child(color_field)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(color_label)
+                    .child(color_field)
+                    .into_any_element()
+            };
+            let actions = if mobile {
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(create)
+                    .child(cancel)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(create)
+                    .child(cancel)
+                    .into_any_element()
+            };
             v_flex()
                 .w_full()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_basis(px(120.))
-                                .min_w(px(96.))
-                                .text_sm()
-                                .child(crate::i18n::tr(cx, "Название")),
-                        )
-                        .child(
-                            div()
-                                .flex_basis(px(240.))
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(Input::new(&name_input)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_basis(px(120.))
-                                .min_w(px(96.))
-                                .text_sm()
-                                .child(crate::i18n::tr(cx, "Базовый цвет")),
-                        )
-                        .child(
-                            div()
-                                .flex_basis(px(240.))
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(ColorSelect::new(&picker).small().w_full()),
-                        )
-                        .child(
-                            Button::new("generate-colour-harmonies")
-                                .xsmall()
-                                .label(crate::i18n::tr(cx, "Создать тему"))
-                                .on_click(move |_, _, cx| {
-                                    let value = picker
-                                        .read(cx)
-                                        .value()
-                                        .map(crate::annotations::to_hex)
-                                        .unwrap_or_else(|| "#272E33".to_string());
-                                    let name = name_input.read(cx).value().trim().to_string();
-                                    let result = crate::theme::generate_from_background(
-                                        &value, &name, cx,
-                                    );
-                                    let _ = panel.update(cx, |this, cx| {
-                                        match result {
-                                            Ok(names) => {
-                                                this.status = Some(format!(
-                                                    "Создано {} вариантов USER+{}. Выберите нужный в списке тем.",
-                                                    names.len(),
-                                                    if name.is_empty() { "Моя тема" } else { &name }
-                                                ));
-                                                navigation::notify_settings_changed(cx);
-                                            }
-                                            Err(error) => {
-                                                this.status = Some(format!(
-                                                    "Не удалось собрать тему: {error}"
-                                                ));
-                                            }
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                )
+                .min_w_0()
+                .gap_3()
+                .child(name_row)
+                .child(color_row)
+                .child(actions)
         })
     }
 
@@ -506,6 +810,136 @@ impl SettingsPanel {
         }
     }
 
+    fn custom_token_usage(key: &str, english: bool) -> &'static str {
+        if english {
+            return match key {
+                "background" => "Main canvas: reading, settings and empty workspace areas.",
+                "foreground" => "Default text: verses, headings and control labels.",
+                "caret" => "Text cursor in search and editing fields.",
+                "border" => "Default dividers and outlines around cards and panels.",
+                "ring" => "Focus outline around the active input or control.",
+                key if key.starts_with("sidebar") => "Left navigation panel and its selected item.",
+                key if key.starts_with("tab") => "Tab strip, inactive tabs and the active tab.",
+                key if key.starts_with("title_bar") => {
+                    "Application title bar at the top of the window."
+                }
+                key if key.starts_with("status_bar") => "Status and progress surfaces.",
+                key if key.starts_with("scrollbar") => {
+                    "Scrollbar thumb in lists and reading views."
+                }
+                key if key.starts_with("input") => "Search, name and path input fields.",
+                key if key.starts_with("list") => "Rows in search results and selectable lists.",
+                key if key.starts_with("table") => "Table body, header and selected rows.",
+                key if key.starts_with("base") => {
+                    "Semantic accent used for annotations and syntax colours."
+                }
+                key if key.starts_with("primary") => {
+                    "Primary actions such as Save, Create and Apply."
+                }
+                key if key.starts_with("secondary") => "Secondary and neutral action buttons.",
+                key if key.starts_with("danger") => "Destructive actions and error messages.",
+                key if key.starts_with("warning") => "Warnings that require attention.",
+                key if key.starts_with("info") => "Informational notices and badges.",
+                key if key.starts_with("success") => {
+                    "Successful completion and confirmation states."
+                }
+                key if key.starts_with("link") => {
+                    "Clickable links in articles, notes and references."
+                }
+                key if key.starts_with("selection") => "Background of selected text.",
+                key if key.starts_with("popover") => "Dropdowns, context menus and floating cards.",
+                key if key.starts_with("muted") => {
+                    "Subdued surfaces and secondary explanatory text."
+                }
+                _ => "Semantic interface colour used by the current component state.",
+            };
+        }
+        match key {
+            "background" => "Главный фон: чтение Библии, настройки и пустые области вкладок.",
+            "foreground" => "Основной текст: стихи, заголовки и подписи элементов управления.",
+            "caret" => "Текстовый курсор в поиске, заметках и других полях ввода.",
+            "border" => "Обычные границы карточек, панелей и разделители между областями.",
+            "ring" => "Контур фокуса вокруг активного поля или выбранного элемента.",
+            "muted.background" => {
+                "Приглушённая поверхность: неактивные блоки и второстепенный фон."
+            }
+            "muted.foreground" => "Второстепенный текст: пояснения, счётчики и неактивные подписи.",
+            "popover.background" => {
+                "Фон выпадающих списков, контекстных меню и всплывающих карточек."
+            }
+            "popover.foreground" => "Текст внутри выпадающих списков и контекстных меню.",
+            "accent.background" => "Акцентная поверхность: выбранные пункты и подсветка элементов.",
+            "accent.foreground" => "Текст и иконки поверх акцентной поверхности.",
+            "primary.background" => {
+                "Основные действия: фон кнопок «Создать», «Сохранить», «Применить»."
+            }
+            "primary.foreground" => "Текст и иконки на основных кнопках.",
+            "primary.hover.background" => "Основная кнопка, когда на неё наведён указатель.",
+            "primary.active.background" => "Основная кнопка в момент нажатия.",
+            "secondary.background" => "Нейтральные и второстепенные кнопки и переключатели.",
+            "secondary.foreground" => "Текст и иконки на второстепенных кнопках.",
+            "secondary.hover.background" => "Второстепенная кнопка при наведении.",
+            "secondary.active.background" => "Второстепенная кнопка в момент нажатия.",
+            "danger.background" => "Удаление, критическая ошибка и другие опасные действия.",
+            "danger.foreground" => "Текст и иконки поверх цвета ошибки или удаления.",
+            "warning.background" => "Предупреждения, требующие внимания пользователя.",
+            "warning.foreground" => "Текст и иконки внутри предупреждения.",
+            "info.background" => "Информационные сообщения, подсказки и служебные значки.",
+            "info.foreground" => "Текст и иконки внутри информационного сообщения.",
+            "success.background" => {
+                "Подтверждение успешного сохранения, импорта или синхронизации."
+            }
+            "success.foreground" => "Текст и иконки внутри сообщения об успехе.",
+            "link" => "Обычные ссылки в словарях, заметках и параллельных местах.",
+            "link.hover" => "Ссылка при наведении указателя.",
+            "selection.background" => "Фон выделенного текста в стихах и редакторах.",
+            "sidebar.background" => "Фон левого меню библиотеки, поиска и навигации.",
+            "sidebar.foreground" => "Текст и иконки в левом меню.",
+            "sidebar.border" => "Граница, отделяющая боковую панель от рабочей области.",
+            "sidebar.accent.background" => "Фон выбранного пункта в боковой панели.",
+            "sidebar.accent.foreground" => "Текст и иконка выбранного пункта боковой панели.",
+            "tab.background" => "Фон неактивной вкладки.",
+            "tab.foreground" => "Название и иконка неактивной вкладки.",
+            "tab.active.background" => "Фон вкладки, которая сейчас открыта.",
+            "tab.active.foreground" => "Название и иконка активной вкладки.",
+            "tab_bar.background" => "Полоса, на которой расположены вкладки и кнопка «+».",
+            "title_bar.background" => "Верхняя панель приложения с текущим местом чтения.",
+            "title_bar.border" => "Нижняя граница верхней панели приложения.",
+            "status_bar.background" => "Фон служебных сообщений и индикаторов выполнения.",
+            "status_bar.border" => "Граница служебной области состояния.",
+            "scrollbar.thumb.background" => {
+                "Ползунок полосы прокрутки в чтении, списках и настройках."
+            }
+            "scrollbar.thumb.hover.background" => {
+                "Ползунок прокрутки при наведении или перетаскивании."
+            }
+            "input.border" => "Контур поиска, названия темы, путей и других полей ввода.",
+            "list.background" => "Основной фон строк списков, например результатов поиска.",
+            "list.even.background" => "Чередующийся фон каждой второй строки списка.",
+            "list.hover.background" => "Строка списка при наведении указателя.",
+            "list.active.background" => "Фон выбранной строки списка.",
+            "list.active.border" => "Контур выбранной строки списка.",
+            "list.highlight.foreground" => {
+                "Подсвеченное совпадение, например найденное слово в результате поиска."
+            }
+            "table.background" => "Основной фон таблиц.",
+            "table.head.background" => "Фон строки заголовков таблицы.",
+            "table.head.foreground" => "Текст в заголовках столбцов таблицы.",
+            "table.even.background" => "Чередующийся фон каждой второй строки таблицы.",
+            "table.hover.background" => "Строка таблицы при наведении.",
+            "table.active.background" => "Фон выбранной строки таблицы.",
+            "table.active.border" => "Контур выбранной строки таблицы.",
+            "table.row.border" => "Разделитель между строками таблицы.",
+            "base.red" => "Красный смысловой цвет: ошибки и красные пометки текста.",
+            "base.yellow" => "Жёлтый смысловой цвет: предупреждения и жёлтые пометки.",
+            "base.green" => "Зелёный смысловой цвет: успех и зелёные пометки.",
+            "base.cyan" => "Бирюзовый смысловой цвет для пометок и акцентов.",
+            "base.blue" => "Синий смысловой цвет для пометок и акцентов.",
+            "base.magenta" => "Пурпурный смысловой цвет для пометок и акцентов.",
+            _ => "Цвет отдельного состояния элемента интерфейса.",
+        }
+    }
+
     fn custom_theme_item(
         panel: &WeakEntity<Self>,
         pickers: &[(&'static str, Entity<ColorPickerState>)],
@@ -513,51 +947,87 @@ impl SettingsPanel {
         let panel = panel.clone();
         let pickers = pickers.to_vec();
         SettingItem::render(move |_options, _window, cx| {
-            let mut column = v_flex().w_full().gap_2();
+            let mobile = crate::mobile::is_mobile_layout();
+            let mut column = v_flex().w_full().min_w_0().gap_1();
             for (key, picker) in &pickers {
                 let key = *key;
                 let color = picker.read(cx).value().unwrap_or(cx.theme().accent);
                 let example = Self::custom_token_example(key, crate::i18n::is_english(cx));
-                column = column.child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_basis(px(180.))
-                                .min_w(px(140.))
-                                .flex_1()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(key),
-                        )
-                        .child(
-                            div()
-                                .flex_basis(px(160.))
-                                .min_w(px(130.))
-                                .flex_1()
-                                .child(ColorSelect::new(picker).xsmall().w_full()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(color)
-                                .child(example),
-                        ),
-                );
+                let usage = Self::custom_token_usage(key, crate::i18n::is_english(cx));
+                let label = div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(key);
+                let usage = div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(usage);
+                let picker = div()
+                    .when(mobile, |this| this.w(px(164.)).flex_shrink_0())
+                    .when(!mobile, |this| this.flex_basis(px(160.)).flex_1())
+                    .min_w_0()
+                    .child(ColorSelect::new(picker).xsmall().w_full());
+                let example = div()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(color)
+                    .child(example);
+                if mobile {
+                    column = column.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(label)
+                                    .child(picker),
+                            )
+                            .child(usage)
+                            .child(example),
+                    );
+                } else {
+                    column = column.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(label)
+                                    .child(usage),
+                            )
+                            .child(picker)
+                            .child(div().flex_1().min_w_0().child(example)),
+                    );
+                }
             }
             let apply_pickers = pickers.clone();
             let apply_panel = panel.clone();
             column.child(
-                h_flex().w_full().pt_2().justify_end().child(
+                h_flex().w_full().pt_3().justify_end().child(
                     Button::new("apply-custom-theme")
+                        .when(mobile, |button| button.w_full().h(px(44.)))
                         .label(crate::i18n::tr(cx, "Собрать и применить мою тему"))
                         .on_click(move |_, _, cx| {
                             let colors = apply_pickers
@@ -687,102 +1157,108 @@ impl SettingsPanel {
         let panel_for_apply = panel.clone();
         let panel_for_browse = panel.clone();
         SettingItem::render(move |_options, _window, _cx| {
+            let mobile = crate::mobile::is_mobile_layout();
             let panel = panel_for_apply.clone();
             let picker_panel = panel_for_browse.clone();
             let input = input.clone();
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .flex_basis(px(280.))
-                        .flex_1()
-                        .min_w(px(160.))
-                        .child(Input::new(&input)),
-                )
-                .child(
-                    Button::new(if is_notes {
-                        "browse-notes-dir"
+            let input = div().flex_1().min_w_0().child(Input::new(&input));
+            let browse = Button::new(if is_notes {
+                "browse-notes-dir"
+            } else {
+                "browse-modules-dir"
+            })
+            .xsmall()
+            .ghost()
+            .when(mobile, |button| button.w_full().h(px(44.)))
+            .label(crate::i18n::tr(_cx, "Обзор…"))
+            .when(!crate::mobile::is_mobile_layout(), |item| {
+                item.tooltip(crate::i18n::tr(_cx, "Выбрать папку в проводнике"))
+            })
+            .on_click(move |_, window, cx| {
+                let _ = picker_panel.update(cx, |this, cx| {
+                    let prompt = if is_notes {
+                        "Выберите папку для хранилища заметок"
                     } else {
-                        "browse-modules-dir"
-                    })
-                    .xsmall()
-                    .ghost()
-                    .label(crate::i18n::tr(_cx, "Обзор…"))
-                    .when(!crate::mobile::is_mobile_layout(), |item| {
-                        item.tooltip(crate::i18n::tr(_cx, "Выбрать папку в проводнике"))
-                    })
-                    .on_click(move |_, window, cx| {
-                        let _ = picker_panel.update(cx, |this, cx| {
-                            let prompt = if is_notes {
-                                "Выберите папку для хранилища заметок"
-                            } else {
-                                "Выберите папку с модулями MyBible"
-                            };
-                            let receiver = cx.prompt_for_paths(PathPromptOptions {
-                                files: false,
-                                directories: true,
-                                multiple: false,
-                                prompt: Some(prompt.into()),
-                            });
-                            this.status = Some("Ожидаю выбор папки…".to_string());
-                            cx.notify();
-                            cx.spawn_in(window, async move |this, window| {
-                                let result = receiver.await;
-                                let _ = this.update_in(window, |this, window, cx| {
-                                    match result {
-                                        Ok(Ok(Some(paths))) => {
-                                            if let Some(path) = paths.into_iter().next() {
-                                                let value = path.to_string_lossy().to_string();
-                                                let target = if is_notes {
-                                                    &this.notes_dir_input
-                                                } else {
-                                                    &this.modules_dir_input
-                                                };
-                                                target.update(cx, |state, cx| {
-                                                    state.set_value(value, window, cx);
-                                                });
-                                                if is_notes {
-                                                    this.apply_notes_dir(cx);
-                                                } else {
-                                                    this.apply_modules_dir(cx);
-                                                }
-                                            } else {
-                                                this.status = Some("Папка не выбрана.".to_string());
-                                            }
+                        "Выберите папку с модулями MyBible"
+                    };
+                    let receiver = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some(prompt.into()),
+                    });
+                    this.status = Some("Ожидаю выбор папки…".to_string());
+                    cx.notify();
+                    cx.spawn_in(window, async move |this, window| {
+                        let result = receiver.await;
+                        let _ = this.update_in(window, |this, window, cx| {
+                            match result {
+                                Ok(Ok(Some(paths))) => {
+                                    if let Some(path) = paths.into_iter().next() {
+                                        let value = path.to_string_lossy().to_string();
+                                        let target = if is_notes {
+                                            &this.notes_dir_input
+                                        } else {
+                                            &this.modules_dir_input
+                                        };
+                                        target.update(cx, |state, cx| {
+                                            state.set_value(value, window, cx);
+                                        });
+                                        if is_notes {
+                                            this.apply_notes_dir(cx);
+                                        } else {
+                                            this.apply_modules_dir(cx);
                                         }
-                                        Ok(Ok(None)) => {
-                                            this.status = Some("Выбор папки отменён.".to_string());
-                                        }
-                                        Ok(Err(error)) => {
-                                            this.status = Some(format!(
-                                                "Не удалось открыть проводник: {error:#}"
-                                            ));
-                                        }
-                                        Err(_) => {
-                                            this.status = Some(
-                                                "Диалог выбора папки закрылся без результата."
-                                                    .to_string(),
-                                            );
-                                        }
+                                    } else {
+                                        this.status = Some("Папка не выбрана.".to_string());
                                     }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
+                                }
+                                Ok(Ok(None)) => {
+                                    this.status = Some("Выбор папки отменён.".to_string());
+                                }
+                                Ok(Err(error)) => {
+                                    this.status =
+                                        Some(format!("Не удалось открыть проводник: {error:#}"));
+                                }
+                                Err(_) => {
+                                    this.status = Some(
+                                        "Диалог выбора папки закрылся без результата.".to_string(),
+                                    );
+                                }
+                            }
+                            cx.notify();
                         });
-                    }),
-                )
-                .child(
-                    Button::new(apply_id)
-                        .xsmall()
-                        .label(crate::i18n::tr(_cx, "Применить"))
-                        .on_click(move |_, _window, cx| {
-                            let _ = panel.update(cx, |this, cx| apply(this, cx));
-                        }),
-                )
+                    })
+                    .detach();
+                });
+            });
+            let apply_button = Button::new(apply_id)
+                .xsmall()
+                .when(mobile, |button| button.w_full().h(px(44.)))
+                .label(crate::i18n::tr(_cx, "Применить"))
+                .on_click(move |_, _window, cx| {
+                    let _ = panel.update(cx, |this, cx| apply(this, cx));
+                });
+            if mobile {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(input)
+                    .child(browse)
+                    .child(apply_button)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(input)
+                    .child(browse)
+                    .child(apply_button)
+                    .into_any_element()
+            }
         })
     }
 
@@ -803,6 +1279,7 @@ impl SettingsPanel {
 
     fn font_preview_item(target: FontPreviewTarget) -> SettingItem {
         SettingItem::render(move |_options, _window, cx| {
+            let mobile = crate::mobile::is_mobile_layout();
             let (family, font_size, profile_title) = {
                 let settings = app_services(cx).settings.read();
                 match target {
@@ -838,32 +1315,60 @@ impl SettingsPanel {
             } else {
                 family.clone()
             };
+            let preview_header = if mobile {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(profile_title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{font_label} · {:.0} px", preview_size)),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(profile_title),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{font_label} · {:.0} px", preview_size)),
+                    )
+                    .into_any_element()
+            };
             let mut preview = v_flex()
                 .w_full()
+                .min_w_0()
                 .gap_2()
-                .p_3()
+                .when(mobile, |this| this.p_2())
+                .when(!mobile, |this| this.p_3())
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(muted)
-                                .child(profile_title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("{font_label} · {:.0} px", preview_size)),
-                        ),
-                );
+                .child(preview_header);
 
             // Preview layouts deliberately mirror the real destination of
             // each typography profile instead of showing three copies of the
@@ -873,7 +1378,9 @@ impl SettingsPanel {
                     preview = preview.child(
                         h_flex()
                             .w_full()
-                            .gap_2()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_1()
                             .items_center()
                             .child(div().px_2().py_1().rounded_sm().bg(cx.theme().accent.opacity(0.14)).child(crate::i18n::tr_static("Библия")))
                             .child(div().px_2().py_1().child(crate::i18n::tr_static("Поиск")))
@@ -903,14 +1410,26 @@ impl SettingsPanel {
                     ]
                 }
                 FontPreviewTarget::SidePanels => {
-                    preview = preview.child(
+                    let header = if mobile {
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(crate::i18n::tr_static("Словарь · Статья «Логос»")))
+                            .child(div().text_xs().text_color(muted).child(crate::i18n::tr_static("Панель справа")))
+                            .into_any_element()
+                    } else {
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(crate::i18n::tr_static("Словарь · Статья «Логос»")))
-                            .child(div().text_xs().text_color(muted).child(crate::i18n::tr_static("Панель справа"))),
-                    );
+                            .child(div().text_xs().text_color(muted).child(crate::i18n::tr_static("Панель справа")))
+                            .into_any_element()
+                    };
+                    preview = preview.child(header);
                     [
                         ("Ελληνικά", "Λόγος — значение и употребление", false),
                         ("English", "Dictionary article and commentary", false),
@@ -932,21 +1451,38 @@ impl SettingsPanel {
                 if rtl {
                     sample_text = sample_text.text_right();
                 }
-                preview = preview.child(
-                    h_flex()
-                        .w_full()
-                        .gap_3()
-                        .items_center()
-                        .child(
-                            div()
-                                .w(px(84.))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(language.to_string()),
-                        )
-                        .child(sample_text),
-                );
+                if mobile {
+                    preview = preview.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(language.to_string()),
+                            )
+                            .child(sample_text),
+                    );
+                } else {
+                    preview = preview.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(84.))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(language.to_string()),
+                            )
+                            .child(sample_text),
+                    );
+                }
             }
             preview
         })
@@ -1116,32 +1652,42 @@ impl SettingsPanel {
                         .title(crate::i18n::tr(cx, "Папки приложения"))
                         .items([
                             SettingItem::render(|_options, _window, cx| {
-                                h_flex()
-                                    .w_full()
-                                    .flex_wrap()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_basis(px(280.))
-                                            .flex_1()
-                                            .min_w(px(180.))
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(crate::i18n::tr(
-                                                cx,
-                                                "Скачать модули MyBible, распаковать архивы и сложить файлы в одну папку.",
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("download-modules-link")
-                                            .small()
-                                            .label(crate::i18n::tr(cx, "Где скачать модули"))
-                                            .on_click(|_, _, cx| {
-                                                cx.open_url("https://www.ph4.ru/b4_1.php")
-                                            }),
-                                    )
+                                let mobile = crate::mobile::is_mobile_layout();
+                                let description = div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(crate::i18n::tr(
+                                        cx,
+                                        "Скачать модули MyBible, распаковать архивы и сложить файлы в одну папку.",
+                                    ));
+                                let button = Button::new("download-modules-link")
+                                    .small()
+                                    .when(mobile, |button| button.w_full().h(px(44.)))
+                                    .label(crate::i18n::tr(cx, "Где скачать модули"))
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url("https://www.ph4.ru/b4_1.php")
+                                    });
+                                if mobile {
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .child(description)
+                                        .child(button)
+                                        .into_any_element()
+                                } else {
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(description)
+                                        .child(button)
+                                        .into_any_element()
+                                }
                             }),
                             Self::path_item(
                                 &panel,
@@ -1167,33 +1713,81 @@ impl SettingsPanel {
                     SettingGroup::new()
                         .title(crate::i18n::tr(cx, "Поисковый индекс"))
                         .items([SettingItem::render(|_options, _window, cx| {
-                            h_flex()
+                            let mobile = crate::mobile::is_mobile_layout();
+                            let total = REINDEX_TOTAL.load(Ordering::Acquire);
+                            let pending = app_services(cx).index_building.lock().len().min(total);
+                            let complete = total.saturating_sub(pending);
+                            let fraction = if total == 0 { 0. } else { complete as f32 / total as f32 };
+                            let description = div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(crate::i18n::tr(
+                                    cx,
+                                    "Полностью пересоздаёт индексы переводов, словарей и комментариев.",
+                                ));
+                            let button = Button::new("force-reindex-modules")
+                                .small()
+                                .when(mobile, |button| button.w_full().h(px(44.)))
+                                .label(crate::i18n::tr(cx, "Реиндексировать модули"))
+                                .on_click(|_, _, cx| {
+                                    let total = shell::search::force_reindex_all(app_services(cx));
+                                    REINDEX_TOTAL.store(total, Ordering::Release);
+                                    cx.refresh_windows();
+                                });
+                            let actions = if mobile {
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(description)
+                                    .child(button)
+                                    .into_any_element()
+                            } else {
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(description)
+                                    .child(button)
+                                    .into_any_element()
+                            };
+                            v_flex()
                                 .w_full()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex_basis(px(280.))
-                                        .flex_1()
-                                        .min_w(px(180.))
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(crate::i18n::tr(
-                                            cx,
-                                            "Полностью пересоздаёт индексы переводов, словарей и комментариев.",
-                                        )),
-                                )
-                                .child(
-                                    Button::new("force-reindex-modules")
-                                        .small()
-                                        .label(crate::i18n::tr(cx, "Реиндексировать модули"))
-                                        .on_click(|_, _, cx| {
-                                            shell::search::force_reindex_all(app_services(cx));
-                                            cx.refresh_windows();
-                                        }),
-                                )
+                                .min_w_0()
+                                .gap_2()
+                                .child(actions)
+                                .children((total > 0).then(|| {
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_between()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(if pending == 0 { crate::i18n::tr(cx, "Индексация завершена").to_string() } else { crate::i18n::tr(cx, "Индексация модулей").to_string() })
+                                                .child(format!("{complete}/{total}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .overflow_hidden()
+                                                .bg(cx.theme().muted)
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(fraction))
+                                                        .bg(cx.theme().primary),
+                                                ),
+                                        )
+                                }))
                         })]),
                     SettingGroup::new()
                         .title(crate::i18n::tr(cx, "Подсказки"))
@@ -1267,22 +1861,7 @@ impl SettingsPanel {
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Внешний вид")).groups([
                     SettingGroup::new().title(crate::i18n::tr(cx, "Оформление окна")).items([
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Цветовая тема"),
-                            SettingField::scrollable_dropdown(
-                                crate::theme::available(cx)
-                                    .into_iter()
-                                    .map(|name| {
-                                        (SharedString::from(name.clone()), SharedString::from(name))
-                                    })
-                                    .collect(),
-                                |cx: &App| app_services(cx).settings.read().theme.clone().into(),
-                                |value, cx| {
-                                    let theme = value.to_string();
-                                    crate::theme::select(&theme, cx);
-                                },
-                            ),
-                        )
+                        Self::theme_selection_item(&panel)
                         .description(if crate::i18n::is_english(cx) {
                             format!(
                                 "Changes backgrounds, surfaces, contrast, and accent colors. Zed JSON themes are loaded from {} and the user Zed theme folder; restart the app after adding files.",
@@ -1299,7 +1878,7 @@ impl SettingsPanel {
                             &self.theme_name_input,
                             &self.theme_background_picker,
                         )
-                            .description(crate::i18n::tr(cx, "Введите имя и выберите базовый цвет. Приложение создаст пять гармонических вариантов с именами USER+Имя.")),
+                            .description(crate::i18n::tr(cx, "Изменение базового цвета сразу показывает аналоговую тему. «Создать тему» сохраняет варианты и выбирает аналоговый; «Отмена» возвращает прежнюю тему.")),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Масштаб интерфейса"),
                             SettingField::dropdown(
@@ -1417,7 +1996,7 @@ impl SettingsPanel {
                         .title(crate::i18n::tr(cx, "Все цвета темы"))
                         .items([
                             Self::custom_theme_item(&panel, &self.custom_theme_pickers)
-                                .description(crate::i18n::tr(cx, "Каждый используемый приложением цвет настраивается отдельно. Название токена показано слева, color picker — в центре, пример назначения — справа. После настройки нажмите кнопку внизу списка.")),
+                                .description(crate::i18n::tr(cx, "Каждый используемый приложением цвет настраивается отдельно. Для каждого токена показаны color picker и пример назначения. После настройки нажмите кнопку внизу списка.")),
                         ]),
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Шрифты")).groups([
@@ -1425,36 +2004,48 @@ impl SettingsPanel {
                         SettingItem::render({
                             let panel = panel.clone();
                             move |_options, _window, cx| {
+                                let mobile = crate::mobile::is_mobile_layout();
                                 let panel = panel.clone();
-                                h_flex()
-                                    .w_full()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(if crate::i18n::is_english(cx) {
+                                let summary = div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if crate::i18n::is_english(cx) {
                                                 format!("Available font families: {count}")
                                             } else {
                                                 format!("Доступно семейств шрифтов: {count}")
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("refresh-system-fonts")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(crate::i18n::tr(cx, "Обновить список"))
-                                            .on_click(move |_, _, cx| {
-                                                let _ = panel.update(cx, |this, cx| {
-                                                    this.system_fonts = None;
-                                                    this.pages = None;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
+                                            });
+                                let button = Button::new("refresh-system-fonts")
+                                    .xsmall()
+                                    .ghost()
+                                    .when(mobile, |button| button.w_full().h(px(44.)))
+                                    .label(crate::i18n::tr(cx, "Обновить список"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = panel.update(cx, |this, cx| {
+                                            this.system_fonts = None;
+                                            this.pages = None;
+                                            cx.notify();
+                                        });
+                                    });
+                                if mobile {
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .child(summary)
+                                        .child(button)
+                                        .into_any_element()
+                                } else {
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(summary)
+                                        .child(button)
+                                        .into_any_element()
+                                }
                             }
                         }),
                     ]),
@@ -1730,6 +2321,42 @@ impl SettingsPanel {
                         .description(crate::i18n::tr(cx, "Показывать номера стихов в отдельной колонке.")),
                     ]),
                 ]),
+                SettingPage::new(crate::i18n::tr(cx, "Горячие клавиши")).groups([
+                    SettingGroup::new()
+                        .title(crate::i18n::tr(cx, "Прокрутка активной вкладки"))
+                        .items([
+                            Self::hotkey_assignment_item(&panel, HotkeyTarget::ScrollUp, "Скролл вверх"),
+                            SettingItem::new(
+                                crate::i18n::tr(cx, "Скролл вверх по"),
+                                SettingField::dropdown(
+                                    vec![("verse".into(), crate::i18n::tr_static("Стиху").into()), ("page".into(), crate::i18n::tr_static("Странице").into())],
+                                    |cx: &App| match app_services(cx).settings.read().scroll_up_mode {
+                                        shell::settings::HotkeyScrollMode::Verse => "verse".into(),
+                                        shell::settings::HotkeyScrollMode::Page => "page".into(),
+                                    },
+                                    |value, cx| {
+                                        let mode = if value.as_ref() == "page" { shell::settings::HotkeyScrollMode::Page } else { shell::settings::HotkeyScrollMode::Verse };
+                                        Self::persist_settings(cx, move |s| s.scroll_up_mode = mode);
+                                    },
+                                ),
+                            ),
+                            Self::hotkey_assignment_item(&panel, HotkeyTarget::ScrollDown, "Скролл вниз"),
+                            SettingItem::new(
+                                crate::i18n::tr(cx, "Скролл вниз по"),
+                                SettingField::dropdown(
+                                    vec![("verse".into(), crate::i18n::tr_static("Стиху").into()), ("page".into(), crate::i18n::tr_static("Странице").into())],
+                                    |cx: &App| match app_services(cx).settings.read().scroll_down_mode {
+                                        shell::settings::HotkeyScrollMode::Verse => "verse".into(),
+                                        shell::settings::HotkeyScrollMode::Page => "page".into(),
+                                    },
+                                    |value, cx| {
+                                        let mode = if value.as_ref() == "page" { shell::settings::HotkeyScrollMode::Page } else { shell::settings::HotkeyScrollMode::Verse };
+                                        Self::persist_settings(cx, move |s| s.scroll_down_mode = mode);
+                                    },
+                                ),
+                            ),
+                        ]),
+                ]),
                 SettingPage::new(crate::i18n::tr(cx, "Копирование")).groups([
                     SettingGroup::new().title(crate::i18n::tr(cx, "Ссылки на источник")).items([
                         SettingItem::new(
@@ -1868,6 +2495,7 @@ impl Render for SettingsPanel {
             crate::i18n::tr(cx, "Редактор своей темы").to_string(),
             crate::i18n::tr(cx, "Шрифты").to_string(),
             crate::i18n::tr(cx, "Чтение").to_string(),
+            crate::i18n::tr(cx, "Горячие клавиши").to_string(),
             crate::i18n::tr(cx, "Копирование").to_string(),
             crate::i18n::tr(cx, "Синхронизация").to_string(),
             crate::i18n::tr(cx, "Переходы").to_string(),
@@ -1930,6 +2558,8 @@ impl Render for SettingsPanel {
         v_flex()
             .size_full()
             .min_h_0()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_hotkey_capture))
             .children(mobile_page_menu.map(|menu| {
                 h_flex()
                     .w_full()
@@ -1965,6 +2595,6 @@ impl Render for SettingsPanel {
                         .child(status),
                 )
             })
-            .child(div().flex_1().min_h_0().child(settings))
+            .child(div().w_full().flex_1().min_w_0().min_h_0().child(settings))
     }
 }

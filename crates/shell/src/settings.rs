@@ -10,8 +10,8 @@ use anyhow::Result;
 use bible_domain::ports::ModuleCatalog as _;
 
 pub use app_state::settings::{
-    CopyReferencePosition, InterfaceLanguage, LinkOpenMode, MorphologyColorScheme, Settings,
-    TabSize,
+    CopyReferencePosition, HotkeyScrollMode, InterfaceLanguage, LinkOpenMode,
+    MorphologyColorScheme, Settings, TabSize,
 };
 
 use crate::services::AppServices;

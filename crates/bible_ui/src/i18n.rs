@@ -45,6 +45,7 @@ pub fn text(cx: &App, russian: &str) -> String {
 fn english(russian: &str) -> &str {
     match russian {
         "Настройки" => "Settings",
+        "Контекст" => "Context",
         "Общие" => "General",
         "Язык интерфейса" => "Interface language",
         "Русский" => "Russian",
@@ -57,6 +58,8 @@ fn english(russian: &str) -> &str {
         }
         "Поисковый индекс" => "Search index",
         "Реиндексировать модули" => "Reindex modules",
+        "Индексация модулей" => "Indexing modules",
+        "Индексация завершена" => "Indexing complete",
         "Полностью пересоздаёт индексы переводов, словарей и комментариев." => {
             "Fully rebuilds translation, dictionary, and commentary indexes."
         }
@@ -91,6 +94,21 @@ fn english(russian: &str) -> &str {
         "Интерфейс приложения" => "Application interface",
         "Текст Библии" => "Bible text",
         "Чтение" => "Reading",
+        "Горячие клавиши" => "Hotkeys",
+        "Прокрутка активной вкладки" => "Active tab scrolling",
+        "Скролл вверх" => "Scroll up",
+        "Скролл вниз" => "Scroll down",
+        "Скролл вверх по" => "Scroll up by",
+        "Скролл вниз по" => "Scroll down by",
+        "Стиху" => "Verse",
+        "Странице" => "Page",
+        "Назначить клавишу" => "Assign key",
+        "Нажмите клавишу…" => "Press a key…",
+        "Не назначена" => "Not assigned",
+        "Сбросить" => "Reset",
+        "Громкость +" => "Volume +",
+        "Громкость −" => "Volume −",
+        "Отключение звука" => "Mute",
         "Копирование" => "Copying",
         "Ссылки на источник" => "Source references",
         "Библия: вставлять ссылку" => "Bible: include reference",
@@ -115,6 +133,10 @@ fn english(russian: &str) -> &str {
         "Библейские ссылки" => "Bible links",
         "Перевод для новых вкладок" => "Translation for new tabs",
         "Цветовая тема" => "Color theme",
+        "Предыдущая тема" => "Previous theme",
+        "Следующая тема" => "Next theme",
+        "Предпросмотр отменён" => "Preview cancelled",
+        "Предпросмотр: Аналоговая" => "Preview: Analogous",
         "Название" => "Name",
         "Базовый цвет" => "Base color",
         "Создать тему" => "Create theme",
@@ -122,8 +144,8 @@ fn english(russian: &str) -> &str {
         "Все цвета темы" => "All theme colors",
         "Собрать 5 вариантов" => "Build 5 variants",
         "Собрать и применить мою тему" => "Build and apply my theme",
-        "Введите имя и выберите базовый цвет. Приложение создаст пять гармонических вариантов с именами USER+Имя." => {
-            "Enter a name and choose a base color. The app will create five harmonic variants named USER+Name."
+        "Изменение базового цвета сразу показывает аналоговую тему. «Создать тему» сохраняет варианты и выбирает аналоговый; «Отмена» возвращает прежнюю тему." => {
+            "Changing the base color previews the analogous theme immediately. Create theme saves the variants and selects the analogous one; Cancel restores the previous theme."
         }
         "Каждый используемый приложением цвет настраивается отдельно. Название токена показано слева, color picker — в центре, пример назначения — справа. После настройки нажмите кнопку внизу списка." => {
             "Each color used by the app is configurable. The token is on the left, its color picker in the center, and an example on the right. Apply the theme using the button below."
@@ -190,7 +212,6 @@ fn english(russian: &str) -> &str {
         "Совпадений не найдено." => "No matches found.",
         "Найти" => "Search",
         "Источники" => "Sources",
-        "Сбросить" => "Reset",
         "Синхронизация" => "Synchronization",
         "Перенос данных" => "Data transfer",
         "Экспортировать…" => "Export…",
@@ -435,6 +456,7 @@ fn english(russian: &str) -> &str {
         "Тег стиха…" => "Verse tag…",
         "Добавить в цепочку…" => "Add to chain…",
         "Копировать слово" => "Copy word",
+        "Копировать" => "Copy",
         "Копировать стих" => "Copy verse",
         "Подробнее — панель «Слово»" => "More details — Word panel",
         "Изменить теги…" => "Edit tags…",

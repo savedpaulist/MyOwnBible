@@ -142,6 +142,15 @@ pub struct OpenMobileSettings;
 #[derive(Debug, Clone, Copy)]
 pub struct CloseMobileSettings;
 
+/// Android word-usage surface. Like settings, it is rendered inside the
+/// existing native window because closing a secondary GPUI window can close
+/// or stall the whole activity.
+#[derive(Debug, Clone)]
+pub struct OpenMobileUsage(pub shell::WordDescription);
+
+#[derive(Debug, Clone, Copy)]
+pub struct CloseMobileUsage;
+
 /// Пользовательские аннотации изменились (выделение/подчёркивание/цвет,
 /// комментарий к стиху). Чтение и панель «Контекст» перечитывают данные
 /// (architecture.md §5.3: add_annotation/remove_annotation).
@@ -314,6 +323,8 @@ impl EventEmitter<OpenVerseSection> for Navigation {}
 impl EventEmitter<CloseContextDock> for Navigation {}
 impl EventEmitter<OpenMobileSettings> for Navigation {}
 impl EventEmitter<CloseMobileSettings> for Navigation {}
+impl EventEmitter<OpenMobileUsage> for Navigation {}
+impl EventEmitter<CloseMobileUsage> for Navigation {}
 impl EventEmitter<TagsChanged> for Navigation {}
 impl EventEmitter<OpenTagPicker> for Navigation {}
 impl EventEmitter<OpenChainPicker> for Navigation {}
@@ -351,6 +362,14 @@ pub fn request_open_mobile_settings(cx: &mut App) {
 
 pub fn request_close_mobile_settings(cx: &mut App) {
     bus(cx).update(cx, |_, cx| cx.emit(CloseMobileSettings));
+}
+
+pub fn request_open_mobile_usage(description: shell::WordDescription, cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(OpenMobileUsage(description)));
+}
+
+pub fn request_close_mobile_usage(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(CloseMobileUsage));
 }
 
 pub fn history(cx: &App) -> Entity<HistoryStore> {

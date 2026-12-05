@@ -11,7 +11,7 @@
 //! восстановление — `new_restored` через PanelRegistry, контент
 //! перечитывается из модуля обычным путём.
 
-use gpui_kit::base::{TextView, h_flex, v_flex};
+use gpui_kit::base::{TextView, TextViewState, h_flex, v_flex};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -98,6 +98,7 @@ pub struct ArticleTab {
     heading: String,
     /// Нормализованный HTML для TextView.
     html: String,
+    dictionary_text: Entity<TextViewState>,
     commentary_rows: Arc<Vec<CommentaryArticleRow>>,
     commentary_list: ListState,
     /// Search terms to mark in the currently opened commentary result.
@@ -162,6 +163,7 @@ impl ArticleTab {
             &settings_bus,
             |_, _, _: &crate::navigation::SettingsChanged, cx| cx.notify(),
         );
+        let dictionary_text = cx.new(|cx| TextViewState::html("", cx).scrollable(true));
         Self {
             focus_handle: cx.focus_handle(),
             kind,
@@ -173,6 +175,7 @@ impl ArticleTab {
             title: String::new(),
             heading: String::new(),
             html: String::new(),
+            dictionary_text,
             commentary_rows: Arc::new(Vec::new()),
             commentary_list: ListState::new(0, ListAlignment::Top, px(120.)),
             highlight_terms: Vec::new(),
@@ -278,12 +281,16 @@ impl ArticleTab {
                         self.title = view.topic;
                         self.heading = label;
                         self.html = article::blocks_to_html(&view.blocks);
+                        self.dictionary_text
+                            .update(cx, |state, cx| state.set_text(&self.html, cx));
                         self.error = None;
                     }
                     None => {
                         self.title = topic.clone();
                         self.heading = label;
                         self.html = "<p>Статья не найдена.</p>".to_string();
+                        self.dictionary_text
+                            .update(cx, |state, cx| state.set_text(&self.html, cx));
                         self.error = None;
                     }
                 }
@@ -347,6 +354,47 @@ impl ArticleTab {
                 self.error = None;
             }
         }
+    }
+
+    pub(crate) fn scroll_from_hotkey(
+        &mut self,
+        down: bool,
+        mode: shell::settings::HotkeyScrollMode,
+        cx: &mut Context<Self>,
+    ) {
+        match self.kind {
+            ArticleKind::Dict => {
+                let state = self.dictionary_text.read(cx);
+                let height = state.list_state().viewport_bounds().size.height;
+                let distance = match mode {
+                    shell::settings::HotkeyScrollMode::Verse => height / 2.,
+                    shell::settings::HotkeyScrollMode::Page => height,
+                };
+                state
+                    .list_state()
+                    .scroll_by(if down { distance } else { -distance });
+            }
+            ArticleKind::Commentary => match mode {
+                shell::settings::HotkeyScrollMode::Page => {
+                    let height = self.commentary_list.viewport_bounds().size.height;
+                    self.commentary_list
+                        .scroll_by(if down { height } else { -height });
+                }
+                shell::settings::HotkeyScrollMode::Verse => {
+                    let current = self.commentary_list.logical_scroll_top().item_ix;
+                    let item_ix = if down {
+                        (current + 1).min(self.commentary_rows.len().saturating_sub(1))
+                    } else {
+                        current.saturating_sub(1)
+                    };
+                    self.commentary_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.),
+                    });
+                }
+            },
+        }
+        cx.notify();
     }
 }
 
@@ -418,18 +466,20 @@ impl Render for ArticleTab {
                 );
         }
         let content = match self.kind {
-            ArticleKind::Dict => article::article_text_view(
-                ElementId::Name(format!("article-tab-{}", self.dedup_key()).into()),
-                self.html.clone(),
-                cx,
-            )
-            .text_size(font_size)
-            .into_any_element(),
+            ArticleKind::Dict => {
+                article::linked_text_view(TextView::new(&self.dictionary_text), cx)
+                    .scrollable(true)
+                    .size_full()
+                    .p_3()
+                    .text_size(font_size)
+                    .into_any_element()
+            }
             ArticleKind::Commentary => {
                 let mut text_style = window.text_style();
                 text_style.font_size = font_size.into();
-                self.commentary_list
-                    .set_last_line_at_top(Some(text_style.line_height_in_pixels(window.rem_size())));
+                self.commentary_list.set_last_line_at_top(Some(
+                    text_style.line_height_in_pixels(window.rem_size()),
+                ));
                 let rows = self.commentary_rows.clone();
                 let module = self.module.clone();
                 let highlight_terms = self.highlight_terms.clone();

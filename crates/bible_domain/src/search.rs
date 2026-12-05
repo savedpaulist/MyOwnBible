@@ -189,10 +189,12 @@ fn emit(tokens: &[Tok]) -> (String, Vec<String>) {
                 if word.is_empty() {
                     continue;
                 }
-                push_word(&mut out, word, prefix);
-                push_term(word, &mut terms);
+                let word = crate::normalize::normalize(word);
+                push_word(&mut out, &word, prefix);
+                push_term(&word, &mut terms);
             }
             Tok::Phrase(phrase) => {
+                let phrase = crate::normalize::normalize(phrase);
                 out.push('"');
                 out.push_str(&phrase.replace('"', "\"\""));
                 out.push_str("\" ");
@@ -273,7 +275,7 @@ mod tests {
     fn parentheses() {
         assert_eq!(
             parse("(мир OR вечность) Бог").match_expr,
-            "( мир OR вечность ) Бог"
+            "( мир OR вечность ) бог"
         );
         // Непарные скобки выбрасываются.
         assert_eq!(parse("(мир").match_expr, "мир");
@@ -293,7 +295,14 @@ mod tests {
 
     #[test]
     fn strongs_number_is_plain_word() {
-        assert_eq!(parse("любовь G26").match_expr, "любовь G26");
+        assert_eq!(parse("любовь G26").match_expr, "любовь g26");
+    }
+
+    #[test]
+    fn greek_query_is_diacritic_insensitive() {
+        let query = parse("Αὐξάνετε");
+        assert_eq!(query.match_expr, "αυξανετε");
+        assert_eq!(query.highlight_terms, ["αυξανετε"]);
     }
 
     #[test]

@@ -198,6 +198,14 @@ impl DockArea {
         self.panels.get(&panel)
     }
 
+    /// The panel that currently contains keyboard focus.
+    pub fn focused_panel(&self, window: &Window, cx: &App) -> Option<Arc<dyn PanelView>> {
+        self.panels
+            .values()
+            .find(|panel| panel.focus_handle(cx).contains_focused(window, cx))
+            .cloned()
+    }
+
     pub fn is_locked(&self) -> bool {
         self.locked
     }

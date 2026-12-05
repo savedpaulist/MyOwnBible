@@ -28,7 +28,8 @@ use crate::db::ReadOnlyDb;
 
 /// Версия схемы индекса. Несовпадение — полный сброс (индекс восстановим).
 // v5: add a normalized term vocabulary for typo-tolerant fallback search.
-const SCHEMA_VERSION: i64 = 5;
+// v6: index a diacritic-free shadow column while preserving original text.
+const SCHEMA_VERSION: i64 = 6;
 
 /// Граница Ветхого/Нового завета в нумерации MyBible — единый источник
 /// в домене (bible_domain::ids), здесь реэкспорт для удобства.
@@ -361,7 +362,7 @@ impl IndexDb {
         connection.exec(
             "CREATE VIRTUAL TABLE IF NOT EXISTS verses_fts USING fts5(\
                 module_id UNINDEXED, book UNINDEXED, chapter UNINDEXED, verse UNINDEXED, \
-                text, tokenize='unicode61 remove_diacritics 2')",
+                text, search_text, tokenize='unicode61 remove_diacritics 2')",
         )?()?;
         connection.exec_bound(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?) \
@@ -369,13 +370,13 @@ impl IndexDb {
         )?(SCHEMA_VERSION.to_string())?;
         connection.exec(
             "CREATE VIRTUAL TABLE IF NOT EXISTS dictionary_fts USING fts5(\
-                module_id UNINDEXED, topic, lexeme, definition_text, \
+                module_id UNINDEXED, topic, lexeme, definition_text, search_text, \
                 tokenize='unicode61 remove_diacritics 2', columnsize=0)",
         )?()?;
         connection.exec(
             "CREATE VIRTUAL TABLE IF NOT EXISTS commentary_fts USING fts5(\
                 module_id UNINDEXED, book UNINDEXED, chapter_from UNINDEXED, \
-                verse_from UNINDEXED, chapter_to UNINDEXED, verse_to UNINDEXED, text, \
+                verse_from UNINDEXED, chapter_to UNINDEXED, verse_to UNINDEXED, text, search_text, \
                 tokenize='unicode61 remove_diacritics 2', columnsize=0)",
         )?()?;
         connection.exec(
@@ -431,15 +432,16 @@ impl IndexDb {
                 module_id.as_str(),
             )?;
             let mut terms = HashSet::new();
-            let mut insert = connection.exec_bound::<(&str, i64, i64, i64, &str)>(
-                "INSERT INTO verses_fts(module_id, book, chapter, verse, text) \
-                 VALUES (?, ?, ?, ?, ?)",
+            let mut insert = connection.exec_bound::<(&str, i64, i64, i64, &str, &str)>(
+                "INSERT INTO verses_fts(module_id, book, chapter, verse, text, search_text) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )?;
             let total = verses.len();
             let mut last_book = verses.first().map(|(book, ..)| *book).unwrap_or(0);
             for (book, chapter, verse_no, raw) in &verses {
                 let clean = verse::parse_verse_full(raw, false, false, false);
                 let text = index_text(&clean, meta.strong_prefix.as_deref(), *book);
+                let search_text = bible_domain::normalize::normalize(&text);
                 collect_search_terms(&text, &mut terms);
                 insert((
                     module_id.as_str(),
@@ -447,6 +449,7 @@ impl IndexDb {
                     *chapter,
                     *verse_no,
                     text.as_str(),
+                    search_text.as_str(),
                 ))?;
                 indexed += 1;
                 if *book != last_book {
@@ -516,9 +519,9 @@ impl IndexDb {
             connection.exec_bound("DELETE FROM dictionary_fts WHERE module_id = ?")?(
                 module_id.as_str(),
             )?;
-            let mut insert = connection.exec_bound::<(&str, &str, Option<&str>, &str)>(
-                "INSERT INTO dictionary_fts(module_id, topic, lexeme, definition_text) \
-                 VALUES (?, ?, ?, ?)",
+            let mut insert = connection.exec_bound::<(&str, &str, Option<&str>, &str, &str)>(
+                "INSERT INTO dictionary_fts(module_id, topic, lexeme, definition_text, search_text) \
+                 VALUES (?, ?, ?, ?, ?)",
             )?;
             let mut terms = HashSet::new();
             for (topic, lexeme, definition) in &rows {
@@ -530,7 +533,19 @@ impl IndexDb {
                     collect_search_terms(lexeme, &mut terms);
                 }
                 collect_search_terms(&plain, &mut terms);
-                insert((module_id.as_str(), topic.as_str(), lexeme, plain.as_str()))?;
+                let search_text = bible_domain::normalize::normalize(&format!(
+                    "{} {} {}",
+                    topic,
+                    lexeme.unwrap_or_default(),
+                    plain
+                ));
+                insert((
+                    module_id.as_str(),
+                    topic.as_str(),
+                    lexeme,
+                    plain.as_str(),
+                    search_text.as_str(),
+                ))?;
                 indexed += 1;
             }
             replace_search_terms(&connection, "dictionary", terms)?;
@@ -567,10 +582,19 @@ impl IndexDb {
                 module_id.as_str(),
             )?;
             let mut insert = connection
-                .exec_bound::<(&str, i64, i64, i64, Option<i64>, Option<i64>, &str)>(
+                .exec_bound::<(
+                    &str,
+                    i64,
+                    i64,
+                    i64,
+                    Option<i64>,
+                    Option<i64>,
+                    &str,
+                    &str,
+                )>(
                     "INSERT INTO commentary_fts(\
-                    module_id, book, chapter_from, verse_from, chapter_to, verse_to, text\
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    module_id, book, chapter_from, verse_from, chapter_to, verse_to, text, search_text\
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 )?;
             let mut terms = HashSet::new();
             for (book, chapter_from, verse_from, chapter_to, verse_to, raw) in &rows {
@@ -578,6 +602,7 @@ impl IndexDb {
                 if text.trim().is_empty() {
                     continue;
                 }
+                let search_text = bible_domain::normalize::normalize(&text);
                 collect_search_terms(&text, &mut terms);
                 insert((
                     module_id.as_str(),
@@ -587,6 +612,7 @@ impl IndexDb {
                     *chapter_to,
                     *verse_to,
                     text.as_str(),
+                    search_text.as_str(),
                 ))?;
                 indexed += 1;
             }
@@ -934,6 +960,30 @@ mod tests {
         let hits = index.search("судить мир", None, None, 100).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].verse, 17);
+    }
+
+    #[test]
+    fn greek_search_uses_normalized_shadow_text_and_returns_original() {
+        let connection = Connection::open_memory(None);
+        connection
+            .exec(
+                "CREATE TABLE verses(book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
+            )
+            .unwrap()()
+            .unwrap();
+        connection
+            .exec("INSERT INTO verses VALUES(500, 1, 1, 'Αὐξάνετε καὶ πληθύνεσθε')")
+            .unwrap()()
+        .unwrap();
+        let db = ReadOnlyDb::from_connection_for_tests(connection);
+        let index = IndexDb::in_memory().unwrap();
+        index
+            .rebuild_module(&module_meta("GRC"), &db, 100, |_, _| {})
+            .unwrap();
+
+        let hits = index.search("αυξανετε", None, None, 100).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "Αὐξάνετε καὶ πληθύνεσθε");
     }
 
     #[test]

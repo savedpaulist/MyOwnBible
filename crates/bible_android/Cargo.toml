@@ -9,6 +9,12 @@ publish = false
 name = "bibleown_android"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Compatibility mode for E-ink readers whose Vulkan driver crashes before
+# wgpu can fall back to OpenGL ES.
+eink = []
+
 [dependencies]
 bible_ui.workspace = true
 app_state.workspace = true

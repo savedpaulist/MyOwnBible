@@ -64,6 +64,15 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     Rc::new(gpui_macos::MacPlatform::new(headless))
 }
 
+/// Returns the native Windows platform.
+#[cfg(target_os = "windows")]
+pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
+    Rc::new(
+        gpui_windows::WindowsPlatform::new(headless)
+            .expect("failed to initialise the Windows GPUI platform"),
+    )
+}
+
 /// Returns the current platform's text system for benchmark contexts, built once per
 /// thread and shared by every context on it.
 ///

@@ -62,6 +62,21 @@ use super::{
 };
 use gpui_wgpu::GpuContext;
 
+static BUNDLED_FONTS_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Use only BibleOWN's embedded, known-good font instead of Android system
+/// fonts. This is intended for E-ink firmware with incompatible font files.
+pub fn set_bundled_fonts_only(enabled: bool) {
+    BUNDLED_FONTS_ONLY.store(enabled, Ordering::SeqCst);
+}
+
+fn bundled_fonts_only() -> bool {
+    BUNDLED_FONTS_ONLY.load(Ordering::SeqCst)
+}
+
+const BUNDLED_UI_FONT: &[u8] =
+    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoSans-Regular.ttf");
+
 // ── stub: clipboard ───────────────────────────────────────────────────────────
 
 /// Android clipboard.
@@ -333,13 +348,21 @@ impl AndroidPlatform {
             AndroidDispatcher::new()
         };
 
-        let text_system = Arc::new(CosmicTextSystem::new("Roboto"));
+        let text_system = Arc::new(if bundled_fonts_only() {
+            CosmicTextSystem::new_without_system_fonts("Noto Sans")
+        } else {
+            CosmicTextSystem::new("Noto Sans")
+        });
+        if let Err(error) = text_system.add_fonts(vec![std::borrow::Cow::Borrowed(BUNDLED_UI_FONT)])
+        {
+            log::warn!("failed to add bundled Noto Sans UI font: {error:#}");
+        }
 
         // Load Android system fonts so GPUI's fallback chain can resolve.
         // GPUI tries ".SystemUIFont" → ".ZedMono" → … → "Noto Sans" → "DejaVu Sans" → "Arial".
         // Android ships Roboto and DroidSans in /system/fonts/.  We load them
         // explicitly because cosmic-text's fontdb may not scan Android paths.
-        {
+        if !bundled_fonts_only() {
             let font_paths: &[&str] = &[
                 // Core UI fonts
                 "/system/fonts/Roboto-Regular.ttf",

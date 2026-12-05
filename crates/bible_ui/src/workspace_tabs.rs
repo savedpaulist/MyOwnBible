@@ -17,7 +17,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{reader::ReaderPanel, services::app_services, workspace::WorkspaceView};
+use crate::{
+    context::ContextPanel, reader::ReaderPanel, services::app_services, workspace::WorkspaceView,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum NewTab {
@@ -37,13 +39,17 @@ pub(crate) fn dock_area(
     let area = cx.new(|cx| {
         let base = DockSkin::new(cx);
         skin = Some(base.clone());
+        let area = cx.weak_entity();
         let tabs = Rc::new(WorkspaceTabBar {
             base: base.tab_group_renderer(),
-            area: cx.weak_entity(),
+            area: area.clone(),
             workspace,
         });
-        DockArea::new(id, Some(version), window, cx)
-            .with_renderer(Rc::new(WorkspaceDock { base, tabs }))
+        DockArea::new(id, Some(version), window, cx).with_renderer(Rc::new(WorkspaceDock {
+            base,
+            tabs,
+            area,
+        }))
     });
     (area, skin.expect("dock skin initialized"))
 }
@@ -51,6 +57,7 @@ pub(crate) fn dock_area(
 struct WorkspaceDock {
     base: Rc<DockSkin>,
     tabs: Rc<WorkspaceTabBar>,
+    area: WeakEntity<DockArea>,
 }
 
 impl DockAreaRenderer for WorkspaceDock {
@@ -96,41 +103,37 @@ impl DockAreaRenderer for WorkspaceDock {
         }
 
         let dock = dock.clone();
-        let touch_drag = Rc::new(Cell::new(None::<(Point<Pixels>, Pixels)>));
+        let area = self.area.clone();
         let touch_layer = canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
                 let dock = dock.clone();
-                let touch_drag = touch_drag.clone();
-                window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                let area = area.clone();
+                window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
                     if !phase.bubble() {
                         return;
                     }
                     if event.phase == TouchPhase::Started {
-                        if window.default_prevented() || !hitbox.is_hovered(window) {
+                        if !hitbox.is_hovered_at(event.start_position, window) {
                             return;
                         }
+                        let Some(area) = area.upgrade() else {
+                            return;
+                        };
                         window.prevent_default();
-                        touch_drag.set(Some((event.start_position, dock.size())));
+                        window.capture_long_press(&area);
                     }
-                    let Some((start, initial_size)) = touch_drag.get() else {
-                        return;
-                    };
-                    if event.start_position != start {
-                        return;
-                    }
+                    window.prevent_default();
                     cx.stop_propagation();
                     match event.phase {
                         TouchPhase::Started | TouchPhase::Moved => {
-                            let viewport_height = window.viewport_size().height;
-                            let maximum = (viewport_height - px(120.)).max(px(96.));
-                            let next = (initial_size + start.y - event.position.y)
-                                .max(px(96.))
-                                .min(maximum);
-                            dock.resize_to(point(px(0.), viewport_height - next), window, cx);
+                            // DockArea expects an absolute pointer position and
+                            // performs all min/max clamping itself. Feeding it
+                            // a synthetic viewport-relative height made the
+                            // bottom panel appear immovable below the title bar.
+                            dock.resize_to(event.position, window, cx);
                         }
                         TouchPhase::Ended | TouchPhase::Cancelled => {
-                            touch_drag.set(None);
                             dock.end_resize(window, cx);
                         }
                     }
@@ -140,8 +143,10 @@ impl DockAreaRenderer for WorkspaceDock {
         .absolute()
         .top_0()
         .left_0()
-        .w_full()
-        .h(px(36.));
+        // Keep the two header buttons clickable; the remaining wide blank
+        // part of the top edge is the long-press resize handle.
+        .right(px(100.))
+        .h(px(48.));
         div()
             .relative()
             .size_full()
@@ -152,7 +157,7 @@ impl DockAreaRenderer for WorkspaceDock {
                     .top_0()
                     .left_0()
                     .w_full()
-                    .h(px(6.))
+                    .h(px(8.))
                     .bg(cx.theme().border),
             )
             .child(touch_layer)
@@ -290,7 +295,16 @@ fn sized_tabs(
             let id = panel.panel_id(cx);
             let title = panel_title(panel, window, cx);
             Tab::new()
-                .child(title)
+                .max_w(px(280.))
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(title),
+                )
                 .selected(selected == Some(id))
                 .when(visible_index > 0, |tab| {
                     tab.prefix(div().w(px(1.)).h_4().bg(cx.theme().border.opacity(0.85)))
@@ -492,6 +506,58 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 .is_some_and(|tree| tree.find_node(node).is_some())
         });
         if !central {
+            let context_active = group
+                .active_panel()
+                .and_then(|panel| panel.view().downcast::<ContextPanel>().ok())
+                .is_some();
+            if context_active {
+                if crate::mobile::is_mobile_layout() {
+                    // Mobile context controls live beside the section picker;
+                    // do not reserve a second toolbar row above the panel.
+                    return div().h(px(0.)).min_h_0().p_0().into_any_element();
+                }
+                let zoomed = group.is_zoomed();
+                let zoom_group = group.clone();
+                return h_flex()
+                    .w_full()
+                    .h(px(48.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_end()
+                    .px_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new(("context-zoom", node.as_u64()))
+                            .small()
+                            .ghost()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .icon(if zoomed {
+                                gpui_kit::assets::IconName::ZoomOut
+                            } else {
+                                gpui_kit::assets::IconName::ZoomIn
+                            })
+                            .accessibility_label(if zoomed {
+                                crate::i18n::tr(cx, "Восстановить размер")
+                            } else {
+                                crate::i18n::tr(cx, "Развернуть вкладку")
+                            })
+                            .on_click(move |_, window, cx| zoom_group.toggle_zoom(window, cx)),
+                    )
+                    .child(
+                        Button::new(("context-close", node.as_u64()))
+                            .small()
+                            .ghost()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .icon(gpui_kit::assets::IconName::X)
+                            .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
+                            .on_click(|_, _, cx| crate::navigation::request_close_context_dock(cx)),
+                    )
+                    .into_any_element();
+            }
             return self.base.render_tab_bar(group, window, cx);
         }
         let size = match app_services(cx).settings.read().tab_size {

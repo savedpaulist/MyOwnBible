@@ -428,22 +428,22 @@ fn group_hits_by_module<T: Clone>(
 
 /// Warm the catalogue after opening the window and after explicit rescans.
 pub fn warm_indexes(services: &AppServices) {
-    queue_indexes(services, services.registry.modules(), false);
+    let _ = queue_indexes(services, services.registry.modules(), false);
 }
 
 /// Rebuild every searchable module on an explicit user request.
-pub fn force_reindex_all(services: &AppServices) {
-    queue_indexes(services, services.registry.modules(), true);
+pub fn force_reindex_all(services: &AppServices) -> usize {
+    queue_indexes(services, services.registry.modules(), true)
 }
 
 fn queue_indexes(
     services: &AppServices,
     modules: impl IntoIterator<Item = ModuleMeta>,
     force: bool,
-) {
+) -> usize {
     static WORKER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let Some(index) = services.search_index.clone() else {
-        return;
+        return 0;
     };
     let pending = services.index_building.clone();
     let jobs: Vec<_> = modules
@@ -460,8 +460,9 @@ fn queue_indexes(
         })
         .collect();
     if jobs.is_empty() {
-        return;
+        return pending.lock().len();
     }
+    let total = pending.lock().len();
     let worker_pending = pending.clone();
     let ids: Vec<_> = jobs.iter().map(|meta| meta.id.to_string()).collect();
     if let Err(error) = std::thread::Builder::new()
@@ -485,6 +486,7 @@ fn queue_indexes(
         log::error!("could not start index worker: {error:#}");
         pending.lock().retain(|id| !ids.contains(id));
     }
+    total
 }
 
 fn lower_index_worker_priority() {

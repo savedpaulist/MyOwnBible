@@ -750,7 +750,11 @@ impl WgpuContext {
     }
 
     pub fn uses_webgl_instance_data(&self) -> bool {
-        matches!(self.backend, WgpuBackend::Gl) && cfg!(target_family = "wasm")
+        let gl = matches!(
+            self.backend,
+            WgpuBackend::Gl | WgpuBackend::Native(wgpu::Backend::Gl)
+        );
+        gl && (cfg!(target_family = "wasm") || cfg!(target_os = "android"))
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {

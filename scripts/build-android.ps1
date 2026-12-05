@@ -3,6 +3,7 @@ param(
     [string]$Profile = "debug",
     [ValidateSet("arm64-v8a", "x86_64")]
     [string]$Abi = "arm64-v8a",
+    [switch]$EInk,
     [switch]$Install
 )
 
@@ -76,6 +77,9 @@ if ($Profile -eq "release") {
 } else {
     $cargoArgs += @("--profile", "android-dev")
 }
+if ($EInk) {
+    $cargoArgs += @("--features", "eink")
+}
 
 Push-Location $projectRoot
 try {
@@ -104,7 +108,8 @@ $sourceApk = Join-Path $androidRoot "app\build\outputs\apk\$Profile\app-$Profile
 if (-not (Test-Path -LiteralPath $sourceApk)) { throw "APK not found at $sourceApk" }
 $dist = Join-Path $projectRoot "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$targetApk = Join-Path $dist "BibleOWN-$Profile-$Abi.apk"
+$variant = if ($EInk) { "E-ink-" } else { "" }
+$targetApk = Join-Path $dist "BibleOWN-$variant$Profile-$Abi.apk"
 Copy-Item -LiteralPath $sourceApk -Destination $targetApk -Force
 Write-Host "APK: $targetApk"
 

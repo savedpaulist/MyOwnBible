@@ -24,7 +24,7 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerState, ColorSelect};
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState, TabGroup};
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -177,6 +177,33 @@ fn bible_copy_text(
         shell::settings::CopyReferencePosition::Start => format!("{reference}\n{text}"),
         shell::settings::CopyReferencePosition::End => format!("{text}\n{reference}"),
     }
+}
+
+fn format_numbered_verses(rows: &[(u16, String)]) -> String {
+    rows.iter()
+        .map(|(verse, text)| format!("{verse} {}", text.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn copy_numbered_verses(
+    cx: &App,
+    module: &ModuleId,
+    book: BookNumber,
+    references: &[(u16, u16)],
+) -> Option<String> {
+    let critical = app_services(cx).settings.read().show_critical_text;
+    let rows = references
+        .iter()
+        .filter_map(|(chapter, verse)| {
+            app_services(cx)
+                .registry
+                .verse_range(module, &VerseRef::single(book, *chapter, *verse))
+                .ok()
+                .map(|raw| (*verse, crate::verse_preview::display_text(&raw, critical)))
+        })
+        .collect::<Vec<_>>();
+    (!rows.is_empty()).then(|| format_numbered_verses(&rows))
 }
 
 /// Строка списка: заголовок главы или один стих.
@@ -381,6 +408,14 @@ pub struct ReaderPanel {
     /// (условие из форка: hover — только когда панель закрыта).
     word_panel_visible: bool,
     word_preview: Option<(Point<Pixels>, shell::services::WordDescription)>,
+    /// Word-usage graph owned by this reading tab. It remains attached while
+    /// another tab is active and reappears when the user returns.
+    usage: Option<Entity<crate::usage::UsageWindow>>,
+    /// The graph fills the complete dock area, including the context dock.
+    /// Keep the owning group so opening/closing the graph can temporarily
+    /// zoom that group without destroying the user's dock layout.
+    tab_group: Option<WeakEntity<TabGroup>>,
+    usage_owns_zoom: bool,
     /// Last clicked word, rendered as an optional block cursor.
     reading_cursor: Option<ReadingCursor>,
     /// Android long-press enters verse-selection mode. Further taps extend a
@@ -653,8 +688,16 @@ impl ReaderPanel {
             },
         ));
 
-        // Overdraw в px: буфер строк за пределами viewport при измерении.
-        let list_state = ListState::new(0, ListAlignment::Top, px(1024.));
+        // Android was laying out more than an extra full screen of verses on
+        // every scroll frame. Keep a smaller off-screen buffer there so a
+        // 120 Hz device spends its 8.3 ms budget on visible rows; desktop
+        // retains the larger buffer for wheel/trackpad jumps.
+        let overdraw = if crate::mobile::is_mobile_layout() {
+            px(256.)
+        } else {
+            px(1024.)
+        };
+        let list_state = ListState::new(0, ListAlignment::Top, overdraw);
         // Верхний видимый элемент списка управляет подписью места в шапке
         // и разделяемым «текущим местом чтения» (architecture.md §5.2).
         list_state.set_scroll_handler({
@@ -687,6 +730,9 @@ impl ReaderPanel {
             navigator: None,
             word_panel_visible: navigation::word_panel_visible(cx),
             word_preview: None,
+            usage: None,
+            tab_group: None,
+            usage_owns_zoom: false,
             reading_cursor: None,
             mobile_selection_anchor: None,
             mobile_selected_verses: BTreeSet::new(),
@@ -785,6 +831,43 @@ impl ReaderPanel {
             Some(Row::ChapterHeading(chapter)) => (*chapter, 1),
             None => (1, 1),
         }
+    }
+
+    pub(crate) fn scroll_from_hotkey(
+        &mut self,
+        down: bool,
+        mode: shell::settings::HotkeyScrollMode,
+        cx: &mut Context<Self>,
+    ) {
+        match mode {
+            shell::settings::HotkeyScrollMode::Page => {
+                let height = self.list_state.viewport_bounds().size.height;
+                self.list_state
+                    .scroll_by(if down { height } else { -height });
+            }
+            shell::settings::HotkeyScrollMode::Verse => {
+                let current = self
+                    .list_state
+                    .logical_scroll_top()
+                    .item_ix
+                    .min(self.rows.len().saturating_sub(1));
+                let target = if down {
+                    ((current + 1)..self.rows.len())
+                        .find(|&ix| matches!(self.rows[ix], Row::Verse { .. }))
+                } else {
+                    (0..current)
+                        .rev()
+                        .find(|&ix| matches!(self.rows[ix], Row::Verse { .. }))
+                };
+                if let Some(item_ix) = target {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.),
+                    });
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Открыть книгу в ЭТОЙ вкладке. Вызывает WorkspaceView-роутер
@@ -1527,6 +1610,50 @@ impl ReaderPanel {
         cx.notify();
     }
 
+    pub(crate) fn open_usage(
+        &mut self,
+        description: shell::WordDescription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.usage = Some(cx.new(|cx| crate::usage::UsageWindow::new(description, window, cx)));
+        self.acquire_usage_zoom(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage = None;
+        self.release_usage_zoom(window, cx);
+        cx.notify();
+    }
+
+    fn acquire_usage_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active || self.usage.is_none() || self.usage_owns_zoom {
+            return;
+        }
+        let Some(group) = self.tab_group.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        if group.read(cx).is_zoomed() {
+            return;
+        }
+        group.update(cx, |group, cx| group.toggle_zoom(window, cx));
+        self.usage_owns_zoom = group.read(cx).is_zoomed();
+    }
+
+    fn release_usage_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.usage_owns_zoom {
+            return;
+        }
+        self.usage_owns_zoom = false;
+        let Some(group) = self.tab_group.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        if group.read(cx).is_zoomed() {
+            group.update(cx, |group, cx| group.toggle_zoom(window, cx));
+        }
+    }
+
     fn mobile_selected_range(&self) -> Option<VerseRef> {
         let book = self.book?;
         let &(chapter, from) = self.mobile_selected_verses.first()?;
@@ -1676,6 +1803,7 @@ impl ReaderPanel {
                                 &book_short,
                                 None,
                                 selected_range,
+                                None,
                             )
                         }
                     });
@@ -1917,11 +2045,26 @@ impl ReaderPanel {
         book_short: &str,
         word: Option<bible_domain::verse::VerseToken>,
         selected_range: Option<VerseRef>,
+        selected_verses: Option<Vec<(u16, u16)>>,
     ) -> gpui_kit::component::menu::PopupMenu {
         let (Some(module), Some(book)) = (module.clone(), book) else {
             return menu;
         };
-        let mut menu = menu;
+        let copy_references = selected_verses.unwrap_or_else(|| {
+            let range = selected_range.unwrap_or_else(|| VerseRef::single(book, chapter, verse));
+            let end = range.end_verse.unwrap_or(range.verse);
+            (range.verse..=end)
+                .map(|verse| (range.chapter, verse))
+                .collect()
+        });
+        let copy_module = module.clone();
+        let mut menu = menu.item(
+            PopupMenuItem::new(crate::i18n::tr_static("Копировать")).on_click(move |_, _, cx| {
+                if let Some(text) = copy_numbered_verses(cx, &copy_module, book, &copy_references) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }),
+        );
         if let Some(token) = &word {
             menu = menu.item(Self::local_style_item(
                 "Цвет слова",
@@ -2203,6 +2346,24 @@ impl ReaderPanel {
                         .filter(|_| has_data && word_preview_enabled);
                     let tap_target = tap_target.clone();
                     move |event: &ClickEvent, _window, cx| {
+                        // An open word card is modal for the next word tap:
+                        // that tap only dismisses the existing card. Check it
+                        // before every other word action, including mobile
+                        // verse selection, so "any word" behaves identically.
+                        if let Some(target) = &tap_target
+                            && target
+                                .update(cx, |reader, cx| {
+                                    let closed = reader.word_preview.take().is_some();
+                                    if closed {
+                                        cx.notify();
+                                    }
+                                    closed
+                                })
+                                .unwrap_or(false)
+                        {
+                            cx.stop_propagation();
+                            return;
+                        }
                         if let Some(target) = &tap_target
                             && target
                                 .update(cx, |reader, cx| {
@@ -2447,6 +2608,7 @@ impl ReaderPanel {
                         &book_title,
                         &book_short,
                         Some(token.clone()),
+                        None,
                         None,
                     )
                 }
@@ -2740,7 +2902,7 @@ impl ReaderPanel {
                     .child(strong.clone()),
             );
         }
-        let open_description = description.clone();
+        let menu_description = description.clone();
         let close_weak = weak;
         let head = h_flex()
             .w_full()
@@ -2749,16 +2911,16 @@ impl ReaderPanel {
             .child(headline_content)
             .child(
                 Button::new("mobile-word-preview-menu")
-                    .ghost()
-                    .small()
+                    .primary()
+                    .xsmall()
+                    .compact()
                     .w(px(32.))
                     .h(px(28.))
-                    .icon(gpui_kit::assets::IconName::PanelBottom)
-                    .accessibility_label(crate::i18n::tr_static("Открыть контекст слова"))
-                    .on_click(move |_, _, cx| {
-                        navigation::request_select_word(cx, open_description.clone());
-                        navigation::request_open_verse_section(cx, navigation::VerseSection::Word);
-                        cx.stop_propagation();
+                    .px_0()
+                    .label("…")
+                    .accessibility_label(crate::i18n::tr_static("Контекстное меню слова"))
+                    .dropdown_menu(move |menu, _, _| {
+                        Self::word_preview_menu(menu, menu_description.clone())
                     }),
             )
             .child(
@@ -2862,7 +3024,7 @@ impl ReaderPanel {
                         .small()
                         .w_full()
                         .min_w_0()
-                        .px_1()
+                        .px_0()
                         .label(current.clone())
                         .accessibility_label(current)
                         .dropdown_caret(false)
@@ -2912,26 +3074,26 @@ impl ReaderPanel {
             )
             .on_click(cx.listener(|this, _, window, cx| this.open_navigator(window, cx)));
         let back = Button::new("reader-history-back")
-            .xsmall()
+            .when(mobile, |item| item.small().w(px(40.)).h(px(40.)))
             .when(!crate::mobile::is_mobile_layout(), |item| {
-                item.tooltip(crate::i18n::tr_static("Назад"))
+                item.xsmall().tooltip(crate::i18n::tr_static("Назад"))
             })
             .disabled(!navigation::history_can_back(cx))
             .on_click(|_, _, cx| navigation::history_go_back(cx));
         let back = if mobile {
-            back.label("‹")
+            back.child(div().text_size(px(24.)).child("‹"))
         } else {
             back.icon(gpui_kit::component::IconName::ChevronLeft)
         };
         let forward = Button::new("reader-history-forward")
-            .xsmall()
+            .when(mobile, |item| item.small().w(px(40.)).h(px(40.)))
             .when(!crate::mobile::is_mobile_layout(), |item| {
-                item.tooltip(crate::i18n::tr_static("Вперёд"))
+                item.xsmall().tooltip(crate::i18n::tr_static("Вперёд"))
             })
             .disabled(!navigation::history_can_forward(cx))
             .on_click(|_, _, cx| navigation::history_go_forward(cx));
         let forward = if mobile {
-            forward.label("›")
+            forward.child(div().text_size(px(24.)).child("›"))
         } else {
             forward.icon(gpui_kit::component::IconName::ChevronRight)
         };
@@ -2945,6 +3107,8 @@ impl ReaderPanel {
                 let book = self.book;
                 let book_title = self.book_title.clone();
                 let book_short = self.book_short.clone();
+                let selected_verses: Vec<(u16, u16)> =
+                    self.mobile_selected_verses.iter().copied().collect();
                 let weak = cx.weak_entity();
                 Button::new("mobile-selected-verse-menu")
                     .ghost()
@@ -2963,6 +3127,7 @@ impl ReaderPanel {
                             &book_short,
                             None,
                             Some(selected_range),
+                            Some(selected_verses.clone()),
                         );
                         menu.separator().item(
                             PopupMenuItem::new(crate::i18n::tr_static("Снять выделение")).on_click(
@@ -3740,13 +3905,17 @@ impl BasePanel for ReaderPanel {
     /// Активная вкладка — владелица «текущего места» приложения: её стек
     /// истории обслуживают кнопки ←/→, её место видят бегунок в заголовке
     /// и контекстные панели, на неё роутятся ссылки (§5.4, §5.5, §6.6).
-    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.active == active {
             return;
+        }
+        if !active {
+            self.release_usage_zoom(window, cx);
         }
         self.active = active;
         self.word_preview = None;
         if active {
+            self.acquire_usage_zoom(window, cx);
             navigation::history_set_active(cx, self.tab_id);
             let weak = cx.entity().downgrade();
             navigation::notify_reader_activated(cx, weak);
@@ -3757,8 +3926,19 @@ impl BasePanel for ReaderPanel {
     }
 
     /// Вкладка закрыта навсегда: её стек истории умирает вместе с ней.
-    fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_usage_zoom(window, cx);
         navigation::history_drop_tab(cx, self.tab_id);
+    }
+
+    fn on_added_to(
+        &mut self,
+        group: WeakEntity<TabGroup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_group = Some(group);
+        self.acquire_usage_zoom(window, cx);
     }
 
     /// Персистентное состояние вкладки (§7.2): место (верхний видимый
@@ -3798,6 +3978,22 @@ impl Panel for ReaderPanel {
 
 impl Render for ReaderPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(usage) = self.usage.clone() {
+            // Do not keep the reader header or Bible body behind the graph.
+            // The owning tab group is zoomed while active, so this opaque
+            // hit-test surface fills the complete DockArea, including the
+            // context dock, and leaves no interactive lower layer.
+            return v_flex()
+                .id("reader-usage-surface")
+                .size_full()
+                .min_h_0()
+                .occlude()
+                .bg(cx.theme().background)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(usage)
+                .into_any_element();
+        }
         let body: AnyElement = if let Some(error) = &self.error {
             div()
                 .size_full()
@@ -3891,9 +4087,9 @@ impl Render for ReaderPanel {
             if reading_size > 0.0 {
                 reading_text_style.font_size = px(reading_size).into();
             }
-            self.list_state.set_last_line_at_top(
-                Some(reading_text_style.line_height_in_pixels(window.rem_size())),
-            );
+            self.list_state.set_last_line_at_top(Some(
+                reading_text_style.line_height_in_pixels(window.rem_size()),
+            ));
             let verses = list(self.list_state.clone(), move |ix, _, cx| {
                 Self::render_row(
                     ix,
@@ -3961,7 +4157,16 @@ impl Render for ReaderPanel {
                     .min_h_0()
                     .w_full()
                     .child(body)
-                    .on_click(|_, _, cx| navigation::clear_selected_word(cx)),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        // Dismiss on the completed outside click. Closing on
+                        // mouse-down-out runs before a word's click handler,
+                        // so that handler used to see an empty preview and
+                        // immediately open the newly tapped word instead.
+                        if this.word_preview.take().is_some() {
+                            cx.notify();
+                        }
+                        navigation::clear_selected_word(cx);
+                    })),
             )
             .children(self.word_preview.as_ref().map(|(position, description)| {
                 deferred(
@@ -3986,10 +4191,6 @@ impl Render for ReaderPanel {
                                 }
                                 cx.stop_propagation();
                             }))
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.word_preview = None;
-                                cx.notify();
-                            }))
                             .child(Self::render_word_preview(description, cx.weak_entity(), cx)),
                     ),
                 )
@@ -4010,12 +4211,25 @@ impl Render for ReaderPanel {
                     .is_some()
                     .then(|| self.render_chain_picker(cx)),
             )
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::module_language_is_hebrew;
+    use super::{format_numbered_verses, module_language_is_hebrew};
+
+    #[test]
+    fn copied_verse_range_has_one_numbered_verse_per_line() {
+        let text = format_numbered_verses(&[
+            (16, "Ибо так возлюбил Бог мир".to_string()),
+            (17, "Ибо не послал Бог Сына".to_string()),
+        ]);
+        assert_eq!(
+            text,
+            "16 Ибо так возлюбил Бог мир\n17 Ибо не послал Бог Сына"
+        );
+    }
 
     #[test]
     fn hebrew_layout_follows_module_language_metadata() {

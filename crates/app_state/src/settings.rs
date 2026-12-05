@@ -96,6 +96,12 @@ pub struct Settings {
     pub mobile_reading_horizontal_padding: f32,
     /// Global help markers/tooltips can be hidden by experienced users.
     pub show_feature_hints: bool,
+    /// Physical button assigned to scrolling the active tab upwards.
+    pub scroll_up_hotkey: Option<String>,
+    /// Physical button assigned to scrolling the active tab downwards.
+    pub scroll_down_hotkey: Option<String>,
+    pub scroll_up_mode: HotkeyScrollMode,
+    pub scroll_down_mode: HotkeyScrollMode,
     pub copy_bible_include_reference: bool,
     /// Wrap copied Bible text in typographic quotes.
     #[serde(default = "default_copy_bible_quote_text")]
@@ -135,6 +141,14 @@ pub enum TabSize {
     #[default]
     Normal,
     Large,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyScrollMode {
+    #[default]
+    Verse,
+    Page,
 }
 
 /// Режим открытия библейских ссылок (architecture.md §5.4).
@@ -200,6 +214,10 @@ impl Default for Settings {
             reading_column_width: 0.0,
             mobile_reading_horizontal_padding: 8.0,
             show_feature_hints: true,
+            scroll_up_hotkey: None,
+            scroll_down_hotkey: None,
+            scroll_up_mode: HotkeyScrollMode::Verse,
+            scroll_down_mode: HotkeyScrollMode::Verse,
             copy_bible_include_reference: true,
             copy_bible_quote_text: true,
             copy_dictionary_include_reference: true,
