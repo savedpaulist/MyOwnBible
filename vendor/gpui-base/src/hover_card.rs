@@ -39,7 +39,7 @@ impl HoverCard {
             id: id.into(),
             style: StyleRefinement::default(),
             anchor: Anchor::TopCenter,
-            tap_to_open: crate::is_mobile(),
+            tap_to_open: crate::mobile_interactions(),
             trigger: None,
             content: None,
             open_delay: Duration::from_secs_f64(0.6),

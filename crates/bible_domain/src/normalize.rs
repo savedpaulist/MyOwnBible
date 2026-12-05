@@ -2,7 +2,7 @@
 //! combining marks) text. Used for case- and accent-insensitive search across
 //! Bible text and dictionary topics.
 //!
-//! The Greek glyph→base mapping is ported from the Flutter Bible reader at
+//! The Greek glyph→base mapping follows the established Bible-reader behavior at
 //! `BibleApp/bible_app/lib/core/utils/greek_utils.dart`. Both NFC (precomposed
 //! `ά`) and NFD (`α` + U+0301) inputs are handled: `greek_base` collapses
 //! precomposed letters to their bare form, and the combining-mark filter
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn nfc_precomposed_letters_collapse_to_base() {
         // καλός — precomposed (NFC). Result is "καλοσ": diacritics gone,
-        // final-sigma `ς` folds to medial `σ` (matches Flutter behaviour so
+        // final-sigma `ς` folds to medial `σ` (matches established behavior so
         // that "λογος" and "λόγος" search-equivalent regardless of position).
         assert_eq!(normalize("καλός"), "καλοσ");
         assert_eq!(normalize("Λόγος"), "λογοσ");

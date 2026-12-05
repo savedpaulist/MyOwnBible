@@ -40,6 +40,12 @@ pub fn layout_file() -> PathBuf {
     data_dir().join("layout.json")
 }
 
+/// Mobile workspace tabs. Kept separate from the desktop dock geometry so an
+/// Android session never overwrites the user's multi-dock desktop layout.
+pub fn mobile_layout_file() -> PathBuf {
+    data_dir().join("layout-mobile.json")
+}
+
 /// Собственная БД состояния (этапы 2+).
 pub fn state_db_file() -> PathBuf {
     data_dir().join("app_state.db")

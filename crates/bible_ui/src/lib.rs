@@ -14,6 +14,7 @@ mod dictionary;
 pub mod i18n;
 pub mod jump;
 pub mod library;
+pub mod mobile;
 mod morphology_colors;
 pub mod navigation;
 mod note_markup;
@@ -32,17 +33,19 @@ pub mod text;
 pub mod theme;
 pub mod ui_scale;
 mod usage;
-mod verse_picker;
 mod verse_formatting;
+mod verse_picker;
 mod verse_preview;
 pub mod workspace;
 mod workspace_tabs;
 
+#[cfg(not(target_os = "android"))]
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use shell::services::AppServices;
 
+#[cfg(not(target_os = "android"))]
 pub fn run() {
     // Логирование в stderr (RUST_LOG, по умолчанию info): log::error! из
     // панелей и shell раньше улетал в никуда — логгера в приложении не было.
@@ -56,88 +59,125 @@ pub fn run() {
         // window closes. BibleOWN is a document-style single-workspace app,
         // so closing its window must terminate the process on every OS.
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx| {
-            gpui_kit::init(cx);
-            cx.set_app_identity("com.bibleown.desktop", "BibleOWN");
+        .run(|cx| launch(cx, false));
+}
 
-            // Глобальные горячие клавиши (architecture.md §5.5, §6.5): история
-            // ←/→ и палитра перехода к стиху. Обработчики — на корневом div окна.
-            cx.bind_keys([
-                KeyBinding::new("ctrl-alt-left", navigation::NavigateBack, None),
-                KeyBinding::new("ctrl-alt-right", navigation::NavigateForward, None),
-                KeyBinding::new("ctrl-p", navigation::OpenVerseJump, None),
-                KeyBinding::new("ctrl-shift-p", navigation::OpenCommandPalette, None),
-                KeyBinding::new("ctrl-t", navigation::NewReadingTab, None),
-                // `ctrl` maps to Command on macOS in GPUI key bindings.
-                KeyBinding::new("ctrl-+", navigation::IncreaseInterfaceScale, None),
-                KeyBinding::new("ctrl-=", navigation::IncreaseInterfaceScale, None),
-                KeyBinding::new("ctrl--", navigation::DecreaseInterfaceScale, None),
-            ]);
+/// Start BibleOWN inside a platform supplied by `gpui-mobile`.
+///
+/// Android owns the native event loop and surface, therefore this function
+/// only initializes the shared UI and opens the workspace window. Domain and
+/// application services are exactly the same ones used by the desktop entry.
+#[cfg(target_os = "android")]
+pub fn run_mobile(cx: &mut App) {
+    launch(cx, true);
+}
 
-            // Глобалы приложения: сервисы (модули, настройки) и шина навигации.
-            // Должны появиться до создания панелей — они читают их в new().
-            cx.set_global(services::Services(std::sync::Arc::new(
-                AppServices::bootstrap(),
-            )));
-            gpui_kit::base::TextSelection::set_copy_formatter(reader::format_bible_selection, cx);
-            i18n::sync(cx);
-            // Тема — после глобала services (init читает сохранённый выбор),
-            // до создания окон (они рисуются уже в ней).
-            theme::init(cx);
-            navigation::init(cx);
-            sync::init(cx);
+fn launch(cx: &mut App, mobile_host: bool) {
+    gpui_kit::init(cx);
+    gpui_kit::base::set_mobile_interactions(crate::mobile::is_mobile_layout());
+    cx.set_app_identity(
+        if mobile_host {
+            "com.bibleown.mobile"
+        } else {
+            "com.bibleown.desktop"
+        },
+        "BibleOWN",
+    );
 
-            panels::register_all(cx);
+    // Глобальные горячие клавиши (architecture.md §5.5, §6.5): история
+    // ←/→ и палитра перехода к стиху. Обработчики — на корневом div окна.
+    cx.bind_keys([
+        KeyBinding::new("ctrl-alt-left", navigation::NavigateBack, None),
+        KeyBinding::new("ctrl-alt-right", navigation::NavigateForward, None),
+        KeyBinding::new("ctrl-p", navigation::OpenVerseJump, None),
+        KeyBinding::new("ctrl-shift-p", navigation::OpenCommandPalette, None),
+        KeyBinding::new("ctrl-t", navigation::NewReadingTab, None),
+        // `ctrl` maps to Command on macOS in GPUI key bindings.
+        KeyBinding::new("ctrl-+", navigation::IncreaseInterfaceScale, None),
+        KeyBinding::new("ctrl-=", navigation::IncreaseInterfaceScale, None),
+        KeyBinding::new("ctrl--", navigation::DecreaseInterfaceScale, None),
+    ]);
 
-            let mut window_size = size(px(1440.0), px(900.0));
-            if let Some(display) = cx.primary_display() {
-                let display_size = display.bounds().size;
-                window_size.width = window_size.width.min(display_size.width * 0.9);
-                window_size.height = window_size.height.min(display_size.height * 0.9);
+    // Глобалы приложения: сервисы (модули, настройки) и шина навигации.
+    // Должны появиться до создания панелей — они читают их в new().
+    cx.set_global(services::Services(std::sync::Arc::new(
+        AppServices::bootstrap(),
+    )));
+    gpui_kit::base::TextSelection::set_copy_formatter(reader::format_bible_selection, cx);
+    i18n::sync(cx);
+    // Тема — после глобала services (init читает сохранённый выбор),
+    // до создания окон (они рисуются уже в ней).
+    theme::init(cx);
+    navigation::init(cx);
+    sync::init(cx);
+
+    panels::register_all(cx);
+
+    #[cfg(feature = "mobile-layout-preview")]
+    let mut window_size = size(px(412.0), px(892.0));
+    #[cfg(not(feature = "mobile-layout-preview"))]
+    let mut window_size = size(px(1440.0), px(900.0));
+    if let Some(display) = cx.primary_display() {
+        let display_size = display.bounds().size;
+        window_size.width = window_size.width.min(display_size.width * 0.9);
+        window_size.height = window_size.height.min(display_size.height * 0.9);
+    }
+    let bounds = Bounds::centered(None, window_size, cx);
+
+    #[cfg(feature = "mobile-layout-preview")]
+    let window_min_size = Size {
+        width: px(360.),
+        height: px(640.),
+    };
+    #[cfg(not(feature = "mobile-layout-preview"))]
+    let window_min_size = Size {
+        width: px(640.),
+        height: px(480.),
+    };
+
+    let options = if mobile_host {
+        WindowOptions::default()
+    } else {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(window_min_size),
+            ..TitleBar::window_options()
+        }
+    };
+
+    let main_window = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| workspace::WorkspaceView::new(window, cx))
+    })
+    .expect("failed to open window");
+
+    // Closing the main workspace is stronger than closing an auxiliary
+    // window: it also closes Settings/Search windows and stops background
+    // executors. This covers the case where Settings is still open.
+    if !mobile_host {
+        let main_window_id = main_window.0.window_id();
+        cx.on_window_closed(move |cx, closed| {
+            if closed == main_window_id {
+                // Quit after GPUI finishes dispatching the close event;
+                // platform shutdown must not re-enter a borrowed App.
+                cx.defer(|cx| cx.quit());
             }
-            let bounds = Bounds::centered(None, window_size, cx);
+        })
+        .detach();
+    }
 
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(Size {
-                    width: px(640.),
-                    height: px(480.),
-                }),
-                ..TitleBar::window_options()
-            };
+    if !services::app_services_arc(cx)
+        .settings
+        .read()
+        .initial_setup_completed
+    {
+        settings::open_settings_window(cx);
+    }
 
-            let main_window = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| workspace::WorkspaceView::new(window, cx))
-            })
-            .expect("failed to open window");
-
-            // Closing the main workspace is stronger than closing an auxiliary
-            // window: it also closes Settings/Search windows and stops background
-            // executors. This covers the case where Settings is still open.
-            let main_window_id = main_window.0.window_id();
-            cx.on_window_closed(move |cx, closed| {
-                if closed == main_window_id {
-                    // Quit after GPUI finishes dispatching the close event;
-                    // platform shutdown must not re-enter a borrowed App.
-                    cx.defer(|cx| cx.quit());
-                }
-            })
-            .detach();
-
-            if !services::app_services_arc(cx)
-                .settings
-                .read()
-                .initial_setup_completed
-            {
-                settings::open_settings_window(cx);
-            }
-
-            cx.activate(true);
-            let services = services::app_services_arc(cx);
-            cx.background_executor()
-                .spawn(async move {
-                    shell::search::warm_indexes(&services);
-                })
-                .detach();
-        });
+    cx.activate(true);
+    let services = services::app_services_arc(cx);
+    cx.background_executor()
+        .spawn(async move {
+            shell::search::warm_indexes(&services);
+        })
+        .detach();
 }

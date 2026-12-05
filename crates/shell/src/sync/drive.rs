@@ -2,10 +2,12 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::Path,
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(not(target_os = "android"))]
+use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -22,13 +24,15 @@ const DRIVE: &str = "https://www.googleapis.com/drive/v3/";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const MARKER: &str = "bibleown-sync-v1";
 // OAuth Desktop clients are public clients: distributed applications cannot
-// keep these credentials confidential. Bundle the complete client pair so the
-// token endpoint receives the same request as with the downloaded JSON, and
-// use PKCE for every authorization-code exchange. Build-time variables remain
-// overrides for forks and local development.
-const BUNDLED_CLIENT_ID: &str =
-    "108525654331-tlkmug1o0m2nefre3r2bkmn8hoopceic.apps.googleusercontent.com";
-const BUNDLED_CLIENT_SECRET: &str = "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";
+// keep these credentials confidential. Embed the original Google JSON at
+// compile time so Android never depends on a file copied into app storage.
+// Build-time variables remain overrides for forks and local development.
+const BUNDLED_CLIENT_JSON: &str = include_str!("../../assets/google_oauth_client.json");
+
+#[derive(Deserialize)]
+struct DownloadedClient {
+    installed: Client,
+}
 
 fn random_secret() -> Result<String> {
     let mut bytes = [0; 32];
@@ -50,26 +54,22 @@ impl Client {
     }
 
     pub fn from_google_file(path: &Path) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct DownloadedClient {
-            installed: Client,
-        }
         let client: DownloadedClient =
             super::files::read_json(path)?.context("Файл OAuth не найден")?;
         client.installed.validate()
     }
 
     pub fn bundled() -> Result<Option<Self>> {
-        let id = option_env!("BIBLEOWN_GOOGLE_CLIENT_ID").unwrap_or(BUNDLED_CLIENT_ID);
-        Ok(Some(
-            Self {
-                client_id: id.into(),
-                client_secret: option_env!("BIBLEOWN_GOOGLE_CLIENT_SECRET")
-                    .unwrap_or(BUNDLED_CLIENT_SECRET)
-                    .into(),
-            }
-            .validate()?,
-        ))
+        let downloaded: DownloadedClient = serde_json::from_str(BUNDLED_CLIENT_JSON)
+            .context("Встроенный OAuth JSON Google повреждён")?;
+        let mut client = downloaded.installed;
+        if let Some(id) = option_env!("BIBLEOWN_GOOGLE_CLIENT_ID") {
+            client.client_id = id.into();
+        }
+        if let Some(secret) = option_env!("BIBLEOWN_GOOGLE_CLIENT_SECRET") {
+            client.client_secret = secret.into();
+        }
+        Ok(Some(client.validate()?))
     }
 
     fn validate(self) -> Result<Self> {
@@ -513,6 +513,7 @@ impl Response {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn request(
     method: &str,
     url: &Url,
@@ -604,6 +605,46 @@ fn request(
     let end = body.len().checked_sub(3).context("Нет ответа от Google")?;
     let status = std::str::from_utf8(&body[end..])?.parse()?;
     body.truncate(end);
+    Ok(Response { status, body })
+}
+
+#[cfg(target_os = "android")]
+fn request(
+    method: &str,
+    url: &Url,
+    token: Option<&str>,
+    body: Option<(&str, &[u8])>,
+) -> Result<Response> {
+    const MAX_RESPONSE_SIZE: u64 = 128 * 1024 * 1024;
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .https_only(true)
+        .build()
+        .context("Не удалось подготовить HTTPS для Google Drive")?;
+    let method = reqwest::Method::from_bytes(method.as_bytes())?;
+    let mut request = client.request(method, url.as_str());
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some((content_type, bytes)) = body {
+        request = request
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes.to_vec());
+    }
+
+    let response = request.send().context("Нет связи с Google Drive")?;
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    response
+        .take(MAX_RESPONSE_SIZE + 1)
+        .read_to_end(&mut body)
+        .context("Не удалось прочитать ответ Google Drive")?;
+    ensure!(
+        body.len() as u64 <= MAX_RESPONSE_SIZE,
+        "Ответ Google Drive слишком большой"
+    );
     Ok(Response { status, body })
 }
 

@@ -297,4 +297,60 @@ mod os {
     }
 }
 
+#[cfg(target_os = "android")]
+mod os {
+    use std::{
+        fs,
+        io::Write as _,
+        path::{Path, PathBuf},
+    };
+
+    use anyhow::{Context as _, Result};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest as _, Sha256};
+
+    fn directory() -> PathBuf {
+        app_state::paths::data_dir().join("secrets/google-drive")
+    }
+
+    fn path(id: &str) -> PathBuf {
+        let name = URL_SAFE_NO_PAD.encode(Sha256::digest(id.as_bytes()));
+        directory().join(name)
+    }
+
+    pub fn load(id: &str) -> Result<Option<String>> {
+        match fs::read_to_string(path(id)) {
+            Ok(token) => Ok(Some(token)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("Не удалось прочитать токен Google Drive"),
+        }
+    }
+
+    pub fn store(id: &str, token: &str) -> Result<()> {
+        let directory = directory();
+        fs::create_dir_all(&directory)
+            .context("Не удалось создать приватное хранилище Google Drive")?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(token.as_bytes())?;
+        temporary.flush()?;
+        temporary
+            .persist(path(id))
+            .map_err(|error| error.error)
+            .context("Не удалось сохранить токен Google Drive")?;
+        Ok(())
+    }
+
+    pub fn clear(id: &str) -> Result<()> {
+        remove_if_present(&path(id))
+    }
+
+    fn remove_if_present(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("Не удалось удалить токен Google Drive"),
+        }
+    }
+}
+
 pub use os::{clear, load, store};

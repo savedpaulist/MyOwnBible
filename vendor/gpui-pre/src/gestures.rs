@@ -492,8 +492,7 @@ pub struct NullPlatformGestures;
 
 impl PlatformGestures for NullPlatformGestures {}
 
-/// Ceiling on recognized fling velocity, in pixels per second (matches
-/// Flutter's `kMaxFlingVelocity`).
+/// Ceiling on recognized fling velocity, in pixels per second.
 const MAX_FLING_VELOCITY: f32 = 8000.;
 
 /// Momentum below this speed, in pixels per second, is imperceptible. The
@@ -508,7 +507,7 @@ const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
 
 /// A pause between samples longer than this means the finger stopped:
 /// anything before the pause describes an earlier motion, not the release
-/// (Flutter's `kAssumePointerMoveStoppedMilliseconds`). Touch hardware
+/// Touch hardware
 /// reports movement every 8–16ms while the finger is in motion.
 const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
 
@@ -1103,7 +1102,7 @@ impl VelocityTracker {
     ///
     /// Fits a second-degree polynomial by least squares over the trailing
     /// [`VELOCITY_WINDOW`] and takes its derivative at the newest sample,
-    /// like Flutter's `VelocityTracker` and Android's `lsq2` strategy. An
+    /// like Android's `lsq2` velocity-tracking strategy. An
     /// endpoint difference over the same window would report the window's
     /// *average* speed, which for a flick — still accelerating at lift-off —
     /// is roughly half the speed the finger actually had at release.

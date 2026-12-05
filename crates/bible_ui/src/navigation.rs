@@ -132,6 +132,16 @@ pub enum VerseSection {
 #[derive(Debug, Clone, Copy)]
 pub struct OpenVerseSection(pub VerseSection);
 
+/// Android close affordance in the bottom context panel.
+#[derive(Debug, Clone, Copy)]
+pub struct CloseContextDock;
+
+#[derive(Debug, Clone, Copy)]
+pub struct OpenMobileSettings;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CloseMobileSettings;
+
 /// Пользовательские аннотации изменились (выделение/подчёркивание/цвет,
 /// комментарий к стиху). Чтение и панель «Контекст» перечитывают данные
 /// (architecture.md §5.3: add_annotation/remove_annotation).
@@ -155,12 +165,14 @@ pub struct UserDataSynced;
 #[derive(Debug, Clone)]
 pub struct SearchRequested {
     pub query: String,
+    pub bible_only: bool,
 }
 
 /// Исполнение поиска: панель «Поиск» подставляет запрос и ищет.
 #[derive(Debug, Clone)]
 pub struct SearchExecute {
     pub query: String,
+    pub bible_only: bool,
 }
 
 /// Запрос открыть панель «Цепочки»: из полосы цепочек в «Контексте»
@@ -299,6 +311,9 @@ impl EventEmitter<SearchExecute> for Navigation {}
 impl EventEmitter<OpenChain> for Navigation {}
 impl EventEmitter<ChainsChanged> for Navigation {}
 impl EventEmitter<OpenVerseSection> for Navigation {}
+impl EventEmitter<CloseContextDock> for Navigation {}
+impl EventEmitter<OpenMobileSettings> for Navigation {}
+impl EventEmitter<CloseMobileSettings> for Navigation {}
 impl EventEmitter<TagsChanged> for Navigation {}
 impl EventEmitter<OpenTagPicker> for Navigation {}
 impl EventEmitter<OpenChainPicker> for Navigation {}
@@ -324,6 +339,18 @@ pub fn init(cx: &mut App) {
 
 pub fn bus(cx: &App) -> Entity<Navigation> {
     cx.global::<NavBus>().0.clone()
+}
+
+pub fn request_close_context_dock(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(CloseContextDock));
+}
+
+pub fn request_open_mobile_settings(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(OpenMobileSettings));
+}
+
+pub fn request_close_mobile_settings(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(CloseMobileSettings));
 }
 
 pub fn history(cx: &App) -> Entity<HistoryStore> {
@@ -546,13 +573,27 @@ pub fn notify_settings_changed(cx: &mut App) {
 /// Запросить поиск из другой панели (секция «Слово»): WorkspaceView
 /// раскроет панель поиска и передаст запрос дальше (`SearchExecute`).
 pub fn request_search(cx: &mut App, query: String) {
-    bus(cx).update(cx, |_, cx| cx.emit(SearchRequested { query }));
+    bus(cx).update(cx, |_, cx| {
+        cx.emit(SearchRequested {
+            query,
+            bible_only: false,
+        })
+    });
+}
+
+pub fn request_bible_search(cx: &mut App, query: String) {
+    bus(cx).update(cx, |_, cx| {
+        cx.emit(SearchRequested {
+            query,
+            bible_only: true,
+        })
+    });
 }
 
 /// Передать запрос панели поиска (зовёт WorkspaceView, когда панель
 /// гарантированно существует и видна).
-pub fn emit_search_execute(cx: &mut App, query: String) {
-    bus(cx).update(cx, |_, cx| cx.emit(SearchExecute { query }));
+pub fn emit_search_execute(cx: &mut App, query: String, bible_only: bool) {
+    bus(cx).update(cx, |_, cx| cx.emit(SearchExecute { query, bible_only }));
 }
 
 /// Запросить открытие панели «Цепочки» (полоса в «Контексте», палитра).

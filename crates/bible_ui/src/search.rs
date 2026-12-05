@@ -240,6 +240,16 @@ impl SearchPanel {
             window,
             |this, _, event: &navigation::SearchExecute, window, cx| {
                 let query = event.query.clone();
+                this.corpus = Corpus::All;
+                if event.bible_only {
+                    this.excluded_sources = app_services_arc(cx)
+                        .registry
+                        .modules()
+                        .into_iter()
+                        .filter(|module| module.kind != ModuleKind::BibleTranslation)
+                        .map(|module| module.id)
+                        .collect();
+                }
                 this.query_input.update(cx, |input, cx| {
                     input.set_value(query, window, cx);
                 });
@@ -1262,7 +1272,12 @@ impl Render for SearchPanel {
                             .child(
                                 Checkbox::new("search-diacritics")
                                     .label(crate::i18n::tr(cx, "Уч.Диак."))
-                                    .tooltip(crate::i18n::tr(cx, "Учитывать диакритику/огласовки"))
+                                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                                        item.tooltip(crate::i18n::tr(
+                                            cx,
+                                            "Учитывать диакритику/огласовки",
+                                        ))
+                                    })
                                     .checked(self.respect_diacritics)
                                     .on_click(cx.listener(|this, checked, _window, cx| {
                                         this.respect_diacritics = *checked;

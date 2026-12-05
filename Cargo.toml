@@ -7,11 +7,13 @@ members = [
     "crates/app_state",
     "crates/shell",
     "crates/bible_ui",
+    "crates/bible_android",
     "vendor/sqlez",
     "vendor/sqlez_macros",
     "vendor/collections",
     "vendor/path",
     "vendor/gpui_util",
+    "vendor/gpui-mobile",
 ]
 resolver = "2"
 
@@ -72,9 +74,21 @@ gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 gpui-base = { path = "vendor/gpui-base" }
+gpui-pre-wgpu = { path = "vendor/gpui-mobile/vendor/gpui-pre-wgpu" }
+gpui-pre-util = { path = "vendor/gpui-pre-util" }
+gpui-pre-platform = { path = "vendor/gpui-pre-platform" }
 
 [profile.release]
 strip = "symbols"
+
+# Android debug APKs are installed for interactive UI testing. Keep Gradle's
+# debuggable package, but optimize Rust enough for text layout and scrolling to
+# behave like the eventual release build on a phone.
+[profile.android-dev]
+inherits = "dev"
+opt-level = 2
+debug = "limited"
+strip = "debuginfo"
 
 # --- Само приложение: тонкий бинарник, вся логика в крейтах ---
 
@@ -83,6 +97,13 @@ name = "bibleown"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+
+[features]
+default = []
+# Runs the Android workspace composition on a desktop GPUI backend.  This is
+# intentionally a presentation-only switch: it lets us iterate on touch-sized
+# layout before the external Android host is available.
+mobile-layout-preview = ["bible_ui/mobile-layout-preview"]
 
 [dependencies]
 bible_ui.workspace = true

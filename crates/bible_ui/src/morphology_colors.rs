@@ -29,7 +29,11 @@ pub(crate) fn color(
     // deliberately follow the same rule: they remain recognisable but never
     // become a visual hole in a calm theme.
     Some(ensure_contrast(
-        adjust_contrast(harmonise_with_background(seed, background), background, contrast),
+        adjust_contrast(
+            harmonise_with_background(seed, background),
+            background,
+            contrast,
+        ),
         background,
         MIN_TEXT_CONTRAST,
     ))
@@ -266,7 +270,17 @@ mod tests {
         let vivid = adjust_contrast(base, background, 1.4);
         assert!(muted.s < vivid.s);
         assert!(muted.l < vivid.l);
-        assert!(contrast_ratio(ensure_contrast(muted, background, MIN_TEXT_CONTRAST), background) >= MIN_TEXT_CONTRAST);
-        assert!(contrast_ratio(ensure_contrast(vivid, background, MIN_TEXT_CONTRAST), background) >= MIN_TEXT_CONTRAST);
+        assert!(
+            contrast_ratio(
+                ensure_contrast(muted, background, MIN_TEXT_CONTRAST),
+                background
+            ) >= MIN_TEXT_CONTRAST
+        );
+        assert!(
+            contrast_ratio(
+                ensure_contrast(vivid, background, MIN_TEXT_CONTRAST),
+                background
+            ) >= MIN_TEXT_CONTRAST
+        );
     }
 }

@@ -92,6 +92,8 @@ pub struct Settings {
     pub reading_line_spacing: f32,
     /// Максимальная ширина колонки текста Библии в px. 0 — без ограничения.
     pub reading_column_width: f32,
+    /// Горизонтальные поля строки чтения в мобильной компоновке.
+    pub mobile_reading_horizontal_padding: f32,
     /// Global help markers/tooltips can be hidden by experienced users.
     pub show_feature_hints: bool,
     pub copy_bible_include_reference: bool,
@@ -196,6 +198,7 @@ impl Default for Settings {
             side_panel_font_scale: 1.0,
             reading_line_spacing: 1.0,
             reading_column_width: 0.0,
+            mobile_reading_horizontal_padding: 8.0,
             show_feature_hints: true,
             copy_bible_include_reference: true,
             copy_bible_quote_text: true,
@@ -211,7 +214,9 @@ impl Default for Settings {
     }
 }
 
-fn default_copy_bible_quote_text() -> bool { true }
+fn default_copy_bible_quote_text() -> bool {
+    true
+}
 
 fn system_interface_language() -> InterfaceLanguage {
     let is_russian = sys_locale::get_locale().is_some_and(|locale| {
@@ -235,11 +240,18 @@ fn default_theme() -> String {
 
 /// `~/Documents/MyBibleModules` — там лежат модули у пользователя.
 fn default_modules_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        return paths::data_dir().join("modules");
+    }
+
+    #[cfg(not(target_os = "android"))]
     let home = if cfg!(target_os = "windows") {
         std::env::var_os("USERPROFILE").map(PathBuf::from)
     } else {
         std::env::var_os("HOME").map(PathBuf::from)
     };
+    #[cfg(not(target_os = "android"))]
     home.map(|h| h.join("Documents").join("MyBibleModules"))
         .unwrap_or_else(|| PathBuf::from("MyBibleModules"))
 }
@@ -357,6 +369,10 @@ fn normalize_legacy_dropdown_values(settings: &mut serde_json::Map<String, serde
         ("side_panel_font_scale", defaults.side_panel_font_scale),
         ("reading_column_width", defaults.reading_column_width),
         ("reading_line_spacing", defaults.reading_line_spacing),
+        (
+            "mobile_reading_horizontal_padding",
+            defaults.mobile_reading_horizontal_padding,
+        ),
         ("reading_font_size", defaults.reading_font_size),
         ("ui_font_size", defaults.ui_font_size),
         ("side_panel_font_size", defaults.side_panel_font_size),
@@ -556,6 +572,7 @@ mod tests {
         assert_eq!(settings.side_panel_font_scale, 1.0);
         assert_eq!(settings.reading_line_spacing, 1.0);
         assert_eq!(settings.reading_column_width, 0.0);
+        assert_eq!(settings.mobile_reading_horizontal_padding, 8.0);
         assert_eq!(settings.morphology_color_contrast, 1.0);
         assert_eq!(settings.usage_chart_font_family, "");
         assert_eq!(settings.usage_chart_font_size, 0.0);

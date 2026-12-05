@@ -1,0 +1,137 @@
+use super::BatteryState;
+use crate::android::jni::{self as jni_helpers, JniExt, JniResultExt as _};
+use jni::objects::JValue;
+
+/// Android BatteryManager.EXTRA_* constants.
+const BATTERY_STATUS_CHARGING: i32 = 2;
+const BATTERY_STATUS_DISCHARGING: i32 = 3;
+const BATTERY_STATUS_FULL: i32 = 5;
+const BATTERY_STATUS_NOT_CHARGING: i32 = 4;
+
+pub fn battery_level() -> i32 {
+    let (level, scale, _) = match read_battery_sticky() {
+        Some(v) => v,
+        None => return -1,
+    };
+    if scale > 0 {
+        (level * 100) / scale
+    } else {
+        -1
+    }
+}
+
+pub fn battery_state() -> BatteryState {
+    let (_, _, status) = match read_battery_sticky() {
+        Some(v) => v,
+        None => return BatteryState::Unknown,
+    };
+    match status {
+        BATTERY_STATUS_CHARGING => BatteryState::Charging,
+        BATTERY_STATUS_DISCHARGING | BATTERY_STATUS_NOT_CHARGING => BatteryState::Discharging,
+        BATTERY_STATUS_FULL => BatteryState::Full,
+        _ => BatteryState::Unknown,
+    }
+}
+
+pub fn is_battery_save_mode() -> bool {
+    jni_helpers::with_env(|env| {
+        let context = jni_helpers::application_context(env)?;
+
+        // PowerManager pm = (PowerManager) context.getSystemService("power");
+        let service_name = env.new_string("power").e()?;
+        let pm = env
+            .call_method(
+                &context,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[JValue::Object(&service_name)],
+            )
+            .and_then(|v| v.l())
+            .or_clear(env)?;
+        if pm.is_null() {
+            return Ok(false);
+        }
+
+        // pm.isPowerSaveMode()
+        env.call_method(
+            &pm,
+            jni::jni_str!("isPowerSaveMode"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )
+        .and_then(|v| v.z())
+        .or_clear(env)
+    })
+    .unwrap_or_else(|err| {
+        log::warn!("is_battery_save_mode: {err}");
+        false
+    })
+}
+
+/// Read battery info from the sticky ACTION_BATTERY_CHANGED broadcast.
+///
+/// Returns `(level, scale, status)` or None on failure.
+fn read_battery_sticky() -> Option<(i32, i32, i32)> {
+    jni_helpers::with_env(|env| {
+        let context = jni_helpers::application_context(env)?;
+
+        // IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        let action = env.new_string("android.intent.action.BATTERY_CHANGED").e()?;
+        let filter = env
+            .new_object(
+                jni::jni_str!("android/content/IntentFilter"),
+                jni::jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&action)],
+            ).or_clear(env)?;
+
+        // Intent batteryStatus = context.registerReceiver(null, filter);
+        let battery_intent = env
+            .call_method(
+                &context,
+                jni::jni_str!("registerReceiver"),
+                jni::jni_sig!("(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"),
+                &[JValue::Object(&jni::objects::JObject::null()), JValue::Object(&filter)],
+            )
+            .and_then(|v| v.l()).or_clear(env)?;
+        if battery_intent.is_null() {
+            return Err("battery intent is null".into());
+        }
+
+        // int level = intent.getIntExtra("level", -1);
+        let key_level = env.new_string("level").e()?;
+        let level = env
+            .call_method(
+                &battery_intent,
+                jni::jni_str!("getIntExtra"),
+                jni::jni_sig!("(Ljava/lang/String;I)I"),
+                &[JValue::Object(&key_level), JValue::Int(-1)],
+            )
+            .and_then(|v| v.i()).or_clear(env)?;
+
+        // int scale = intent.getIntExtra("scale", -1);
+        let key_scale = env.new_string("scale").e()?;
+        let scale = env
+            .call_method(
+                &battery_intent,
+                jni::jni_str!("getIntExtra"),
+                jni::jni_sig!("(Ljava/lang/String;I)I"),
+                &[JValue::Object(&key_scale), JValue::Int(-1)],
+            )
+            .and_then(|v| v.i()).or_clear(env)?;
+
+        // int status = intent.getIntExtra("status", -1);
+        let key_status = env.new_string("status").e()?;
+        let status = env
+            .call_method(
+                &battery_intent,
+                jni::jni_str!("getIntExtra"),
+                jni::jni_sig!("(Ljava/lang/String;I)I"),
+                &[JValue::Object(&key_status), JValue::Int(-1)],
+            )
+            .and_then(|v| v.i()).or_clear(env)?;
+
+        Ok((level, scale, status))
+    })
+    .inspect_err(|err| log::warn!("read_battery_sticky: {err}"))
+    .ok()
+}
