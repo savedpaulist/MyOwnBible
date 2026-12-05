@@ -88,7 +88,7 @@ impl DockAreaRenderer for WorkspaceDock {
         cx: &mut App,
     ) -> AnyElement {
         let rendered = self.base.render_dock(dock, content, window, cx);
-        if !cfg!(target_os = "android")
+        if !crate::mobile::is_mobile_layout()
             || dock.placement() != DockPlacement::Bottom
             || !dock.is_open()
         {
@@ -396,7 +396,7 @@ fn sized_tabs(
                 .items_center()
                 .children(panel.title_suffix(window, cx))
                 .children(panel.toolbar_buttons(window, cx).into_iter().flatten())
-                .children((!cfg!(target_os = "android")).then(|| {
+                .children((!crate::mobile::is_mobile_layout()).then(|| {
                     Button::new("workspace-sized-tab-menu")
                         .ghost()
                         .xsmall()
@@ -524,7 +524,9 @@ impl TabGroupRenderer for WorkspaceTabBar {
             .xsmall()
             .ghost()
             .icon(IconName::Plus)
-            .tooltip(crate::i18n::tr(cx, "Новая вкладка"))
+            .when(!crate::mobile::is_mobile_layout(), |item| {
+                item.tooltip(crate::i18n::tr(cx, "Новая вкладка"))
+            })
             .dropdown_menu(move |mut menu, _, cx| {
                 for (label, kind) in [
                     (crate::i18n::tr(cx, "Библия"), NewTab::Bible),
@@ -553,7 +555,9 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 .xsmall()
                 .ghost()
                 .icon(IconName::PanelLeftClose)
-                .tooltip(crate::i18n::tr(cx, "Закрыть разделение"))
+                .when(!crate::mobile::is_mobile_layout(), |item| {
+                    item.tooltip(crate::i18n::tr(cx, "Закрыть разделение"))
+                })
                 .on_click(move |_, window, cx| merge_center_into(&area, node, window, cx))
         });
         h_flex()

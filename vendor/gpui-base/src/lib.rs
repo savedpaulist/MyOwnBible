@@ -201,10 +201,9 @@ pub use text::{
 };
 pub use text_selection::{
     TextSelection, TextSelectionContentKey, TextSelectionCopy, TextSelectionCoverage,
-    TextSelectionEndpoint,
-    TextSelectionEvent, TextSelectionHandle, TextSelectionLayer, TextSelectionProjection,
-    TextSelectionRegistration, TextSelectionRun, TextSelectionScopeId, TextSelectionSnapshot,
-    TextSelectionWindowPoints, TouchHandleLayout,
+    TextSelectionEndpoint, TextSelectionEvent, TextSelectionHandle, TextSelectionLayer,
+    TextSelectionProjection, TextSelectionRegistration, TextSelectionRun, TextSelectionScopeId,
+    TextSelectionSnapshot, TextSelectionWindowPoints, TouchHandleLayout,
 };
 pub use theme::{PlotTheme, ResizableTheme, ScrollbarTheme, Theme, ThemeAppearance};
 pub use theme_tokens::{
@@ -256,6 +255,19 @@ pub const fn is_mobile() -> bool {
     cfg!(any(target_os = "ios", target_os = "android"))
 }
 
+static MOBILE_INTERACTIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Use touch-style popovers in a desktop mobile-layout preview.
+pub fn set_mobile_interactions(enabled: bool) {
+    MOBILE_INTERACTIONS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether popovers should open on a tap instead of pointer hover.
+pub fn mobile_interactions() -> bool {
+    is_mobile() || MOBILE_INTERACTIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Initializes global infrastructure owned by the base layer.
 pub fn init(cx: &mut App) {
     let _ = Theme::global_mut(cx);
@@ -286,13 +298,11 @@ mod selection_contrast_tests {
 
     #[test]
     fn selection_is_opaque_with_opposite_ink() {
-        let (dark_background, light_ink) =
-            high_contrast_selection(hsla(0.55, 0.8, 0.25, 0.2));
+        let (dark_background, light_ink) = high_contrast_selection(hsla(0.55, 0.8, 0.25, 0.2));
         assert_eq!(dark_background.a, 1.0);
         assert!(light_ink.l > 0.9);
 
-        let (light_background, dark_ink) =
-            high_contrast_selection(hsla(0.12, 0.8, 0.8, 0.2));
+        let (light_background, dark_ink) = high_contrast_selection(hsla(0.12, 0.8, 0.8, 0.2));
         assert_eq!(light_background.a, 1.0);
         assert!(dark_ink.l < 0.1);
     }

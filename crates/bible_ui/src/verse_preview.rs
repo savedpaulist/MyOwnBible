@@ -109,7 +109,7 @@ pub(crate) fn text_link(
     preferred: Option<ModuleId>,
     cx: &App,
 ) -> AnyElement {
-    if cfg!(target_os = "android") {
+    if crate::mobile::is_mobile_layout() {
         let preview = read_clean(app_services(cx), &reference, preferred.clone())
             .map(|(module, text)| (module.to_string(), text))
             .unwrap_or_else(|| ("Модуль".to_string(), "Стих не найден.".to_string()));
@@ -241,8 +241,12 @@ impl VersePreview {
 impl Render for VersePreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self.text.as_deref().unwrap_or("Загрузка…");
+        let reference = self.reference;
+        let selected_module = self.module.clone();
         v_flex()
             .id("verse-link-preview")
+            .cursor_pointer()
+            .on_click(move |_, _, cx| follow(reference, selected_module.clone(), cx))
             .w(px(360.))
             .gap_2()
             .p_2()
@@ -270,6 +274,7 @@ impl Render for VersePreview {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.choosing = !this.choosing;
                             cx.notify();
+                            cx.stop_propagation();
                         })),
                 ),
             )
@@ -300,6 +305,7 @@ impl Render for VersePreview {
                                         this.choosing = false;
                                         this.load(Some(module.clone()), true, cx);
                                         cx.notify();
+                                        cx.stop_propagation();
                                     }))
                             }),
                     )

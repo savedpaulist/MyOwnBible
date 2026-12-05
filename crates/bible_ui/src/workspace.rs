@@ -40,10 +40,14 @@ const DOCK_ID: &str = "main-dock";
 // в левую менюшку (этап 15, sidebar.rs).
 // v6: settings moved from a central dock tab to a dedicated window.
 // v7: search moved from the bottom dock into the persistent left sidebar.
-const DOCK_VERSION: usize = if cfg!(target_os = "android") { 9 } else { 7 };
+const DOCK_VERSION: usize = if crate::mobile::is_mobile_layout() {
+    9
+} else {
+    7
+};
 
 fn context_dock_placement() -> DockPlacement {
-    if cfg!(target_os = "android") {
+    if crate::mobile::is_mobile_layout() {
         DockPlacement::Bottom
     } else {
         DockPlacement::Right
@@ -251,7 +255,11 @@ impl WorkspaceView {
             |this, _, event: &crate::navigation::SearchRequested, _window, cx| {
                 this.sidebar
                     .update(cx, |sidebar, cx| sidebar.show_search(cx));
-                crate::navigation::emit_search_execute(cx, event.query.clone());
+                if crate::mobile::is_mobile_layout() {
+                    this.mobile_sidebar_open = true;
+                    cx.notify();
+                }
+                crate::navigation::emit_search_execute(cx, event.query.clone(), event.bible_only);
             },
         )
         .detach();
@@ -305,6 +313,30 @@ impl WorkspaceView {
             |this, _, _: &crate::navigation::OpenSidebarModule, _, cx| {
                 this.sidebar
                     .update(cx, |sidebar, cx| sidebar.show_content(cx));
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, _: &crate::navigation::OpenMobileSettings, window, cx| {
+                if this.mobile_settings.is_none() {
+                    this.mobile_settings =
+                        Some(cx.new(|cx| crate::settings::SettingsPanel::new(window, cx)));
+                }
+                this.mobile_sidebar_open = false;
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, _: &crate::navigation::CloseMobileSettings, _, cx| {
+                this.mobile_settings = None;
+                cx.notify();
             },
         )
         .detach();
@@ -432,7 +464,7 @@ impl WorkspaceView {
             for placement in [DockPlacement::Left, context_placement] {
                 area.set_dock_collapsible(placement, true, window, cx);
             }
-            if cfg!(target_os = "android") {
+            if crate::mobile::is_mobile_layout() {
                 area.toggle_dock(context_placement, window, cx);
             }
         });
@@ -872,7 +904,7 @@ impl WorkspaceView {
         location_label: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if cfg!(target_os = "android") {
+        if crate::mobile::is_mobile_layout() {
             let location = location_label.unwrap_or_else(|| "BibleOWN".to_string());
             let bottom = Button::new("mobile-toggle-bottom-panel")
                 .ghost()
@@ -906,14 +938,7 @@ impl WorkspaceView {
                 .h(px(44.))
                 .child(Icon::new(IconName::Settings).small())
                 .accessibility_label(crate::i18n::tr(cx, "Настройки"))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.mobile_settings.is_none() {
-                        this.mobile_settings =
-                            Some(cx.new(|cx| crate::settings::SettingsPanel::new(window, cx)));
-                    }
-                    this.mobile_sidebar_open = false;
-                    cx.notify();
-                }));
+                .on_click(|_, _, cx| crate::navigation::request_open_mobile_settings(cx));
             return h_flex()
                 .id("mobile-title-bar")
                 .w_full()
@@ -965,7 +990,9 @@ impl WorkspaceView {
                 .xsmall()
                 .ml_2()
                 .label(label)
-                .tooltip(crate::i18n::tr(cx, "Перейти к месту (Ctrl+P)"))
+                .when(!crate::mobile::is_mobile_layout(), |item| {
+                    item.tooltip(crate::i18n::tr(cx, "Перейти к месту (Ctrl+P)"))
+                })
                 .on_click(|_, window, cx| {
                     crate::jump::open_verse_jump(window, cx);
                 })
@@ -1016,7 +1043,9 @@ fn icon_button(
     Button::new(id)
         .ghost()
         .xsmall()
-        .tooltip(tooltip.clone())
+        .when(!crate::mobile::is_mobile_layout(), |item| {
+            item.tooltip(tooltip.clone())
+        })
         .accessibility_label(tooltip)
         .child(icon.into().size(crate::ui_scale::icon_size(cx)))
 }
@@ -1080,7 +1109,7 @@ impl Render for WorkspaceView {
             IconName::PanelRight,
             crate::i18n::tr(
                 cx,
-                if cfg!(target_os = "android") {
+                if crate::mobile::is_mobile_layout() {
                     "Нижняя панель"
                 } else {
                     "Правая панель"
@@ -1143,7 +1172,7 @@ impl Render for WorkspaceView {
                 }
             })
             .children(
-                cfg!(target_os = "android")
+                crate::mobile::is_mobile_layout()
                     .then(|| div().h(px(32.)).flex_shrink_0().bg(cx.theme().background)),
             )
             .child(title_bar)
@@ -1153,7 +1182,7 @@ impl Render for WorkspaceView {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .children((!cfg!(target_os = "android")).then(|| self.sidebar.clone()))
+                    .children((!crate::mobile::is_mobile_layout()).then(|| self.sidebar.clone()))
                     .child(
                         div()
                             .flex_1()
@@ -1161,7 +1190,7 @@ impl Render for WorkspaceView {
                             .h_full()
                             .child(self.dock_area.clone()),
                     )
-                    .when(!cfg!(target_os = "android"), |layout| {
+                    .when(!crate::mobile::is_mobile_layout(), |layout| {
                         layout.child(
                             v_flex()
                                 .h_full()
@@ -1177,7 +1206,7 @@ impl Render for WorkspaceView {
                     }),
             )
             .children(
-                (cfg!(target_os = "android") && self.mobile_sidebar_open).then(|| {
+                (crate::mobile::is_mobile_layout() && self.mobile_sidebar_open).then(|| {
                     let sidebar = self.sidebar.clone();
                     div()
                         .absolute()
@@ -1206,36 +1235,12 @@ impl Render for WorkspaceView {
             )
             .children(self.mobile_settings.clone().map(|settings| {
                 v_flex()
+                    .relative()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(cx.theme().background)
                     .child(div().h(px(32.)).flex_shrink_0().bg(cx.theme().background))
-                    .child(
-                        h_flex()
-                            .h(px(48.))
-                            .w_full()
-                            .flex_shrink_0()
-                            .items_center()
-                            .px_3()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(crate::i18n::tr(cx, "Настройки")),
-                            )
-                            .child(
-                                Button::new("close-mobile-settings")
-                                    .ghost()
-                                    .small()
-                                    .label(crate::i18n::tr(cx, "Закрыть настройки"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mobile_settings = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
                     .child(div().flex_1().min_h_0().child(settings))
             }))
     }

@@ -947,6 +947,14 @@ impl Element for TextView {
 
         let focus_handle = state.read(cx).focus_handle.clone();
         let list_state = state.read(cx).list_state.clone();
+        let last_line_height = if self.scrollable {
+            let mut text_style = window.text_style();
+            text_style.refine(&self.style.text);
+            Some(text_style.line_height_in_pixels(window.rem_size()))
+        } else {
+            None
+        };
+        list_state.set_last_line_at_top(last_line_height);
         // Cap the box at `n` body-text lines (the effective text style may be
         // refined by this view's own style, e.g. `.text_sm()`); hidden
         // overflow also clips descendant hitboxes to the box during prepaint.

@@ -77,7 +77,13 @@ impl UserCrossRefs {
         )?(book.0)?;
         Ok(rows
             .into_iter()
-            .map(|(chapter, verse, end)| (chapter as u16, verse as u16, (end > verse).then_some(end as u16)))
+            .map(|(chapter, verse, end)| {
+                (
+                    chapter as u16,
+                    verse as u16,
+                    (end > verse).then_some(end as u16),
+                )
+            })
             .collect())
     }
 

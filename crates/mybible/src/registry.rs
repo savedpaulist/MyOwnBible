@@ -806,8 +806,8 @@ fn scan_modules_dir(modules_dir: &Path) -> Result<Vec<PathBuf>> {
 /// Follow real directories recursively, but never directory symlinks: that
 /// prevents cycles and keeps the configured folder as the only search root.
 fn scan_modules_tree(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
-    let read_dir = std::fs::read_dir(directory)
-        .with_context(|| format!("reading {}", directory.display()))?;
+    let read_dir =
+        std::fs::read_dir(directory).with_context(|| format!("reading {}", directory.display()))?;
     for entry in read_dir {
         let entry = entry.context("reading directory entry")?;
         let file_type = entry.file_type().context("reading entry type")?;
@@ -819,7 +819,12 @@ fn scan_modules_tree(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
         if !file_type.is_file() {
             continue;
         }
-        match path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
+        match path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("sqlite3") | Some("sqlite") => paths.push(path),
             _ => {}
         }

@@ -437,7 +437,7 @@ impl Piece {
 ///
 /// At a soft wrap one byte offset names two caret positions: the end of the
 /// upper visual line and the start of the lower one. Same terms as AppKit's
-/// `NSSelectionAffinity` and Flutter's `TextAffinity`.
+/// `NSSelectionAffinity` and equivalent cross-platform text APIs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CaretAffinity {
     /// The end of the visual line before the offset.

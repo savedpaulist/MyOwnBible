@@ -168,10 +168,12 @@ pub fn verse_context(services: &AppServices, location: &CurrentLocation) -> Vers
             };
             commentary.push(CommentaryEntry {
                 module: meta.id.clone(),
-                label: meta
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| meta.id.to_string()),
+                label: match &meta.description {
+                    Some(description) if description != &meta.id.to_string() => {
+                        format!("{} — {description}", meta.id)
+                    }
+                    _ => meta.id.to_string(),
+                },
                 anchor,
                 blocks: mybible::html::parse_article(&raw, &meta.id),
             });
@@ -243,7 +245,9 @@ pub fn user_cross_ref_marks(
         |sources| {
             sources
                 .into_iter()
-                .flat_map(|(chapter, start, end)| (start..=end.unwrap_or(start)).map(move |verse| (chapter, verse)))
+                .flat_map(|(chapter, start, end)| {
+                    (start..=end.unwrap_or(start)).map(move |verse| (chapter, verse))
+                })
                 .collect()
         },
     )

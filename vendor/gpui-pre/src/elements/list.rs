@@ -66,6 +66,7 @@ struct StateInner {
     scroll_anchor: Option<ScrollAnchor>,
     alignment: ListAlignment,
     overdraw: Pixels,
+    last_line_at_top: Option<Pixels>,
     reset: bool,
     #[allow(clippy::type_complexity)]
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
@@ -319,6 +320,7 @@ impl ListState {
             scroll_anchor: None,
             alignment,
             overdraw,
+            last_line_at_top: None,
             scroll_handler: None,
             reset: false,
             scrollbar_drag_start_height: None,
@@ -336,6 +338,12 @@ impl ListState {
     pub fn measure_all(self) -> Self {
         self.0.borrow_mut().measuring_behavior = ListMeasuringBehavior::Measure(false);
         self
+    }
+
+    /// Allow scrolling the final line to the top of the viewport. The extra
+    /// space is calculated from the actual viewport height during prepaint.
+    pub fn set_last_line_at_top(&self, line_height: Option<Pixels>) {
+        self.0.borrow_mut().last_line_at_top = line_height.map(|height| height.max(px(1.)));
     }
 
     /// Pre-populate every unmeasured item with a uniform height hint so the scrollbar thumb
@@ -847,10 +855,11 @@ impl ListState {
 impl StateInner {
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
+        let padding = self.last_padding.unwrap_or_default();
         let height = self
             .scrollbar_drag_start_height
             .unwrap_or_else(|| self.items.summary().height);
-        (height - bounds.size.height).max(px(0.))
+        (height + padding.top + padding.bottom - bounds.size.height).max(px(0.))
     }
 
     fn visible_range(
@@ -1557,7 +1566,10 @@ impl Element for List {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        let padding = content_insets(&style, bounds.size, window.rem_size());
+        let mut padding = content_insets(&style, bounds.size, window.rem_size());
+        if let Some(line_height) = state.last_line_at_top {
+            padding.bottom = padding.bottom.max((bounds.size.height - line_height).max(px(0.)));
+        }
 
         // If the width of the list or the list content insets have changed,
         // invalidate all cached item heights
@@ -3428,6 +3440,37 @@ mod test {
 
     /// When an item is spliced to unmeasured (0px) while follow_tail
     /// is suspended, the re-engagement check should still work correctly
+    #[gpui::test]
+    fn last_line_can_reach_viewport_top(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(1000.)).measure_all();
+        state.set_last_line_at_top(Some(px(20.)));
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(50.)).w_full().into_any())
+                    .w_full()
+                    .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| TestView(state.clone())));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-10000.))),
+            ..Default::default()
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, 9);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(30.));
+    }
+
     #[gpui::test]
     fn test_follow_tail_reengagement_not_fooled_by_unmeasured_items(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();

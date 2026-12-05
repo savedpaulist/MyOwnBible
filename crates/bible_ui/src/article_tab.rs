@@ -391,7 +391,7 @@ impl Panel for ArticleTab {
 }
 
 impl Render for ArticleTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dictionary = matches!(self.kind, ArticleKind::Dict);
         let panel_font_family = if dictionary {
             crate::ui_scale::dictionary_font_family(cx)
@@ -426,6 +426,10 @@ impl Render for ArticleTab {
             .text_size(font_size)
             .into_any_element(),
             ArticleKind::Commentary => {
+                let mut text_style = window.text_style();
+                text_style.font_size = font_size.into();
+                self.commentary_list
+                    .set_last_line_at_top(Some(text_style.line_height_in_pixels(window.rem_size())));
                 let rows = self.commentary_rows.clone();
                 let module = self.module.clone();
                 let highlight_terms = self.highlight_terms.clone();

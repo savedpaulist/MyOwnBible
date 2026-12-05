@@ -89,7 +89,7 @@ impl Render for SettingsWindow {
             .clamp(0.8, 1.6);
         window.set_rem_size(px(16.0 * scale));
         let initial_setup = self.initial_setup;
-        let mobile = cfg!(target_os = "android");
+        let mobile = crate::mobile::is_mobile_layout();
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -199,6 +199,10 @@ impl Render for SettingsWindow {
 /// Open or focus the single settings window, following Zed's additional
 /// window pattern. A second click never creates a duplicate window.
 pub fn open_settings_window(cx: &mut App) {
+    if crate::mobile::is_mobile_layout() {
+        navigation::request_open_mobile_settings(cx);
+        return;
+    }
     if let Some(existing) = cx
         .windows()
         .into_iter()
@@ -223,7 +227,7 @@ pub fn open_settings_window(cx: &mut App) {
             window_size.height = window_size.height.min(available.height * 0.9);
         }
         let bounds = Bounds::centered(None, window_size, cx);
-        let options = if cfg!(target_os = "android") {
+        let options = if crate::mobile::is_mobile_layout() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -707,7 +711,9 @@ impl SettingsPanel {
                     .xsmall()
                     .ghost()
                     .label(crate::i18n::tr(_cx, "Обзор…"))
-                    .tooltip(crate::i18n::tr(_cx, "Выбрать папку в проводнике"))
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr(_cx, "Выбрать папку в проводнике"))
+                    })
                     .on_click(move |_, window, cx| {
                         let _ = picker_panel.update(cx, |this, cx| {
                             let prompt = if is_notes {
@@ -1855,7 +1861,7 @@ impl Render for SettingsPanel {
         if self.pages.is_none() {
             self.pages = Some(self.build_pages(cx));
         }
-        let mobile = cfg!(target_os = "android");
+        let mobile = crate::mobile::is_mobile_layout();
         let page_labels = [
             crate::i18n::tr(cx, "Общие").to_string(),
             crate::i18n::tr(cx, "Внешний вид").to_string(),
@@ -1869,12 +1875,20 @@ impl Render for SettingsPanel {
         let page_count = self.pages.as_ref().map_or(0, Vec::len);
         self.mobile_page = self.mobile_page.min(page_count.saturating_sub(1));
         let selected_page = self.mobile_page;
+        let mut hidden_header = div().h(px(0.)).min_h_0().p_0().overflow_hidden();
+        let hidden_header_style = hidden_header.style().clone();
         let settings = Settings::new(if mobile {
             format!("bibleown-settings-mobile-{selected_page}")
         } else {
             "bibleown-settings".to_string()
         })
-        .pages(self.pages.iter().flatten().cloned())
+        .pages(self.pages.iter().flatten().cloned().map(|page| {
+            if mobile {
+                page.title("").header_style(&hidden_header_style)
+            } else {
+                page
+            }
+        }))
         .when(mobile, |settings| {
             settings
                 .sidebar_width(px(0.))
@@ -1917,13 +1931,28 @@ impl Render for SettingsPanel {
             .size_full()
             .min_h_0()
             .children(mobile_page_menu.map(|menu| {
-                div()
+                h_flex()
                     .w_full()
                     .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
                     .p_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(menu)
+                    .child(div().flex_1().min_w_0().child(menu))
+                    .child(
+                        Button::new("close-mobile-settings")
+                            .ghost()
+                            .small()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .icon(gpui_kit::assets::IconName::X)
+                            .accessibility_label(crate::i18n::tr(cx, "Закрыть настройки"))
+                            .on_click(|_, _, cx| {
+                                navigation::request_close_mobile_settings(cx);
+                                cx.stop_propagation();
+                            }),
+                    )
             }))
             .when_some(self.status.clone(), |this, status| {
                 this.child(

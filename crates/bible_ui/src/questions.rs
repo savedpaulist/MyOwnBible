@@ -387,7 +387,9 @@ impl QuestionsPanel {
                             .when(!editing, |button| {
                                 button
                                     .icon(IconName::Pencil)
-                                    .tooltip(crate::i18n::tr_static("Редактировать"))
+                                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                                        item.tooltip(crate::i18n::tr_static("Редактировать"))
+                                    })
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(draft) = &mut this.draft {
@@ -434,7 +436,9 @@ impl QuestionsPanel {
                         .xsmall()
                         .ghost()
                         .label(crate::i18n::tr_static("← Назад"))
-                        .tooltip(crate::i18n::tr_static("Вернуться к списку вопросов"))
+                        .when(!crate::mobile::is_mobile_layout(), |item| {
+                            item.tooltip(crate::i18n::tr_static("Вернуться к списку вопросов"))
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Err(error) = this.back_to_list(cx) {
                                 this.error = Some(error.to_string());
@@ -521,7 +525,9 @@ impl QuestionsPanel {
                         .xsmall()
                         .ghost()
                         .icon(IconName::Pencil)
-                        .tooltip(crate::i18n::tr_static("Комментарий к стиху"))
+                        .when(!crate::mobile::is_mobile_layout(), |item| {
+                            item.tooltip(crate::i18n::tr_static("Комментарий к стиху"))
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.edit_comment(index, window, cx)
                         })),
@@ -531,7 +537,9 @@ impl QuestionsPanel {
                         .xsmall()
                         .ghost()
                         .icon(IconName::X)
-                        .tooltip(crate::i18n::tr_static("Убрать ссылку"))
+                        .when(!crate::mobile::is_mobile_layout(), |item| {
+                            item.tooltip(crate::i18n::tr_static("Убрать ссылку"))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.finish_comment(cx);
                             if let Some(draft) = &mut this.draft {

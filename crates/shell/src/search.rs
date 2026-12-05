@@ -229,9 +229,9 @@ pub fn search_sources(
     if all_verse_hits.is_empty() && dictionary_hits.is_empty() && commentary_hits.is_empty() {
         if let Some(words) = fuzzy_words(input) {
             for meta in &translations {
-                if let Some((expr, corrections)) = fuzzy_expr(&words, |word| {
-                    index.fuzzy_bible_terms(meta, word, 3)
-                })? {
+                if let Some((expr, corrections)) =
+                    fuzzy_expr(&words, |word| index.fuzzy_bible_terms(meta, word, 3))?
+                {
                     fuzzy_corrections.extend(corrections);
                     for row in index.search_module(meta, &expr, corpus.book_range())? {
                         let book_name = short_names
@@ -250,9 +250,9 @@ pub fn search_sources(
                 }
             }
             for meta in &dictionaries {
-                if let Some((expr, corrections)) = fuzzy_expr(&words, |word| {
-                    index.fuzzy_dictionary_terms(meta, word, 3)
-                })? {
+                if let Some((expr, corrections)) =
+                    fuzzy_expr(&words, |word| index.fuzzy_dictionary_terms(meta, word, 3))?
+                {
                     fuzzy_corrections.extend(corrections);
                     dictionary_hits.extend(
                         index
@@ -268,9 +268,9 @@ pub fn search_sources(
                 }
             }
             for meta in &commentaries {
-                if let Some((expr, corrections)) = fuzzy_expr(&words, |word| {
-                    index.fuzzy_commentary_terms(meta, word, 3)
-                })? {
+                if let Some((expr, corrections)) =
+                    fuzzy_expr(&words, |word| index.fuzzy_commentary_terms(meta, word, 3))?
+                {
                     fuzzy_corrections.extend(corrections);
                     for row in index.search_commentary_module(meta, &expr)? {
                         let short = fallback_book_names
@@ -293,7 +293,10 @@ pub fn search_sources(
                             verse_from: row.verse_from,
                             chapter_to: row.chapter_to,
                             verse_to: row.verse_to,
-                            label: format!("{short} {}:{}{range}", row.chapter_from, row.verse_from),
+                            label: format!(
+                                "{short} {}:{}{range}",
+                                row.chapter_from, row.verse_from
+                            ),
                             snippet: row.snippet,
                         });
                     }
@@ -362,9 +365,9 @@ pub fn search_sources(
 
 fn fuzzy_words(input: &str) -> Option<Vec<String>> {
     if input.contains(['"', '(', ')'])
-        || input.split_whitespace().any(|word| {
-            matches!(word, "OR" | "NOT" | "AND") || word.starts_with('-')
-        })
+        || input
+            .split_whitespace()
+            .any(|word| matches!(word, "OR" | "NOT" | "AND") || word.starts_with('-'))
     {
         return None;
     }

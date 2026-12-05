@@ -11,6 +11,7 @@
 //! панель шлёт ChainsChanged, чтобы «Контекст» и чтение перечитали
 //! свои полосы и маркеры.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{SelectableText, h_flex, v_flex};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -20,7 +21,6 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, popover::Popover};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit::assets::IconName;
 
 use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
 use bible_domain::ports::VerseSource as _;
@@ -956,9 +956,17 @@ impl ChainsPanel {
                     .ghost()
                     .icon(IconName::Pencil)
                     .text_color(cx.theme().accent)
-                    .tooltip(crate::i18n::tr_static("Изменить"))
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr_static("Изменить"))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_form(Placement::Edit { node: edit_id.clone() }, window, cx);
+                        this.start_form(
+                            Placement::Edit {
+                                node: edit_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
                     })),
             )
             .child(
@@ -967,7 +975,9 @@ impl ChainsPanel {
                     .ghost()
                     .icon(IconName::Close)
                     .text_color(cx.theme().danger)
-                    .tooltip(crate::i18n::tr_static("Удалить"))
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr_static("Удалить"))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.delete_node(&delete_id, cx);
                     })),
@@ -998,7 +1008,11 @@ impl ChainsPanel {
                         Button::new(SharedString::from(format!("chain-add-before-{before_id}")))
                             .xsmall()
                             .label(crate::i18n::tr_static("Добавить причину"))
-                            .tooltip(crate::i18n::tr_static("Добавить предпосылку перед узлом"))
+                            .when(!crate::mobile::is_mobile_layout(), |item| {
+                                item.tooltip(crate::i18n::tr_static(
+                                    "Добавить предпосылку перед узлом",
+                                ))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_form(
                                     Placement::Before {
@@ -1013,7 +1027,11 @@ impl ChainsPanel {
                         Button::new(SharedString::from(format!("chain-add-after-{node_id}")))
                             .xsmall()
                             .label(crate::i18n::tr_static("Добавить следствие"))
-                            .tooltip(crate::i18n::tr_static("Добавить следствие после узла"))
+                            .when(!crate::mobile::is_mobile_layout(), |item| {
+                                item.tooltip(crate::i18n::tr_static(
+                                    "Добавить следствие после узла",
+                                ))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_form(
                                     Placement::Conclusion {
@@ -1023,8 +1041,7 @@ impl ChainsPanel {
                                     cx,
                                 );
                             })),
-                    )
-                    ,
+                    ),
             );
         for (source, target, label) in outgoing {
             column = column.child(
@@ -1032,7 +1049,9 @@ impl ChainsPanel {
                     .xsmall()
                     .ghost()
                     .label(format!("В разрыв → {label}"))
-                    .tooltip(crate::i18n::tr_static("Вставить узел в разрыв этой связи"))
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr_static("Вставить узел в разрыв этой связи"))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_form(
                             Placement::Between {

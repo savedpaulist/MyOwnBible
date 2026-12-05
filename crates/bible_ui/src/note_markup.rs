@@ -10,6 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shell::notes::wikilink::{self, WikilinkTarget};
 
@@ -58,7 +59,9 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
                 .ghost()
                 .xsmall()
                 .label(label)
-                .tooltip(hint)
+                .when(!crate::mobile::is_mobile_layout(), |item| {
+                    item.tooltip(hint)
+                })
                 .on_click(move |_, window, cx| {
                     editor.update(cx, |editor, cx| {
                         let text = editor.value();

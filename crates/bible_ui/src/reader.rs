@@ -262,6 +262,7 @@ struct Navigator {
     chapter_count: u16,
     verse_count: u16,
     reference_input: Entity<InputState>,
+    text_search_input: Entity<InputState>,
 }
 
 /// Состояние модального пикера тегов стиха (этап 21, перенос
@@ -1326,12 +1327,26 @@ impl ReaderPanel {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::tr_static("Перейти: Рим 5 7, Rom 4 6, Ρωμ 4 6"))
         });
+        let text_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr_static(
+                "Поиск по тексту всех переводов Библии",
+            ))
+        });
         self._subscriptions.push(cx.subscribe_in(
             &reference_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.navigator_jump(window, cx);
+                }
+            },
+        ));
+        self._subscriptions.push(cx.subscribe_in(
+            &text_search_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.navigator_search_text(cx);
                 }
             },
         ));
@@ -1343,6 +1358,7 @@ impl ReaderPanel {
             chapter_count: 0,
             verse_count: 0,
             reference_input,
+            text_search_input,
         });
         cx.notify();
     }
@@ -1366,6 +1382,24 @@ impl ReaderPanel {
             window,
             cx,
         );
+    }
+
+    fn navigator_search_text(&mut self, cx: &mut Context<Self>) {
+        let Some(navigator) = &self.navigator else {
+            return;
+        };
+        let query = navigator
+            .text_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.navigator = None;
+        cx.notify();
+        navigation::request_bible_search(cx, query);
     }
 
     fn close_navigator(&mut self, cx: &mut Context<Self>) {
@@ -1461,7 +1495,7 @@ impl ReaderPanel {
         verse: u16,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !cfg!(target_os = "android") || self.mobile_selected_verses.is_empty() {
+        if !crate::mobile::is_mobile_layout() || self.mobile_selected_verses.is_empty() {
             return false;
         }
         let Some((anchor_chapter, _)) = self.mobile_selection_anchor else {
@@ -1554,13 +1588,13 @@ impl ReaderPanel {
                 let mut row = h_flex()
                     .id(("verse-row", ix))
                     .w_full()
-                    .px(if cfg!(target_os = "android") {
+                    .px(if crate::mobile::is_mobile_layout() {
                         px(6.)
                     } else {
                         px(12.)
                     })
                     .py(px(2.0 * reading_line_spacing.clamp(0.6, 1.8)))
-                    .gap(if cfg!(target_os = "android") {
+                    .gap(if crate::mobile::is_mobile_layout() {
                         px(4.)
                     } else {
                         px(8.)
@@ -1608,7 +1642,7 @@ impl ReaderPanel {
                         let (book_title, book_short) =
                             (book_title.to_string(), book_short.to_string());
                         move |menu, window, cx| {
-                            if cfg!(target_os = "android") {
+                            if crate::mobile::is_mobile_layout() {
                                 if let Some(target) = &target {
                                     let _ = target.update(cx, |reader, cx| {
                                         reader.begin_mobile_verse_selection(chapter, verse, cx);
@@ -1650,7 +1684,8 @@ impl ReaderPanel {
                 if let Some(color) = marks.and_then(|marks| marks.highlight.as_deref()) {
                     row = row.bg(palette::highlight_bg(color, cx));
                 }
-                if cfg!(target_os = "android") && mobile_selected_verses.contains(&(chapter, verse))
+                if crate::mobile::is_mobile_layout()
+                    && mobile_selected_verses.contains(&(chapter, verse))
                 {
                     row = row
                         .bg(cx.theme().list_active)
@@ -1798,14 +1833,16 @@ impl ReaderPanel {
                                     .bg(color)
                                     .cursor_pointer()
                                     .hover(|style| style.border_color(cx.theme().foreground))
-                                    .tooltip({
-                                        let label = crate::i18n::tr(cx, palette::label(name));
-                                        move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                label.clone(),
-                                            )
-                                            .build(window, cx)
-                                        }
+                                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                                        item.tooltip({
+                                            let label = crate::i18n::tr(cx, palette::label(name));
+                                            move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    label.clone(),
+                                                )
+                                                .build(window, cx)
+                                            }
+                                        })
                                     })
                                     .on_click(move |_, _, cx| {
                                         if let Err(error) = shell::set_annotation(
@@ -1843,7 +1880,9 @@ impl ReaderPanel {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
-                                    .tooltip(crate::i18n::tr(cx, "Снять"))
+                                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                                        item.tooltip(crate::i18n::tr(cx, "Снять"))
+                                    })
                                     .on_click(
                                         move |_, _, cx| {
                                             if let Err(error) = shell::clear_annotation(
@@ -2114,7 +2153,7 @@ impl ReaderPanel {
             if token.range.start > cursor {
                 let id = row_ix * CHUNK_BUDGET + spans.len();
                 let text = clean.clean_text[cursor..token.range.start].to_string();
-                let chunk = if cfg!(target_os = "android") {
+                let chunk = if crate::mobile::is_mobile_layout() {
                     div().child(text).into_any_element()
                 } else {
                     SelectableText::new(("verse-chunk", id), text)
@@ -2137,7 +2176,7 @@ impl ReaderPanel {
 
             let id = row_ix * CHUNK_BUDGET + spans.len();
             let has_data = token.strong.is_some() || token.morph.is_some();
-            let word_text = if cfg!(target_os = "android") {
+            let word_text = if crate::mobile::is_mobile_layout() {
                 div().child(span_text).into_any_element()
             } else {
                 SelectableText::new(("verse-chunk", id), span_text)
@@ -2230,7 +2269,7 @@ impl ReaderPanel {
                 );
                 let book_short = book_short.to_string();
                 move |menu, window, cx| {
-                    if cfg!(target_os = "android") {
+                    if crate::mobile::is_mobile_layout() {
                         if let Some(target) = &target {
                             let _ = target.update(cx, |reader, cx| {
                                 reader.begin_mobile_verse_selection(chapter, verse, cx);
@@ -2480,7 +2519,7 @@ impl ReaderPanel {
 
             if !trailing_text.is_empty() {
                 let trailing_id = row_ix * CHUNK_BUDGET + spans.len();
-                let trailing = if cfg!(target_os = "android") {
+                let trailing = if crate::mobile::is_mobile_layout() {
                     div().child(trailing_text).into_any_element()
                 } else {
                     SelectableText::new(("verse-chunk", trailing_id), trailing_text)
@@ -2496,7 +2535,7 @@ impl ReaderPanel {
             let chunk_ix = spans.len();
             let text = clean.clean_text[cursor..].to_string();
             let id = row_ix * CHUNK_BUDGET + chunk_ix;
-            let chunk = if cfg!(target_os = "android") {
+            let chunk = if crate::mobile::is_mobile_layout() {
                 div().child(text).into_any_element()
             } else {
                 SelectableText::new(("verse-chunk", id), text)
@@ -2664,8 +2703,12 @@ impl ReaderPanel {
         )
     }
 
-    fn render_word_preview(description: &shell::services::WordDescription, cx: &App) -> AnyElement {
-        let mut card = v_flex().w(px(320.)).p_3().gap_2();
+    fn render_word_preview(
+        description: &shell::services::WordDescription,
+        weak: WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let mut card = v_flex().w(px(320.)).p_2().gap_1();
 
         // Заголовок как в форке: «лексема транслитерация [чтение] — G25».
         let headline = description
@@ -2697,7 +2740,8 @@ impl ReaderPanel {
                     .child(strong.clone()),
             );
         }
-        let menu_description = description.clone();
+        let open_description = description.clone();
+        let close_weak = weak;
         let head = h_flex()
             .w_full()
             .gap_2()
@@ -2707,14 +2751,30 @@ impl ReaderPanel {
                 Button::new("mobile-word-preview-menu")
                     .ghost()
                     .small()
+                    .w(px(32.))
+                    .h(px(28.))
+                    .icon(gpui_kit::assets::IconName::PanelBottom)
+                    .accessibility_label(crate::i18n::tr_static("Открыть контекст слова"))
+                    .on_click(move |_, _, cx| {
+                        navigation::request_select_word(cx, open_description.clone());
+                        navigation::request_open_verse_section(cx, navigation::VerseSection::Word);
+                        cx.stop_propagation();
+                    }),
+            )
+            .child(
+                Button::new("close-word-preview")
+                    .ghost()
+                    .small()
                     .w(px(44.))
-                    .h(px(44.))
-                    .label("⋮")
-                    .accessibility_label(crate::i18n::tr_static("Меню слова"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .dropdown_menu(move |menu, _, _| {
-                        Self::word_preview_menu(menu, menu_description.clone())
+                    .h(px(28.))
+                    .icon(gpui_kit::assets::IconName::X)
+                    .accessibility_label(crate::i18n::tr_static("Закрыть"))
+                    .on_click(move |_, _, cx| {
+                        let _ = close_weak.update(cx, |reader, cx| {
+                            reader.word_preview = None;
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
                     }),
             );
         card = card.child(head);
@@ -2770,15 +2830,17 @@ impl ReaderPanel {
     /// Содержимое hover-карточки маркера комментария: текст комментария
     /// именно к этому стиху. Запрос — при открытии карточки.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mobile = cfg!(target_os = "android");
+        let mobile = crate::mobile::is_mobile_layout();
         let control = |id| {
             h_flex()
                 .id(id)
                 .w(px(if mobile { 120. } else { 156. }))
+                .flex_shrink_0()
                 .h_7()
                 .px_2()
                 .items_center()
                 .min_w_0()
+                .overflow_hidden()
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
@@ -2798,10 +2860,12 @@ impl ReaderPanel {
                     Button::new("reader-mobile-module")
                         .ghost()
                         .small()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
-                        .overflow_hidden()
-                        .child(div().flex_1().min_w_0().truncate().child(current))
+                        .px_1()
+                        .label(current.clone())
+                        .accessibility_label(current)
+                        .dropdown_caret(false)
                         .dropdown_menu(move |mut menu, _, _| {
                             for option in options.iter().cloned() {
                                 let module = option.id.clone();
@@ -2849,7 +2913,9 @@ impl ReaderPanel {
             .on_click(cx.listener(|this, _, window, cx| this.open_navigator(window, cx)));
         let back = Button::new("reader-history-back")
             .xsmall()
-            .tooltip(crate::i18n::tr_static("Назад"))
+            .when(!crate::mobile::is_mobile_layout(), |item| {
+                item.tooltip(crate::i18n::tr_static("Назад"))
+            })
             .disabled(!navigation::history_can_back(cx))
             .on_click(|_, _, cx| navigation::history_go_back(cx));
         let back = if mobile {
@@ -2859,7 +2925,9 @@ impl ReaderPanel {
         };
         let forward = Button::new("reader-history-forward")
             .xsmall()
-            .tooltip(crate::i18n::tr_static("Вперёд"))
+            .when(!crate::mobile::is_mobile_layout(), |item| {
+                item.tooltip(crate::i18n::tr_static("Вперёд"))
+            })
             .disabled(!navigation::history_can_forward(cx))
             .on_click(|_, _, cx| navigation::history_go_forward(cx));
         let forward = if mobile {
@@ -2956,7 +3024,7 @@ impl ReaderPanel {
                     .max_w(px(680.))
                     .mx_3()
                     .max_h(px(560.))
-                    .when(cfg!(target_os = "android"), |dialog| {
+                    .when(crate::mobile::is_mobile_layout(), |dialog| {
                         dialog.h(relative(0.82))
                     })
                     .rounded_lg()
@@ -3478,6 +3546,12 @@ impl ReaderPanel {
             )
             .child(
                 div()
+                    .px_3()
+                    .pt_2()
+                    .child(Input::new(&navigator.text_search_input)),
+            )
+            .child(
+                div()
                     .id("nav-book-grid")
                     .w_full()
                     .flex_1()
@@ -3494,7 +3568,7 @@ impl ReaderPanel {
         grid_width: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if cfg!(target_os = "android") {
+        if crate::mobile::is_mobile_layout() {
             let (columns, cell_size) = Self::mobile_grid_metrics(grid_width);
             return crate::verse_picker::grid(
                 columns,
@@ -3605,7 +3679,7 @@ impl ReaderPanel {
     ) -> AnyElement {
         let tint =
             crate::verse_picker::book_tint(BookNumber(book.map_or(0, |book| book.book_number)), cx);
-        let (columns, cell_size) = if cfg!(target_os = "android") {
+        let (columns, cell_size) = if crate::mobile::is_mobile_layout() {
             Self::mobile_grid_metrics(grid_width)
         } else {
             (8, px(44.))
@@ -3752,8 +3826,8 @@ impl Render for ReaderPanel {
             let book = self.book;
             let book_title = self.book_title.clone();
             let book_short = self.book_short.clone();
-            let reader =
-                (cfg!(target_os = "android") || !self.word_panel_visible).then(|| cx.weak_entity());
+            let reader = (crate::mobile::is_mobile_layout() || !self.word_panel_visible)
+                .then(|| cx.weak_entity());
             let tab_id = self.tab_id;
             let annotations = self.annotations.clone();
             let chain_marks = self.chain_marks.clone();
@@ -3813,6 +3887,13 @@ impl Render for ReaderPanel {
                     settings.show_reading_cursor,
                 )
             };
+            let mut reading_text_style = window.text_style();
+            if reading_size > 0.0 {
+                reading_text_style.font_size = px(reading_size).into();
+            }
+            self.list_state.set_last_line_at_top(
+                Some(reading_text_style.line_height_in_pixels(window.rem_size())),
+            );
             let verses = list(self.list_state.clone(), move |ix, _, cx| {
                 Self::render_row(
                     ix,
@@ -3909,7 +3990,7 @@ impl Render for ReaderPanel {
                                 this.word_preview = None;
                                 cx.notify();
                             }))
-                            .child(Self::render_word_preview(description, cx)),
+                            .child(Self::render_word_preview(description, cx.weak_entity(), cx)),
                     ),
                 )
                 .with_priority(2)

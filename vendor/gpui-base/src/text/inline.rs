@@ -19,11 +19,11 @@ use std::{
 };
 
 use gpui::{
-    AnyTooltip, App, BorderStyle, Bounds, ClickEvent, ContentMask, CursorStyle, Edges, Element, ElementId,
-    ForegroundExecutor, Global, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, LayoutId, MouseButton, MouseClickEvent, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyleRefinement, StyledText, Task,
-    TextAlign, TextLayout, TextRun, TextStyle, Window, point, px, size,
+    AnyTooltip, App, BorderStyle, Bounds, ClickEvent, ContentMask, CursorStyle, Edges, Element,
+    ElementId, ForegroundExecutor, Global, GlobalElementId, Half, HighlightStyle, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseClickEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyleRefinement,
+    StyledText, Task, TextAlign, TextLayout, TextRun, TextStyle, Window, point, px, size,
 };
 
 use crate::{
@@ -908,9 +908,12 @@ impl Inline {
         }
 
         let key = (state_key(&self.state), hitbox.bounds);
-        let over_card = view.read(cx).link_tooltip_bounds
+        let over_card = view
+            .read(cx)
+            .link_tooltip_bounds
             .is_some_and(|bounds| bounds.contains(&position));
-        let hovered_link = if !over_card && hitbox.bounds.contains(&position)
+        let hovered_link = if !over_card
+            && hitbox.bounds.contains(&position)
             && hitbox.content_mask.bounds.contains(&position)
         {
             Self::link_for_position(self.styled_text.layout(), &self.links, position)
@@ -968,7 +971,8 @@ impl Inline {
                     && Self::link_for_position(&layout, &links, position)
                         .is_some_and(|link| link.url == url);
                 let visible = !window.last_input_was_keyboard()
-                    && (over_link || card_bounds.contains(&position)
+                    && (over_link
+                        || card_bounds.contains(&position)
                         || ((position.x - anchor.x).abs() <= px(2.)
                             && (position.y - anchor.y).abs() <= px(2.)));
                 view.update(cx, |state, _| {
@@ -1351,6 +1355,7 @@ impl Element for Inline {
         }
 
         if self.link_tooltip
+            && !crate::mobile_interactions()
             && let Some(view) = GlobalState::global(cx).text_view_state()
         {
             let key = (state_key(&self.state), hitbox.bounds);
@@ -1374,8 +1379,14 @@ impl Element for Inline {
                         false
                     }
                 } else {
-                    if state.link_tooltip_target.as_ref().is_some_and(|(owner, _)| *owner == key)
-                        && state.hovered_link_tooltip.as_ref().is_some_and(|(_, tooltip)| tooltip.is_none())
+                    if state
+                        .link_tooltip_target
+                        .as_ref()
+                        .is_some_and(|(owner, _)| *owner == key)
+                        && state
+                            .hovered_link_tooltip
+                            .as_ref()
+                            .is_some_and(|(_, tooltip)| tooltip.is_none())
                     {
                         state.link_tooltip_target = None;
                         state.link_tooltip_anchor = None;
@@ -1554,13 +1565,22 @@ impl Element for Inline {
         // changes nothing painted.
         if !self.links.is_empty() {
             let link_tooltip = self.link_tooltip;
-            let active_tooltip = link_tooltip
-                && GlobalState::global(cx).text_view_state().is_some_and(|view| {
-                    let key = (state_key(&self.state), hitbox.bounds);
-                    let state = view.read(cx);
-                    state.link_tooltip_target.as_ref().is_some_and(|(owner, _)| *owner == key)
-                        && state.hovered_link_tooltip.as_ref().is_some_and(|(_, view)| view.is_some())
-                });
+            let active_tooltip = !crate::mobile_interactions()
+                && link_tooltip
+                && GlobalState::global(cx)
+                    .text_view_state()
+                    .is_some_and(|view| {
+                        let key = (state_key(&self.state), hitbox.bounds);
+                        let state = view.read(cx);
+                        state
+                            .link_tooltip_target
+                            .as_ref()
+                            .is_some_and(|(owner, _)| *owner == key)
+                            && state
+                                .hovered_link_tooltip
+                                .as_ref()
+                                .is_some_and(|(_, view)| view.is_some())
+                    });
             if active_tooltip {
                 window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
                     if phase.bubble()
@@ -1610,6 +1630,7 @@ impl Element for Inline {
                 let hitbox = hitbox.clone();
                 let text_view_state = GlobalState::global(cx).text_view_state();
                 let link_click_handler = self.link_click_handler.clone();
+                let inline_state = self.state.clone();
 
                 move |event: &MouseUpEvent, phase, window, cx| {
                     if !phase.bubble() || !hitbox.is_hovered(window) {
@@ -1627,6 +1648,22 @@ impl Element for Inline {
                     {
                         TextSelection::end(window, cx);
                         cx.stop_propagation();
+                        if crate::mobile_interactions()
+                            && let Some(view) = &text_view_state
+                            && let Some(builder) = view.read(cx).link_tooltip.clone()
+                            && let Some(tooltip) = builder(&link.url, window, cx)
+                        {
+                            let key = (state_key(&inline_state), hitbox.bounds);
+                            view.update(cx, |state, _| {
+                                state.link_tooltip_anchor = Some(event.position);
+                                state.link_tooltip_bounds = None;
+                                state.link_tooltip_target = Some((key, link.url.clone()));
+                                state.hovered_link_tooltip =
+                                    Some((link.url.clone(), Some(tooltip)));
+                            });
+                            cx.notify(current_view);
+                            return;
+                        }
                         let click = ClickEvent::Mouse(MouseClickEvent {
                             down: MouseDownEvent {
                                 button: event.button,

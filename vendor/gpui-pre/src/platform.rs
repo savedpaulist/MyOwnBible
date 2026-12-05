@@ -2551,6 +2551,24 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// What the field holds, used by mobile platforms to select the software
+    /// keyboard layout and keep secret text out of keyboard suggestions.
+    pub purpose: TextInputPurpose,
+}
+
+/// Semantic purpose of a text field for software keyboards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextInputPurpose {
+    #[default]
+    Text,
+    Search,
+    Email,
+    Url,
+    Phone,
+    Numeric,
+    Decimal,
+    Password,
+    NumericPassword,
 }
 
 /// Automatic capitalization applied by software keyboards.

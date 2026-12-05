@@ -1016,7 +1016,12 @@ impl SidebarView {
                 .gap_1()
                 .children(modules.into_iter().enumerate().map(|(index, meta)| {
                     let module = meta.id.clone();
-                    let label = meta.description.unwrap_or_else(|| meta.id.to_string());
+                    let label = match meta.description {
+                        Some(description) if description != meta.id.to_string() => {
+                            format!("{} — {description}", meta.id)
+                        }
+                        _ => meta.id.to_string(),
+                    };
                     div()
                         .id(("sidebar-commentary-module", index))
                         .w_full()
@@ -1039,7 +1044,12 @@ impl SidebarView {
         let module_title = app_services(cx)
             .registry
             .module(&module)
-            .and_then(|meta| meta.description)
+            .map(|meta| match meta.description {
+                Some(description) if description != meta.id.to_string() => {
+                    format!("{} — {description}", meta.id)
+                }
+                _ => meta.id.to_string(),
+            })
             .unwrap_or_else(|| module.to_string());
         let rows = self.commentary_rows.clone();
         let module_for_rows = module.clone();
@@ -1576,7 +1586,7 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::assets::IconName;
-        let mobile = cfg!(target_os = "android");
+        let mobile = crate::mobile::is_mobile_layout();
         let collapsed = if mobile { true } else { self.collapsed };
         let rail_background = cx.theme().sidebar;
         let rail_foreground = cx.theme().sidebar_foreground;
@@ -1589,6 +1599,43 @@ impl Render for SidebarView {
             Section::Chains,
             Section::Questions,
         ];
+        if mobile {
+            let selected = self.section;
+            let weak = cx.weak_entity();
+            let labels = menu.map(|item| (item, item.label(cx).to_string()));
+            let selector = Button::new("mobile-sidebar-section-menu")
+                .w(px(148.))
+                .small()
+                .compact()
+                .h(px(36.))
+                .px_2()
+                .justify_between()
+                .label(selected.label(cx))
+                .dropdown_menu(move |mut popup, _, _| {
+                    for (section, label) in labels.iter().cloned() {
+                        let weak = weak.clone();
+                        popup = popup.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let _ =
+                                weak.update(cx, |sidebar, cx| sidebar.show_section(section, cx));
+                        }));
+                    }
+                    popup
+                });
+            let content = self.render_content(cx);
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .bg(cx.theme().background)
+                .child(
+                    div()
+                        .p_1()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(selector),
+                )
+                .child(div().flex_1().min_h_0().child(content))
+                .into_any_element();
+        }
         let icon_size = crate::ui_scale::icon_size(cx);
         let rail_button =
             |id: &'static str, icon, label: SharedString, show_label: bool, inverted: bool| {
@@ -1608,9 +1655,11 @@ impl Render for SidebarView {
                         button.bg(rail_foreground).text_color(rail_background)
                     })
                     .hover(move |style| style.bg(rail_foreground).text_color(rail_background))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
-                            .build(window, cx)
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                                .build(window, cx)
+                        })
                     })
                     .child(
                         h_flex()
@@ -1805,5 +1854,6 @@ impl Render for SidebarView {
             .when(!font_family.is_empty(), |root| {
                 root.font_family(font_family)
             })
+            .into_any_element()
     }
 }

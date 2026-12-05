@@ -734,9 +734,10 @@ impl IndexDb {
 
     fn fuzzy_terms(&self, kind: &str, query: &str, limit: usize) -> Result<Vec<String>> {
         let connection = self.inner.lock();
-        let terms = connection.select_bound::<&str, String>(
-            "SELECT term FROM search_terms WHERE kind = ?",
-        )?(kind)?;
+        let terms = connection
+            .select_bound::<&str, String>("SELECT term FROM search_terms WHERE kind = ?")?(
+            kind
+        )?;
         let ranked = fuzzy_search::rank(query, &terms);
         Ok(ranked
             .into_iter()
@@ -755,15 +756,10 @@ fn collect_search_terms(text: &str, terms: &mut HashSet<String>) {
     }
 }
 
-fn replace_search_terms(
-    connection: &Connection,
-    kind: &str,
-    terms: HashSet<String>,
-) -> Result<()> {
+fn replace_search_terms(connection: &Connection, kind: &str, terms: HashSet<String>) -> Result<()> {
     connection.exec_bound("DELETE FROM search_terms WHERE kind = ?")?(kind)?;
-    let mut insert = connection.exec_bound::<(&str, &str)>(
-        "INSERT INTO search_terms(kind, term) VALUES (?, ?)",
-    )?;
+    let mut insert = connection
+        .exec_bound::<(&str, &str)>("INSERT INTO search_terms(kind, term) VALUES (?, ?)")?;
     for term in terms {
         insert((kind, term.as_str()))?;
     }

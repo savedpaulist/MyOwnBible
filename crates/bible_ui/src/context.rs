@@ -121,6 +121,7 @@ pub struct ContextPanel {
     /// Раскрытые переводы в секции «Другие переводы» (по id модуля,
     /// этап 14). Переживает смену активного стиха.
     open_translations: BTreeSet<String>,
+    open_cross_refs: BTreeSet<String>,
     /// Раскрытые источники в секции «Комментарии» (ключ — модуль + индекс
     /// записи, переживает смену стиха).
     open_commentaries: BTreeSet<String>,
@@ -281,6 +282,7 @@ impl ContextPanel {
             dict_select,
             open_section: Some(SECTION_WORD),
             open_translations: BTreeSet::new(),
+            open_cross_refs: BTreeSet::new(),
             open_commentaries: BTreeSet::new(),
             _subscriptions: subscriptions,
         };
@@ -614,7 +616,9 @@ impl ContextPanel {
                     .ghost()
                     .xsmall()
                     .label(crate::i18n::tr(cx, "Искать слово"))
-                    .tooltip(crate::i18n::tr(cx, "Найти это слово в переводах"))
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr(cx, "Найти это слово в переводах"))
+                    })
                     .on_click(move |_, _, cx| {
                         navigation::request_search(cx, query.clone());
                     }),
@@ -627,7 +631,9 @@ impl ContextPanel {
                     .ghost()
                     .xsmall()
                     .label(format!("Искать {strong}"))
-                    .tooltip(crate::i18n::tr(cx, "Найти номер Strong's в переводах"))
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr(cx, "Найти номер Strong's в переводах"))
+                    })
                     .on_click(move |_, _, cx| {
                         navigation::request_search(cx, query.clone());
                     }),
@@ -639,10 +645,12 @@ impl ContextPanel {
                 .ghost()
                 .xsmall()
                 .label(crate::i18n::tr(cx, "График употребляемости"))
-                .tooltip(crate::i18n::tr(
-                    cx,
-                    "Количество употреблений по книгам текущего модуля",
-                ))
+                .when(!crate::mobile::is_mobile_layout(), |item| {
+                    item.tooltip(crate::i18n::tr(
+                        cx,
+                        "Количество употреблений по книгам текущего модуля",
+                    ))
+                })
                 .on_click(move |_, _, cx| {
                     crate::usage::open_word_usage(usage_description.clone(), cx);
                 }),
@@ -902,34 +910,44 @@ impl ContextPanel {
                             .text_color(muted)
                             .rotate(percentage(if open { 0.5 } else { 0. })),
                     )
-                    .child(
-                        div().flex_1().min_w_0().overflow_hidden().child(
-                            HoverCard::new(ElementId::Name(
-                                format!("commentary-info-{key}").into(),
-                            ))
-                            .trigger(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(foreground)
-                                    .truncate()
-                                    .child(label.clone()),
-                            )
-                            .content({
-                                let detail = format!("{label}\n{module_key} · {anchor}");
-                                move |_, _, cx| {
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(
+                        if crate::mobile::is_mobile_layout() {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(foreground)
+                                .truncate()
+                                .child(label.clone())
+                                .into_any_element()
+                        } else {
+                            HoverCard::new(ElementId::Name(format!("commentary-info-{key}").into()))
+                                .trigger(
                                     div()
-                                        .p_2()
-                                        .text_sm()
-                                        .text_color(cx.theme().foreground)
-                                        .child(detail.clone())
-                                }
-                            }),
-                        ),
-                    )
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(foreground)
+                                        .truncate()
+                                        .child(label.clone()),
+                                )
+                                .content({
+                                    let detail = format!("{label}\n{module_key} · {anchor}");
+                                    move |_, _, cx| {
+                                        div()
+                                            .p_2()
+                                            .text_sm()
+                                            .text_color(cx.theme().foreground)
+                                            .child(detail.clone())
+                                    }
+                                })
+                                .into_any_element()
+                        },
+                    ))
                     .on_click(move |_, _, cx| {
                         _ = weak.update(cx, |this, cx| {
                             if !this.open_commentaries.remove(&key) {
@@ -1043,7 +1061,9 @@ impl ContextPanel {
                                 .xsmall()
                                 .ghost()
                                 .icon(gpui_kit::assets::IconName::X)
-                                .tooltip(crate::i18n::tr(cx, "Удалить параллельное место"))
+                                .when(!crate::mobile::is_mobile_layout(), |item| {
+                                    item.tooltip(crate::i18n::tr(cx, "Удалить параллельное место"))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let result = shell::verse_context::remove_user_cross_ref(
                                         app_services(cx),
@@ -1065,14 +1085,37 @@ impl ContextPanel {
                 );
             }
         }
-        if cfg!(target_os = "android") && !context.cross_refs.is_empty() {
+        if crate::mobile::is_mobile_layout() && !context.cross_refs.is_empty() {
+            let weak = cx.weak_entity();
             for (group_index, group) in context.cross_refs.iter().enumerate() {
+                let key = format!("{group_index}:{}", group.label);
+                let open = self.open_cross_refs.contains(&key);
+                let toggle_key = key.clone();
+                let weak = weak.clone();
                 column = column.child(
                     div()
+                        .id(SharedString::from(format!("cross-ref-group-{group_index}")))
+                        .w_full()
+                        .px_2()
+                        .py_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .cursor_pointer()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(group.label.clone()),
+                        .child(format!("{} {}", if open { "⌄" } else { "›" }, group.label))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |panel, cx| {
+                                if !panel.open_cross_refs.remove(&toggle_key) {
+                                    panel.open_cross_refs.insert(toggle_key.clone());
+                                }
+                                cx.notify();
+                            });
+                        }),
                 );
+                if !open {
+                    continue;
+                }
                 for (target_index, target) in group.targets.iter().enumerate() {
                     column =
                         column.child(
@@ -1188,7 +1231,9 @@ impl ContextPanel {
                             .xsmall()
                             .ghost()
                             .icon(gpui_kit::assets::IconName::X)
-                            .tooltip(crate::i18n::tr_static("Удалить заметку"))
+                            .when(!crate::mobile::is_mobile_layout(), |item| {
+                                item.tooltip(crate::i18n::tr_static("Удалить заметку"))
+                            })
                             .on_click({
                                 let weak = weak.clone();
                                 move |_, window, cx| {
@@ -1231,7 +1276,7 @@ impl ContextPanel {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let weak = weak.clone();
-        let word_menu = (cfg!(target_os = "android") && index == SECTION_WORD)
+        let word_menu = (crate::mobile::is_mobile_layout() && index == SECTION_WORD)
             .then(|| self.word.clone())
             .flatten()
             .map(|description| {
@@ -1242,8 +1287,6 @@ impl ContextPanel {
                     .h(px(44.))
                     .label("⋮")
                     .accessibility_label(crate::i18n::tr_static("Меню слова"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
                     .dropdown_menu(move |menu, _, _| {
                         crate::reader::ReaderPanel::word_preview_menu(menu, description.clone())
                     })
@@ -1252,7 +1295,9 @@ impl ContextPanel {
             .id(ElementId::Name(format!("context-trigger-{index}").into()))
             .w_full()
             .flex_none()
-            .when(cfg!(target_os = "android"), |trigger| trigger.h(px(48.)))
+            .when(crate::mobile::is_mobile_layout(), |trigger| {
+                trigger.h(px(48.))
+            })
             .px_3()
             .py_2()
             .gap_2()
@@ -1307,8 +1352,11 @@ impl ContextPanel {
         let menu_titles = titles.clone();
         let menu_weak = weak.clone();
         let section_menu = Button::new("mobile-context-section-menu")
-            .w_full()
-            .h(px(48.))
+            .w(px(148.))
+            .small()
+            .compact()
+            .h(px(36.))
+            .px_2()
             .justify_between()
             .label(selected_label)
             .dropdown_menu(move |mut menu, _, _| {
@@ -1334,8 +1382,10 @@ impl ContextPanel {
             .map(|description| {
                 Button::new("mobile-context-word-actions")
                     .primary()
-                    .h(px(48.))
-                    .px_3()
+                    .small()
+                    .compact()
+                    .h(px(36.))
+                    .px_2()
                     .label(crate::i18n::tr(cx, "Слово ⋮"))
                     .accessibility_label(crate::i18n::tr_static("Контекстное меню слова"))
                     .dropdown_menu(move |menu, _, _| {
@@ -1348,11 +1398,22 @@ impl ContextPanel {
             .flex_none()
             .items_center()
             .gap_2()
-            .p_2()
+            .p_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_1().min_w_0().child(section_menu))
+            .child(section_menu)
             .children(word_actions)
+            .child(div().flex_1())
+            .child(
+                Button::new("close-mobile-context-panel")
+                    .ghost()
+                    .small()
+                    .w(px(36.))
+                    .h(px(36.))
+                    .icon(IconName::Close)
+                    .accessibility_label(crate::i18n::tr_static("Закрыть нижнюю панель"))
+                    .on_click(|_, _, cx| navigation::request_close_context_dock(cx)),
+            )
             .into_any_element()
     }
 
@@ -1416,6 +1477,9 @@ impl ContextPanel {
     }
 
     fn render_header(&self, cx: &App) -> AnyElement {
+        if crate::mobile::is_mobile_layout() {
+            return div().into_any_element();
+        }
         let Some(context) = &self.context else {
             return div().into_any_element();
         };
@@ -1440,7 +1504,7 @@ impl ContextPanel {
                     .text_color(cx.theme().muted_foreground)
                     .child(context.module.to_string()),
             )
-            .children(cfg!(target_os = "android").then(|| {
+            .children(crate::mobile::is_mobile_layout().then(|| {
                 Button::new("close-mobile-context-panel")
                     .ghost()
                     .small()
@@ -1534,7 +1598,7 @@ impl Render for ContextPanel {
                     cx.stop_propagation();
                 }
             });
-        if cfg!(target_os = "android") {
+        if crate::mobile::is_mobile_layout() {
             let titles = TITLES.map(|title| crate::i18n::tr(cx, title).to_string());
             let selected = open_section.unwrap_or(SECTION_WORD).min(TITLES.len() - 1);
             body = body.child(self.render_mobile_section_bar(&titles, &weak, cx));

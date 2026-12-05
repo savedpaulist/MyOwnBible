@@ -125,6 +125,12 @@ impl SyncService {
             .read(true)
             .write(true)
             .open(self.directory.join("journal.lock"))?;
+        // Android has one application process and all sync entry points are
+        // serialized by SyncUi. Some Android filesystems report a false
+        // contention for std file locks, which previously aborted OAuth
+        // initialization and left Connect disabled. Keep the cross-process
+        // lock on desktop, where multiple BibleOWN instances are possible.
+        #[cfg(not(target_os = "android"))]
         lock.try_lock()
             .context("Журнал синхронизации уже открыт другим процессом")?;
         Ok(lock)

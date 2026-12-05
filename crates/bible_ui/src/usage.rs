@@ -77,14 +77,17 @@ impl UsageWindow {
     fn typography(cx: &App) -> (String, f32, f32) {
         let services = app_services_arc(cx);
         let settings = services.settings.read();
-        let font_size = if settings.usage_chart_font_size.is_finite()
-            && settings.usage_chart_font_size > 0.0
-        {
-            settings.usage_chart_font_size.clamp(10.0, 40.0)
-        } else {
-            settings.ui_font_size.clamp(10.0, 40.0)
-        };
-        (settings.usage_chart_font_family.clone(), font_size, font_size / 16.0)
+        let font_size =
+            if settings.usage_chart_font_size.is_finite() && settings.usage_chart_font_size > 0.0 {
+                settings.usage_chart_font_size.clamp(10.0, 40.0)
+            } else {
+                settings.ui_font_size.clamp(10.0, 40.0)
+            };
+        (
+            settings.usage_chart_font_family.clone(),
+            font_size,
+            font_size / 16.0,
+        )
     }
 
     fn chart(
@@ -306,12 +309,12 @@ impl Render for UsageWindow {
                             }
                         ))),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.chart(model, &chart_font, chart_font_scale, cx)),
-                )
+                .child(div().flex_1().min_h_0().child(self.chart(
+                    model,
+                    &chart_font,
+                    chart_font_scale,
+                    cx,
+                )))
                 .into_any_element(),
         };
         let mut root = v_flex()

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+mobile-layout-preview = []
+
 [dependencies]
 gpui-kit = "0.10.0"
 shell.workspace = true
@@ -15,3 +19,6 @@ env_logger.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui-mobile = { package = "gpui-pre-mobile", path = "../../vendor/gpui-mobile", default-features = false }
