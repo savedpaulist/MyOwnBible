@@ -875,14 +875,31 @@ impl ContextPanel {
         let Some(context) = &self.context else {
             return Self::no_verse_hint(cx);
         };
-        if context.commentary.is_empty() {
-            return Self::empty_hint("Нет комментария к этому стиху.", cx);
-        }
         let weak = cx.entity().downgrade();
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
         let border = cx.theme().border;
-        let mut list = v_flex().w_full().min_w_0();
+        let open_editor = weak.clone();
+        let mut list = v_flex().w_full().min_w_0().child(
+            div().w_full().p_2().child(
+                Button::new("add-own-commentary")
+                    .primary()
+                    .xsmall()
+                    .when(crate::mobile::is_mobile_layout(), |button| {
+                        button.w_full().h(px(44.))
+                    })
+                    .label(crate::i18n::tr(cx, "+ Добавить свой комментарий"))
+                    .on_click(move |_, _, cx| {
+                        let _ = open_editor.update(cx, |this, cx| {
+                            this.open_section = Some(SECTION_NOTES);
+                            cx.notify();
+                        });
+                    }),
+            ),
+        );
+        if context.commentary.is_empty() {
+            list = list.child(Self::empty_hint("Нет комментария к этому стиху.", cx));
+        }
         for (index, entry) in context.commentary.iter().enumerate() {
             let key = format!("{}#{index}", entry.module);
             let open = self.open_commentaries.contains(&key);

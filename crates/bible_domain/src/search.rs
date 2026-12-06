@@ -61,6 +61,22 @@ pub fn parse_query(input: &str) -> Option<SearchQuery> {
     })
 }
 
+/// Serialize one vocabulary term as a literal FTS5 operand.
+///
+/// Fuzzy search receives terms back from SQLite's vocabulary table. Those
+/// values are data, not query syntax, and therefore must pass through the
+/// same quoting rules as user input before they are interpolated into a
+/// `MATCH` expression.
+pub fn literal_term(term: &str) -> Option<String> {
+    let term = crate::normalize::normalize(term.trim());
+    if term.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    push_word(&mut out, &term, false);
+    Some(out.trim().to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Word(String),
@@ -286,6 +302,22 @@ mod tests {
     fn hyphenated_word_is_quoted() {
         assert_eq!(parse("сын-человек").match_expr, "\"сын-человек\"");
         assert_eq!(parse("сын-человек*").match_expr, "\"сын-человек\" *");
+    }
+
+    #[test]
+    fn vocabulary_terms_are_always_literal() {
+        assert_eq!(literal_term("хромые").as_deref(), Some("хромые"));
+        assert_eq!(
+            literal_term(r#"слепые\люди"#).as_deref(),
+            Some(r#""слепые\люди""#)
+        );
+    }
+
+    #[test]
+    fn ordinary_multiword_query_is_safe() {
+        let query = parse("хром слеп");
+        assert_eq!(query.match_expr, "хром слеп");
+        assert_eq!(query.highlight_terms, ["хром", "слеп"]);
     }
 
     #[test]

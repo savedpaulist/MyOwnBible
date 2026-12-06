@@ -84,6 +84,24 @@ pub fn search_bible(
     })
 }
 
+/// Search only installed Bible translations. Dialogs that attach a verse
+/// (questions, cross-references, chains) use this entry point as well as the
+/// main search parser/index pipeline; they never build their own SQL/FTS.
+pub fn search_translations(
+    services: &AppServices,
+    input: &str,
+    corpus: Corpus,
+) -> Result<SearchResultsViewModel> {
+    let translations = services
+        .registry
+        .modules()
+        .into_iter()
+        .filter(|meta| meta.kind == ModuleKind::BibleTranslation)
+        .map(|meta| meta.id)
+        .collect::<std::collections::HashSet<_>>();
+    search_sources(services, input, corpus, |id| translations.contains(id))
+}
+
 pub fn search_sources(
     services: &AppServices,
     input: &str,
@@ -393,8 +411,15 @@ fn fuzzy_expr(
             return Ok(None);
         };
         corrections.push((word.clone(), best.clone()));
+        let terms = terms
+            .iter()
+            .filter_map(|term| search::literal_term(term))
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
+            return Ok(None);
+        }
         clauses.push(if terms.len() == 1 {
-            best.clone()
+            terms[0].clone()
         } else {
             format!("( {} )", terms.join(" OR "))
         });
@@ -703,6 +728,39 @@ mod tests {
                 .fuzzy_corrections
                 .contains(&("возлюбтл".to_string(), "возлюбил".to_string()))
         );
+    }
+
+    #[test]
+    fn multiword_verse_picker_query_uses_the_safe_shared_pipeline() {
+        let temp = TempDir::new("multiword-russian");
+        write_module(&temp.0, "T");
+        let path = temp.0.join("T.sqlite3");
+        let connection = Connection::open_file(path.to_str().unwrap());
+        connection
+            .exec("INSERT INTO verses VALUES(30, 21, 18, 'слепые и хромые')")
+            .unwrap()()
+        .unwrap();
+        drop(connection);
+        let services = services(&temp.0);
+
+        let result = search_translations(&services, "хром слеп", Corpus::All).unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].text, "слепые и хромые");
+    }
+
+    #[test]
+    fn fuzzy_expression_quotes_sqlite_vocabulary_as_data() {
+        let words = vec!["хром".to_string(), "слеп".to_string()];
+        let expression = fuzzy_expr(&words, |word| {
+            Ok(match word {
+                "хром" => vec!["хромые".to_string()],
+                _ => vec![r#"слепые\люди"#.to_string()],
+            })
+        })
+        .unwrap()
+        .unwrap()
+        .0;
+        assert_eq!(expression, r#"хромые "слепые\люди""#);
     }
 
     #[test]

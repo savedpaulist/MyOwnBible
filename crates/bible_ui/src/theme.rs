@@ -9,6 +9,8 @@ use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeRegistry};
 use gpui_kit::*;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::hash::{Hash as _, Hasher as _};
 
 use crate::services::app_services;
 
@@ -127,7 +129,38 @@ pub fn init(cx: &mut App) {
 
 /// Register (or replace) the user's exact semantic palette.
 pub fn register_custom_theme(
-    overrides: &std::collections::BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+    cx: &mut App,
+) -> Result<(), String> {
+    // Keep the historic stable name for settings created by older releases.
+    // The versioned registration below is the overwrite-safe name used by
+    // new saves and on subsequent launches.
+    register_exact_palette(
+        CUSTOM_THEME_NAME,
+        "Пользовательская тема BibleOWN",
+        overrides,
+        cx,
+    )?;
+    let versioned = custom_theme_name(overrides)?;
+    register_exact_palette(&versioned, "Пользовательская тема BibleOWN", overrides, cx)
+}
+
+fn custom_theme_name(colors: &BTreeMap<String, String>) -> Result<String, String> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for &(key, fallback) in CUSTOM_THEME_FIELDS {
+        key.hash(&mut hasher);
+        normalise_hex(colors.get(key).map(String::as_str).unwrap_or(fallback))?.hash(&mut hasher);
+    }
+    Ok(format!(
+        "{CUSTOM_THEME_NAME} · {:08X}",
+        hasher.finish() as u32
+    ))
+}
+
+fn register_exact_palette(
+    name: &str,
+    family: &str,
+    overrides: &BTreeMap<String, String>,
     cx: &mut App,
 ) -> Result<(), String> {
     let mut colors = serde_json::Map::new();
@@ -145,10 +178,10 @@ pub fn register_custom_theme(
         "light"
     };
     let set = json!({
-        "name": "Пользовательская тема BibleOWN",
+        "name": family,
         "author": "Пользователь BibleOWN",
         "themes": [{
-            "name": CUSTOM_THEME_NAME,
+            "name": name,
             "mode": mode,
             "is_default": false,
             "shadow": false,
@@ -160,18 +193,114 @@ pub fn register_custom_theme(
         .map_err(|e| e.to_string())
 }
 
+/// Apply an exact semantic palette without touching settings.json. A hash in
+/// the hidden theme name is required because ThemeRegistry deliberately keeps
+/// the first registration for a name.
+pub fn preview_custom_theme(colors: &BTreeMap<String, String>, cx: &mut App) -> Result<(), String> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (key, value) in colors {
+        key.hash(&mut hasher);
+        normalise_hex(value)?.hash(&mut hasher);
+    }
+    let name = format!("{PREVIEW_THEME_FAMILY}-custom-{:016x}", hasher.finish());
+    register_exact_palette(&name, &name, colors, cx)?;
+    apply(&name, cx);
+    Ok(())
+}
+
+/// Resolved palette of the theme currently visible on screen. The editor uses
+/// this instead of the previously saved custom theme, so opening it always
+/// starts from what the user is actually looking at.
+pub fn current_palette(cx: &App) -> BTreeMap<String, String> {
+    let theme = &Theme::global(cx).colors;
+    let entries = [
+        ("background", theme.background),
+        ("foreground", theme.foreground),
+        ("caret", theme.caret),
+        ("border", theme.border),
+        ("ring", theme.ring),
+        ("muted.background", theme.muted),
+        ("muted.foreground", theme.muted_foreground),
+        ("popover.background", theme.popover),
+        ("popover.foreground", theme.popover_foreground),
+        ("accent.background", theme.accent),
+        ("accent.foreground", theme.accent_foreground),
+        ("primary.background", theme.primary),
+        ("primary.foreground", theme.primary_foreground),
+        ("primary.hover.background", theme.primary_hover),
+        ("primary.active.background", theme.primary_active),
+        ("secondary.background", theme.secondary),
+        ("secondary.foreground", theme.secondary_foreground),
+        ("secondary.hover.background", theme.secondary_hover),
+        ("secondary.active.background", theme.secondary_active),
+        ("danger.background", theme.danger),
+        ("danger.foreground", theme.danger_foreground),
+        ("warning.background", theme.warning),
+        ("warning.foreground", theme.warning_foreground),
+        ("info.background", theme.info),
+        ("info.foreground", theme.info_foreground),
+        ("success.background", theme.success),
+        ("success.foreground", theme.success_foreground),
+        ("link", theme.link),
+        ("link.hover", theme.link_hover),
+        ("selection.background", theme.selection),
+        ("sidebar.background", theme.sidebar),
+        ("sidebar.foreground", theme.sidebar_foreground),
+        ("sidebar.border", theme.sidebar_border),
+        ("sidebar.accent.background", theme.sidebar_accent),
+        ("sidebar.accent.foreground", theme.sidebar_accent_foreground),
+        ("tab.background", theme.tab),
+        ("tab.foreground", theme.tab_foreground),
+        ("tab.active.background", theme.tab_active),
+        ("tab.active.foreground", theme.tab_active_foreground),
+        ("tab_bar.background", theme.tab_bar),
+        ("title_bar.background", theme.title_bar),
+        ("title_bar.border", theme.title_bar_border),
+        ("status_bar.background", theme.status_bar),
+        ("status_bar.border", theme.status_bar_border),
+        ("scrollbar.thumb.background", theme.scrollbar_thumb),
+        (
+            "scrollbar.thumb.hover.background",
+            theme.scrollbar_thumb_hover,
+        ),
+        ("input.border", theme.input),
+        ("list.background", theme.list),
+        ("list.even.background", theme.list_even),
+        ("list.hover.background", theme.list_hover),
+        ("list.active.background", theme.list_active),
+        ("list.active.border", theme.list_active_border),
+        ("list.highlight.foreground", theme.list_highlight_foreground),
+        ("table.background", theme.table),
+        ("table.head.background", theme.table_head),
+        ("table.head.foreground", theme.table_head_foreground),
+        ("table.even.background", theme.table_even),
+        ("table.hover.background", theme.table_hover),
+        ("table.active.background", theme.table_active),
+        ("table.active.border", theme.table_active_border),
+        ("table.row.border", theme.table_row_border),
+        ("base.red", theme.red),
+        ("base.yellow", theme.yellow),
+        ("base.green", theme.green),
+        ("base.cyan", theme.cyan),
+        ("base.blue", theme.blue),
+        ("base.magenta", theme.magenta),
+    ];
+    entries
+        .into_iter()
+        .map(|(key, color)| (key.to_string(), crate::annotations::to_hex(color)))
+        .collect()
+}
+
 /// Persist, register and immediately select the palette assembled in Settings.
-pub fn save_custom_theme(
-    colors: std::collections::BTreeMap<String, String>,
-    cx: &mut App,
-) -> Result<(), String> {
+pub fn save_custom_theme(colors: BTreeMap<String, String>, cx: &mut App) -> Result<(), String> {
     register_custom_theme(&colors, cx)?;
+    let name = custom_theme_name(&colors)?;
     shell::settings::update(app_services(cx), |settings| {
         settings.custom_theme_colors = colors;
-        settings.theme = CUSTOM_THEME_NAME.to_string();
+        settings.theme = name.clone();
     })
     .map_err(|error| error.to_string())?;
-    apply(CUSTOM_THEME_NAME, cx);
+    apply(&name, cx);
     Ok(())
 }
 
@@ -475,10 +604,24 @@ fn hsl_to_rgb(hsl: Hsl) -> Rgb {
 
 /// Names registered themes for the settings dropdown.
 pub fn available(cx: &App) -> Vec<SharedString> {
+    let settings = app_services(cx).settings.read();
+    let selected = settings.theme.clone();
+    let current_custom = custom_theme_name(&settings.custom_theme_colors).ok();
+    drop(settings);
     ThemeRegistry::global(cx)
         .sorted_themes()
         .into_iter()
         .filter(|config| !config.name.contains(PREVIEW_THEME_FAMILY))
+        .filter(|config| {
+            let name = config.name.as_ref();
+            if name == CUSTOM_THEME_NAME {
+                return selected == CUSTOM_THEME_NAME;
+            }
+            if name.starts_with(&format!("{CUSTOM_THEME_NAME} · ")) {
+                return current_custom.as_deref() == Some(name);
+            }
+            true
+        })
         .map(|config| config.name.clone())
         .collect()
 }
@@ -512,7 +655,8 @@ pub fn apply(name: &str, cx: &mut App) {
         .cloned();
     match config {
         Some(config) => {
-            let preserve_custom_interactions = config.name.as_ref() == CUSTOM_THEME_NAME;
+            let preserve_custom_interactions = config.name.starts_with(CUSTOM_THEME_NAME)
+                || config.name.contains(PREVIEW_THEME_FAMILY);
             // Release the settings read-lock before mutating GPUI's app context.
             let (ui_font_family, ui_font_size) = {
                 let settings = app_services(cx).settings.read();
@@ -550,6 +694,11 @@ pub fn apply(name: &str, cx: &mut App) {
                     theme.sidebar_accent = theme.accent.opacity(0.36);
                     theme.secondary_hover = theme.accent.opacity(0.32);
                 }
+                theme.list_highlight_foreground = crate::morphology_colors::readable_text_accent(
+                    theme.list_highlight_foreground,
+                    theme.background,
+                    theme.foreground,
+                );
                 // Text selection is deliberately inverted everywhere: normal
                 // foreground becomes the solid selection fill, while the
                 // text renderer chooses opposite black/white ink above it.
@@ -943,9 +1092,9 @@ mod tests {
 
     use super::{
         CUSTOM_THEME_FIELDS, DEFAULT_THEME, EMBEDDED_ZED_THEMES, EVERFOREST_JSON,
-        convert_zed_theme_family, hsl_to_rgb, normalise_hex, normalise_user_theme_name,
-        parse_zed_json, preview_family_name, rgb_from_hex, rgb_hex, rgb_to_hsl, rotate_hue,
-        wrap_hue,
+        convert_zed_theme_family, custom_theme_name, hsl_to_rgb, normalise_hex,
+        normalise_user_theme_name, parse_zed_json, preview_family_name, rgb_from_hex, rgb_hex,
+        rgb_to_hsl, rotate_hue, wrap_hue,
     };
 
     #[test]
@@ -1058,6 +1207,18 @@ mod tests {
         assert!(keys.contains("list.hover.background"));
         assert!(keys.contains("list.active.background"));
         assert!(keys.contains("scrollbar.thumb.hover.background"));
+    }
+
+    #[test]
+    fn saved_custom_theme_name_changes_with_palette() {
+        let mut first = std::collections::BTreeMap::new();
+        first.insert("background".to_string(), "#101010".to_string());
+        let mut second = first.clone();
+        second.insert("background".to_string(), "#202020".to_string());
+        assert_ne!(
+            custom_theme_name(&first).unwrap(),
+            custom_theme_name(&second).unwrap()
+        );
     }
 
     #[test]

@@ -38,6 +38,20 @@ pub struct BookAnnotations {
     pub marks: BTreeMap<(u16, u16), VerseMarks>,
 }
 
+/// MyBible-compatible commentary row projected from the portable personal
+/// comment store. Keeping this projection in the shell gives the UI the same
+/// schema as an installed `commentaries` module without syncing a mutable
+/// binary SQLite file through Google Drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalCommentaryRow {
+    pub book_number: i64,
+    pub chapter_number_from: u16,
+    pub verse_number_from: u16,
+    pub chapter_number_to: u16,
+    pub verse_number_to: u16,
+    pub text: String,
+}
+
 impl BookAnnotations {
     pub fn marks_of(&self, chapter: u16, verse: u16) -> Option<&VerseMarks> {
         self.marks.get(&(chapter, verse))
@@ -155,6 +169,27 @@ pub fn verse_comments(services: &AppServices, anchor: &AnchoredRef) -> Vec<Verse
         .as_ref()
         .and_then(|store| store.comments(anchor).ok())
         .unwrap_or_default()
+}
+
+pub fn personal_commentary_rows(
+    services: &AppServices,
+    anchor: &AnchoredRef,
+) -> Vec<PersonalCommentaryRow> {
+    verse_comments(services, anchor)
+        .into_iter()
+        .map(|comment| PersonalCommentaryRow {
+            book_number: comment.anchor.reference.book.0,
+            chapter_number_from: comment.anchor.reference.chapter,
+            verse_number_from: comment.anchor.reference.verse,
+            chapter_number_to: comment.anchor.reference.chapter,
+            verse_number_to: comment
+                .anchor
+                .reference
+                .end_verse
+                .unwrap_or(comment.anchor.reference.verse),
+            text: comment.body,
+        })
+        .collect()
 }
 
 /// Создать отдельную личную заметку к стиху. Каждое сохранение получает

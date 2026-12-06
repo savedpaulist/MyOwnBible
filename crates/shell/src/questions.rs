@@ -28,6 +28,10 @@ pub fn get(services: &AppServices, id: &str) -> Result<Option<Question>> {
     database(services)?.question(id)
 }
 
+pub fn delete(services: &AppServices, id: &str) -> Result<bool> {
+    database(services)?.delete_question(id)
+}
+
 pub fn save_if_current(
     services: &AppServices,
     id: &str,

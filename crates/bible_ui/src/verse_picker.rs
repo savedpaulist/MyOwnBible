@@ -357,16 +357,7 @@ impl VersePicker {
                 let (search_services, query) = (services.clone(), query.clone());
                 let result = executor
                     .spawn(async move {
-                        let modules = search_services
-                            .registry
-                            .modules()
-                            .into_iter()
-                            .filter(|meta| meta.kind == ModuleKind::BibleTranslation)
-                            .map(|meta| meta.id)
-                            .collect::<std::collections::HashSet<_>>();
-                        shell::search::search_sources(&search_services, &query, Corpus::All, |id| {
-                            modules.contains(id)
-                        })
+                        shell::search::search_translations(&search_services, &query, Corpus::All)
                     })
                     .await;
                 let pending = result
@@ -875,7 +866,24 @@ impl VersePicker {
             .min_h_0()
             .child(body)
             .overflow_y_scrollbar();
-        if self.book.is_some() {
+        if self.book.is_some() && crate::mobile::is_mobile_layout() {
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .gap_2()
+                .child(div().h(px(216.)).min_h_0().flex_shrink_0().child(controls))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt_2()
+                        .child(self.render_preview(cx)),
+                )
+                .into_any_element()
+        } else if self.book.is_some() {
             h_flex()
                 .size_full()
                 .gap_2()
@@ -1059,7 +1067,11 @@ impl Render for VersePicker {
             )
             .child(
                 div()
-                    .h(px(340.))
+                    .h(if crate::mobile::is_mobile_layout() {
+                        px(560.)
+                    } else {
+                        px(340.)
+                    })
                     .min_h_0()
                     .child(if let Some(row) = &self.pending {
                         self.render_confirmation(row, cx)

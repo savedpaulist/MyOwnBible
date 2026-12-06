@@ -490,7 +490,7 @@ impl SearchPanel {
                 .then_some((
                     start..offset,
                     HighlightStyle {
-                        color: Some(cx.theme().accent),
+                        color: Some(cx.theme().list_highlight_foreground),
                         font_weight: Some(FontWeight::BOLD),
                         ..Default::default()
                     },

@@ -107,6 +107,15 @@ impl StateDb {
         self.write_question(id, question, answer, answered_at, links, Some(previous))
     }
 
+    pub fn delete_question(&self, id: &str) -> Result<bool> {
+        self.with(|conn| {
+            let existed: Option<i64> =
+                conn.select_row_bound("SELECT COUNT(*) FROM study_questions WHERE id = ?")?(id)?;
+            conn.exec_bound("DELETE FROM study_questions WHERE id = ?")?(id)?;
+            Ok(existed.unwrap_or(0) > 0)
+        })
+    }
+
     fn write_question(
         &self,
         id: &str,
@@ -142,5 +151,31 @@ impl StateDb {
             }
             Ok(())
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_question_cascades_its_verse_links() {
+        let db = StateDb::in_memory().unwrap();
+        db.save_question(
+            "q1",
+            "Почему?",
+            "Потому.",
+            None,
+            &[QuestionVerse {
+                module: ModuleId::from("RST"),
+                reference: VerseRef::single(BookNumber(500), 3, 16),
+                comment: "ссылка".to_string(),
+            }],
+        )
+        .unwrap();
+
+        assert!(db.delete_question("q1").unwrap());
+        assert!(db.question("q1").unwrap().is_none());
+        assert!(!db.delete_question("q1").unwrap());
     }
 }

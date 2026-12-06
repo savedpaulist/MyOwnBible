@@ -1877,7 +1877,11 @@ impl ReaderPanel {
                     .is_some_and(|verses| verses.contains(&verse));
                 let mut markers = h_flex().flex_shrink_0().gap_1().text_xs();
                 if marks.is_some_and(|marks| marks.own_comment) {
-                    markers = markers.child(div().text_color(cx.theme().accent).child("✎"));
+                    markers = markers.child(
+                        Icon::new(gpui_kit::assets::IconName::MessageSquare)
+                            .xsmall()
+                            .text_color(cx.theme().list_highlight_foreground),
+                    );
                 }
                 if marks.is_some_and(|marks| marks.foreign) {
                     markers =
@@ -2130,30 +2134,18 @@ impl ReaderPanel {
             }),
         );
 
-        // Персональная параллельная ссылка создаётся в секции правой панели.
-        // Сначала делаем выбранный стих текущим, чтобы форма получила точный
-        // источник даже при split screen.
+        // Обычный стих и выделенный диапазон используют один пикер и один
+        // shell-сценарий/хранилище персональных параллельных мест.
         menu = menu.item(
             PopupMenuItem::new(crate::i18n::tr_static("Добавить параллельный стих")).on_click({
-                let (module, book_title, book_short) = (
-                    module.clone(),
-                    book_title.to_string(),
-                    book_short.to_string(),
-                );
-                move |_, _, cx| {
-                    navigation::history_set_active(cx, target_tab);
-                    navigation::request_activate_verse(
+                let module = module.clone();
+                move |_, window, cx| {
+                    crate::verse_picker::open_for_personal_cross_ref(
+                        VerseRef::single(book, chapter, verse),
+                        Some(module.clone()),
+                        window,
                         cx,
-                        navigation::VerseActivated {
-                            module: module.clone(),
-                            book,
-                            book_title: book_title.clone(),
-                            book_short: book_short.clone(),
-                            chapter,
-                            verse,
-                        },
                     );
-                    navigation::request_open_verse_section(cx, navigation::VerseSection::CrossRefs);
                 }
             }),
         );

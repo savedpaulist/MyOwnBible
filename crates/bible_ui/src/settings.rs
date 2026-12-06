@@ -289,11 +289,11 @@ impl SettingsPanel {
         });
         let theme_background_picker =
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(generated_background));
+        let current_palette = crate::theme::current_palette(cx);
         let custom_theme_pickers = crate::theme::CUSTOM_THEME_FIELDS
             .iter()
             .map(|&(key, fallback)| {
-                let value = settings
-                    .custom_theme_colors
+                let value = current_palette
                     .get(key)
                     .map(String::as_str)
                     .unwrap_or(fallback);
@@ -335,12 +335,24 @@ impl SettingsPanel {
 
         let mut subscriptions = vec![settings_subscription, theme_preview_subscription];
         for (_, picker) in &custom_theme_pickers {
-            subscriptions.push(cx.subscribe(picker, |this, _, _: &ColorPickerEvent, cx| {
-                // The preview alongside the picker is rendered by the
-                // settings row, so refresh its cached descriptor too.
-                this.pages = None;
-                cx.notify();
-            }));
+            subscriptions.push(
+                cx.subscribe(picker, |this, _, event: &ColorPickerEvent, cx| {
+                    let ColorPickerEvent::Change(Some(_)) = event else {
+                        return;
+                    };
+                    if this.theme_before_preview.is_none() {
+                        this.theme_before_preview =
+                            Some(app_services(cx).settings.read().theme.clone());
+                    }
+                    let colors = this.custom_palette(cx);
+                    if let Err(error) = crate::theme::preview_custom_theme(&colors, cx) {
+                        this.status = Some(format!("Не удалось показать тему: {error}"));
+                    }
+                    this.pages = None;
+                    cx.refresh_windows();
+                    cx.notify();
+                }),
+            );
         }
 
         Self {
@@ -368,6 +380,33 @@ impl SettingsPanel {
         crate::theme::apply(&theme, cx);
         self.status = Some(crate::i18n::tr(cx, "Предпросмотр отменён").to_string());
         cx.refresh_windows();
+    }
+
+    fn custom_palette(&self, cx: &App) -> std::collections::BTreeMap<String, String> {
+        self.custom_theme_pickers
+            .iter()
+            .filter_map(|(key, picker)| {
+                picker
+                    .read(cx)
+                    .value()
+                    .map(|color| ((*key).to_string(), crate::annotations::to_hex(color)))
+            })
+            .collect()
+    }
+
+    fn reload_custom_theme_pickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let colors = crate::theme::current_palette(cx);
+        for (key, picker) in &self.custom_theme_pickers {
+            let Some(color) = colors
+                .get(*key)
+                .and_then(|value| crate::annotations::parse_hex(value))
+            else {
+                continue;
+            };
+            picker.update(cx, |picker, cx| picker.set_value(color, window, cx));
+        }
+        self.pages = None;
+        cx.notify();
     }
 
     fn hotkey_label(value: Option<&str>, cx: &App) -> String {
@@ -516,7 +555,7 @@ impl SettingsPanel {
                     .upgrade()
                     .is_some_and(|panel| panel.read(cx).theme_before_preview.is_some());
                 let display_name = if previewing {
-                    crate::i18n::tr(cx, "Предпросмотр: Аналоговая").to_string()
+                    crate::i18n::tr(cx, "Предпросмотр темы").to_string()
                 } else {
                     current.clone()
                 };
@@ -534,11 +573,11 @@ impl SettingsPanel {
                             .small()
                             .icon(IconName::ChevronLeft)
                             .accessibility_label(crate::i18n::tr(cx, "Предыдущая тема"))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 crate::theme::select_adjacent(false, cx);
                                 let _ = previous_panel.update(cx, |panel, cx| {
                                     panel.theme_before_preview = None;
-                                    cx.notify();
+                                    panel.reload_custom_theme_pickers(window, cx);
                                 });
                             }),
                     )
@@ -558,11 +597,11 @@ impl SettingsPanel {
                                     let panel = menu_panel.clone();
                                     menu = menu.item(
                                         PopupMenuItem::new(name).checked(checked).on_click(
-                                            move |_, _, cx| {
+                                            move |_, window, cx| {
                                                 crate::theme::select(&selected_name, cx);
                                                 let _ = panel.update(cx, |panel, cx| {
                                                     panel.theme_before_preview = None;
-                                                    cx.notify();
+                                                    panel.reload_custom_theme_pickers(window, cx);
                                                 });
                                             },
                                         ),
@@ -577,11 +616,11 @@ impl SettingsPanel {
                             .small()
                             .icon(IconName::ChevronRight)
                             .accessibility_label(crate::i18n::tr(cx, "Следующая тема"))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 crate::theme::select_adjacent(true, cx);
                                 let _ = next_panel.update(cx, |panel, cx| {
                                     panel.theme_before_preview = None;
-                                    cx.notify();
+                                    panel.reload_custom_theme_pickers(window, cx);
                                 });
                             }),
                     )
@@ -972,6 +1011,27 @@ impl SettingsPanel {
                     .when(!mobile, |this| this.flex_basis(px(160.)).flex_1())
                     .min_w_0()
                     .child(ColorSelect::new(picker).xsmall().w_full());
+                let is_text = key.ends_with("foreground")
+                    || matches!(
+                        key,
+                        "foreground"
+                            | "link"
+                            | "link.hover"
+                            | "list.highlight.foreground"
+                            | "base.red"
+                            | "base.yellow"
+                            | "base.green"
+                            | "base.cyan"
+                            | "base.blue"
+                            | "base.magenta"
+                    );
+                let is_outline =
+                    key.contains("border") || matches!(key, "ring" | "caret" | "input.border");
+                let contrast_ink = if color.l > 0.55 {
+                    Hsla::black()
+                } else {
+                    Hsla::white()
+                };
                 let example = div()
                     .w_full()
                     .min_w_0()
@@ -979,7 +1039,11 @@ impl SettingsPanel {
                     .py_1()
                     .rounded_md()
                     .border_1()
-                    .border_color(color)
+                    .border_color(if is_outline { color } else { cx.theme().border })
+                    .when(is_text, |item| item.text_color(color))
+                    .when(!is_text && !is_outline, |item| {
+                        item.bg(color).text_color(contrast_ink)
+                    })
                     .child(example);
                 if mobile {
                     column = column.child(
@@ -1024,35 +1088,62 @@ impl SettingsPanel {
             }
             let apply_pickers = pickers.clone();
             let apply_panel = panel.clone();
-            column.child(
-                h_flex().w_full().pt_3().justify_end().child(
-                    Button::new("apply-custom-theme")
-                        .when(mobile, |button| button.w_full().h(px(44.)))
-                        .label(crate::i18n::tr(cx, "Собрать и применить мою тему"))
-                        .on_click(move |_, _, cx| {
-                            let colors = apply_pickers
-                                .iter()
-                                .filter_map(|(key, picker)| {
-                                    picker.read(cx).value().map(|color| {
-                                        ((*key).to_string(), crate::annotations::to_hex(color))
-                                    })
-                                })
-                                .collect();
-                            let result = crate::theme::save_custom_theme(colors, cx);
-                            let _ = apply_panel.update(cx, |this, cx| {
-                                this.status = Some(match result {
-                                    Ok(()) => {
-                                        "Пользовательская тема сохранена и применена.".to_string()
-                                    }
-                                    Err(error) => format!("Не удалось сохранить тему: {error}"),
-                                });
-                                this.pages = None;
-                                navigation::notify_settings_changed(cx);
-                                cx.notify();
-                            });
-                        }),
-                ),
-            )
+            let cancel_panel = panel.clone();
+            let save = Button::new("apply-custom-theme")
+                .when(mobile, |button| button.w_full().h(px(44.)))
+                .label(crate::i18n::tr(cx, "Сохранить как отдельную тему"))
+                .on_click(move |_, _, cx| {
+                    let colors = apply_pickers
+                        .iter()
+                        .filter_map(|(key, picker)| {
+                            picker.read(cx).value().map(|color| {
+                                ((*key).to_string(), crate::annotations::to_hex(color))
+                            })
+                        })
+                        .collect();
+                    let result = crate::theme::save_custom_theme(colors, cx);
+                    let _ = apply_panel.update(cx, |this, cx| {
+                        this.status = Some(match result {
+                            Ok(()) => {
+                                this.theme_before_preview = None;
+                                "Текущая редакция сохранена отдельной темой «Моя тема».".to_string()
+                            }
+                            Err(error) => format!("Не удалось сохранить тему: {error}"),
+                        });
+                        this.pages = None;
+                        navigation::notify_settings_changed(cx);
+                        cx.notify();
+                    });
+                });
+            let cancel = Button::new("cancel-custom-theme-preview")
+                .ghost()
+                .when(mobile, |button| button.w_full().h(px(44.)))
+                .label(crate::i18n::tr(cx, "Отмена"))
+                .on_click(move |_, window, cx| {
+                    let _ = cancel_panel.update(cx, |this, cx| {
+                        this.cancel_theme_preview(cx);
+                        this.reload_custom_theme_pickers(window, cx);
+                    });
+                });
+            let actions = if mobile {
+                v_flex()
+                    .w_full()
+                    .pt_3()
+                    .gap_2()
+                    .child(save)
+                    .child(cancel)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .pt_3()
+                    .gap_2()
+                    .justify_end()
+                    .child(cancel)
+                    .child(save)
+                    .into_any_element()
+            };
+            column.child(actions)
         })
     }
 
@@ -1996,7 +2087,7 @@ impl SettingsPanel {
                         .title(crate::i18n::tr(cx, "Все цвета темы"))
                         .items([
                             Self::custom_theme_item(&panel, &self.custom_theme_pickers)
-                                .description(crate::i18n::tr(cx, "Каждый используемый приложением цвет настраивается отдельно. Для каждого токена показаны color picker и пример назначения. После настройки нажмите кнопку внизу списка.")),
+                                .description(crate::i18n::tr(cx, "Редактор загружает текущую тему. Каждое движение ползунка сразу применяется ко всему приложению без сохранения. Кнопка внизу сохраняет результат отдельно как тему «Моя тема», а «Отмена» возвращает исходную тему.")),
                         ]),
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Шрифты")).groups([

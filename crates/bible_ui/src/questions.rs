@@ -6,6 +6,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{InputEvent, Textarea, TextareaState},
+    menu::{ContextMenuExt as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     switch::Switch,
 };
@@ -286,6 +287,7 @@ impl QuestionsPanel {
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().accent.opacity(0.12);
+        let panel = cx.weak_entity();
         v_flex()
             .gap_2()
             .child(
@@ -310,6 +312,8 @@ impl QuestionsPanel {
             )
             .children(self.questions.iter().enumerate().map(|(index, summary)| {
                 let id = summary.id.clone();
+                let delete_id = id.clone();
+                let delete_panel = panel.clone();
                 v_flex()
                     .id(("study-question", index))
                     .p_2()
@@ -347,6 +351,63 @@ impl QuestionsPanel {
                             cx.notify();
                         }
                     }))
+                    .context_menu(move |menu, _window, _cx| {
+                        let id = delete_id.clone();
+                        let panel = delete_panel.clone();
+                        menu.item(
+                            PopupMenuItem::new(crate::i18n::tr_static("Удалить вопрос…")).on_click(
+                                move |_, window, cx| {
+                                    let receiver = window.prompt(
+                                        PromptLevel::Critical,
+                                        crate::i18n::tr_static("Удалить вопрос?"),
+                                        Some(crate::i18n::tr_static(
+                                            "Вопрос, ответ и ссылки на стихи будут удалены.",
+                                        )),
+                                        &[
+                                            crate::i18n::tr_static("Удалить"),
+                                            crate::i18n::tr_static("Отмена"),
+                                        ],
+                                        cx,
+                                    );
+                                    let id = id.clone();
+                                    let panel = panel.clone();
+                                    cx.spawn(async move |cx| {
+                                        if receiver.await != Ok(0) {
+                                            return;
+                                        }
+                                        let _ = cx.update(|cx| {
+                                            let _ = panel.update(cx, |this, cx| {
+                                                match shell::questions::delete(
+                                                    app_services(cx),
+                                                    &id,
+                                                ) {
+                                                    Ok(_) => {
+                                                        this.questions = shell::questions::list(
+                                                            app_services(cx),
+                                                        )?;
+                                                        if this
+                                                            .draft
+                                                            .as_ref()
+                                                            .is_some_and(|draft| draft.id == id)
+                                                        {
+                                                            this.draft = None;
+                                                        }
+                                                        this.error = None;
+                                                    }
+                                                    Err(error) => {
+                                                        this.error = Some(error.to_string());
+                                                    }
+                                                }
+                                                cx.notify();
+                                                Ok::<_, anyhow::Error>(())
+                                            });
+                                        });
+                                    })
+                                    .detach();
+                                },
+                            ),
+                        )
+                    })
             }))
             .into_any_element()
     }

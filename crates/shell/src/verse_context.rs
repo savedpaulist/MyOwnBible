@@ -6,8 +6,8 @@
 //! Как и в форке, данные вычисляются на каждый запрос (стих сменился →
 //! пересчёт): запросы дешёвые, кэширование не нужно.
 
-use bible_domain::content::ContentBlock;
-use bible_domain::ids::{ModuleId, VerseRef};
+use bible_domain::content::{ContentBlock, ContentInline, TextMarks};
+use bible_domain::ids::{AnchoredRef, ModuleId, VerseRef};
 use bible_domain::ports::{ModuleCatalog, ModuleKind};
 use bible_domain::verse;
 
@@ -62,6 +62,8 @@ pub struct VerseContextViewModel {
     pub user_cross_refs: Vec<CrossRefTarget>,
     pub commentary: Vec<CommentaryEntry>,
 }
+
+pub const PERSONAL_COMMENTARY_MODULE: &str = "BIBLEOWN_PERSONAL_COMMENTARY";
 
 pub fn verse_context(services: &AppServices, location: &CurrentLocation) -> VerseContextViewModel {
     let reference_label = format!(
@@ -178,6 +180,44 @@ pub fn verse_context(services: &AppServices, location: &CurrentLocation) -> Vers
                 blocks: mybible::html::parse_article(&raw, &meta.id),
             });
         }
+    }
+
+    // Personal verse notes are presented through the same view model as a
+    // MyBible commentary module. Their canonical rows remain in app_state.db,
+    // which is what Google Drive sync already transports safely between
+    // devices; the UI no longer needs a second, incompatible comment schema.
+    let personal_anchor = AnchoredRef {
+        module: location.module.clone(),
+        reference: verse_ref,
+        word_index: None,
+    };
+    for note in crate::annotations::personal_commentary_rows(services, &personal_anchor) {
+        debug_assert_eq!(note.book_number, location.book.0);
+        let anchor = if note.chapter_number_from != note.chapter_number_to {
+            format!(
+                "{}:{}–{}:{}",
+                note.chapter_number_from,
+                note.verse_number_from,
+                note.chapter_number_to,
+                note.verse_number_to
+            )
+        } else if note.verse_number_from != note.verse_number_to {
+            format!("{}–{}", note.verse_number_from, note.verse_number_to)
+        } else {
+            note.verse_number_from.to_string()
+        };
+        commentary.insert(
+            0,
+            CommentaryEntry {
+                module: ModuleId::from(PERSONAL_COMMENTARY_MODULE),
+                label: "Мой комментарий".to_string(),
+                anchor,
+                blocks: vec![ContentBlock::Paragraph(vec![ContentInline::Text {
+                    text: note.text,
+                    marks: TextMarks::default(),
+                }])],
+            },
+        );
     }
 
     drop(registry);

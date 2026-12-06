@@ -12,6 +12,26 @@ use gpui_kit::{Hsla, Rgba, hsla};
 
 const MIN_TEXT_CONTRAST: f32 = 4.5;
 
+/// Keep a semantic text accent readable on the current canvas and visibly
+/// different from ordinary body text. Search matches use this guard because
+/// imported and user-edited themes can otherwise assign a surface colour to
+/// a foreground token.
+pub(crate) fn readable_text_accent(mut accent: Hsla, background: Hsla, normal_text: Hsla) -> Hsla {
+    accent = ensure_contrast(accent, background, MIN_TEXT_CONTRAST);
+    let accent_rgb = Rgba::from(accent);
+    let normal_rgb = Rgba::from(normal_text);
+    let distance = ((accent_rgb.r - normal_rgb.r).powi(2)
+        + (accent_rgb.g - normal_rgb.g).powi(2)
+        + (accent_rgb.b - normal_rgb.b).powi(2))
+    .sqrt();
+    if distance < 0.16 {
+        accent.h = (normal_text.h + 0.42) % 1.0;
+        accent.s = accent.s.max(0.52);
+        accent = ensure_contrast(accent, background, MIN_TEXT_CONTRAST);
+    }
+    accent
+}
+
 pub(crate) fn color(
     morph: &str,
     overrides: &BTreeMap<String, String>,
@@ -233,6 +253,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn text_accent_is_readable_and_not_body_text() {
+        let background = hsla(0.55, 0.10, 0.16, 1.0);
+        let normal = hsla(0.10, 0.25, 0.75, 1.0);
+        let result = readable_text_accent(normal, background, normal);
+        assert!(contrast_ratio(result, background) >= MIN_TEXT_CONTRAST);
+        assert_ne!(result, normal);
     }
 
     #[test]
