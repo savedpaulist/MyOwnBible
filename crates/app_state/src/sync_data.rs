@@ -20,6 +20,7 @@ pub enum Kind {
     Question,
     CrossReference,
     Note,
+    Workspace,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

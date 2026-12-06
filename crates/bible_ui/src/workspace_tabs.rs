@@ -146,7 +146,7 @@ impl DockAreaRenderer for WorkspaceDock {
         // Keep the two header buttons clickable; the remaining wide blank
         // part of the top edge is the long-press resize handle.
         .right(px(100.))
-        .h(px(48.));
+        .h(px(crate::design::TOOLBAR_HEIGHT));
         div()
             .relative()
             .size_full()
@@ -295,7 +295,11 @@ fn sized_tabs(
             let id = panel.panel_id(cx);
             let title = panel_title(panel, window, cx);
             Tab::new()
-                .max_w(px(280.))
+                .max_w(px(if crate::mobile::is_mobile_layout() {
+                    180.
+                } else {
+                    280.
+                }))
                 .min_w_0()
                 .overflow_hidden()
                 .child(
@@ -321,7 +325,13 @@ fn sized_tabs(
                     tab.suffix(
                         Button::new(("workspace-sized-tab-close", index))
                             .ghost()
-                            .xsmall()
+                            .when(crate::mobile::is_mobile_layout(), |button| {
+                                button
+                                    .small()
+                                    .w(px(crate::design::TOUCH_TARGET))
+                                    .h(px(crate::design::TOUCH_TARGET))
+                            })
+                            .when(!crate::mobile::is_mobile_layout(), |button| button.xsmall())
                             .icon(IconName::Close)
                             .accessibility_label(crate::i18n::tr(cx, "Закрыть вкладку"))
                             .on_click(move |_, window, cx| {
@@ -520,7 +530,7 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 let zoom_group = group.clone();
                 return h_flex()
                     .w_full()
-                    .h(px(48.))
+                    .h(px(crate::design::TOOLBAR_HEIGHT))
                     .flex_shrink_0()
                     .items_center()
                     .justify_end()
@@ -532,8 +542,8 @@ impl TabGroupRenderer for WorkspaceTabBar {
                         Button::new(("context-zoom", node.as_u64()))
                             .small()
                             .ghost()
-                            .w(px(44.))
-                            .h(px(44.))
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
                             .icon(if zoomed {
                                 gpui_kit::assets::IconName::ZoomOut
                             } else {
@@ -550,8 +560,8 @@ impl TabGroupRenderer for WorkspaceTabBar {
                         Button::new(("context-close", node.as_u64()))
                             .small()
                             .ghost()
-                            .w(px(44.))
-                            .h(px(44.))
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
                             .icon(gpui_kit::assets::IconName::X)
                             .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
                             .on_click(|_, _, cx| crate::navigation::request_close_context_dock(cx)),
@@ -560,10 +570,14 @@ impl TabGroupRenderer for WorkspaceTabBar {
             }
             return self.base.render_tab_bar(group, window, cx);
         }
-        let size = match app_services(cx).settings.read().tab_size {
-            TabSize::Compact => ControlSize::Small,
-            TabSize::Normal => ControlSize::Medium,
-            TabSize::Large => ControlSize::Large,
+        let size = if crate::mobile::is_mobile_layout() {
+            ControlSize::Medium
+        } else {
+            match app_services(cx).settings.read().tab_size {
+                TabSize::Compact => ControlSize::Small,
+                TabSize::Normal => ControlSize::Medium,
+                TabSize::Large => ControlSize::Large,
+            }
         };
         let bar = sized_tabs(group, size, window, cx);
         // Обычная вкладка GPUI-kit прозрачна и наследует фон TabBar.
@@ -587,8 +601,14 @@ impl TabGroupRenderer for WorkspaceTabBar {
             .and_then(|panel| panel.view().downcast::<ReaderPanel>().ok())
             .map(|reader| reader.downgrade());
         let plus = Button::new(("workspace-new-tab", node.as_u64()))
-            .xsmall()
             .ghost()
+            .when(crate::mobile::is_mobile_layout(), |button| {
+                button
+                    .small()
+                    .w(px(crate::design::TOUCH_TARGET))
+                    .h(px(crate::design::TOUCH_TARGET))
+            })
+            .when(!crate::mobile::is_mobile_layout(), |button| button.xsmall())
             .icon(IconName::Plus)
             .when(!crate::mobile::is_mobile_layout(), |item| {
                 item.tooltip(crate::i18n::tr(cx, "Новая вкладка"))
@@ -618,8 +638,14 @@ impl TabGroupRenderer for WorkspaceTabBar {
         let close_split = has_split.then(|| {
             let area = self.area.clone();
             Button::new(("workspace-close-split", node.as_u64()))
-                .xsmall()
                 .ghost()
+                .when(crate::mobile::is_mobile_layout(), |button| {
+                    button
+                        .small()
+                        .w(px(crate::design::TOUCH_TARGET))
+                        .h(px(crate::design::TOUCH_TARGET))
+                })
+                .when(!crate::mobile::is_mobile_layout(), |button| button.xsmall())
                 .icon(IconName::PanelLeftClose)
                 .when(!crate::mobile::is_mobile_layout(), |item| {
                     item.tooltip(crate::i18n::tr(cx, "Закрыть разделение"))

@@ -371,6 +371,7 @@ fn render_conflict(conflict: Conflict) -> impl IntoElement {
         Kind::Question => crate::i18n::tr_static("Вопрос"),
         Kind::CrossReference => crate::i18n::tr_static("Параллельное место"),
         Kind::Note => crate::i18n::tr_static("Заметка"),
+        Kind::Workspace => crate::i18n::tr_static("Состояние вкладок"),
     };
     let note = conflict.key.kind == Kind::Note;
     v_flex()

@@ -99,6 +99,39 @@ fn read_note(path: &Path) -> Result<Option<Value>> {
     }
 }
 
+fn workspace_record() -> Result<Option<Value>> {
+    read_json(&app_state::paths::workspace_tabs_file())
+}
+
+fn replace_workspace(expected: Option<&Value>, target: Option<&Value>) -> Result<bool> {
+    let path = app_state::paths::workspace_tabs_file();
+    replace_workspace_at(&path, expected, target)
+}
+
+fn replace_workspace_at(
+    path: &Path,
+    expected: Option<&Value>,
+    target: Option<&Value>,
+) -> Result<bool> {
+    let current = read_json::<Value>(path)?;
+    if current.as_ref() == target {
+        return Ok(true);
+    }
+    if current.as_ref() != expected {
+        return Ok(false);
+    }
+    if let Some(value) = target {
+        write_json(&path, value, true)?;
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
 fn note_records(root: &Path) -> Result<Records> {
     let mut result = Records::new();
     for entry in WalkDir::new(root)
@@ -181,6 +214,15 @@ impl SyncService {
         if let Some(root) = root {
             records.extend(note_records(root)?);
         }
+        if let Some(workspace) = workspace_record()? {
+            records.insert(
+                Key {
+                    kind: Kind::Workspace,
+                    id: "tabs".into(),
+                },
+                workspace,
+            );
+        }
         Ok(records)
     }
 
@@ -192,6 +234,13 @@ impl SyncService {
         target: Option<&Value>,
     ) -> Result<bool> {
         match key.kind {
+            Kind::Workspace => {
+                ensure!(
+                    key.id == "tabs",
+                    "Неизвестное состояние рабочего пространства"
+                );
+                replace_workspace(expected, target)
+            }
             Kind::Note => replace_note(
                 root.context("Выберите папку для заметок")?,
                 &key.id,
@@ -312,5 +361,25 @@ impl SyncService {
         }
         self.save_journal(&journal)?;
         self.materialize(&mut journal, root.as_deref()).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_state_uses_compare_and_replace() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace-tabs.json");
+
+        let first = serde_json::json!({"v": 1, "center": {"panel_name": "reader"}});
+        let second = serde_json::json!({"v": 1, "center": {"panel_name": "note"}});
+
+        assert!(replace_workspace_at(&path, None, Some(&first)).unwrap());
+        assert_eq!(read_json(&path).unwrap(), Some(first.clone()));
+        assert!(!replace_workspace_at(&path, None, Some(&second)).unwrap());
+        assert!(replace_workspace_at(&path, Some(&first), Some(&second)).unwrap());
+        assert_eq!(read_json(&path).unwrap(), Some(second));
     }
 }

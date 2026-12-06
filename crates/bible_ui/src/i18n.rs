@@ -549,6 +549,7 @@ fn english(russian: &str) -> &str {
         "Откровение" => "Revelation",
         "Словарь" => "Dictionary",
         "Заметка" => "Note",
+        "Состояние вкладок" => "Tab state",
         "Закрыть вкладку" => "Close tab",
         "Действия вкладки" => "Tab actions",
         "Восстановить размер" => "Restore size",

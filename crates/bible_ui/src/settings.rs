@@ -129,7 +129,7 @@ impl Render for SettingsWindow {
             }))
             .children(mobile.then(|| {
                 h_flex()
-                    .h(px(48.))
+                    .h(px(crate::design::TOOLBAR_HEIGHT))
                     .w_full()
                     .flex_shrink_0()
                     .items_center()
@@ -563,14 +563,18 @@ impl SettingsPanel {
                 let next_panel = panel.clone();
                 let menu_panel = panel.clone();
                 let selected = current.clone();
+                let mobile = crate::mobile::is_mobile_layout();
                 h_flex()
-                    .w_full()
+                    .w(px(if mobile { 328. } else { 360. }))
+                    .max_w_full()
                     .items_center()
                     .gap_1()
                     .child(
                         Button::new("previous-colour-theme")
                             .ghost()
                             .small()
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
                             .icon(IconName::ChevronLeft)
                             .accessibility_label(crate::i18n::tr(cx, "Предыдущая тема"))
                             .on_click(move |_, window, cx| {
@@ -584,9 +588,14 @@ impl SettingsPanel {
                     .child(
                         Button::new("colour-theme-menu")
                             .small()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .max_w(px(360.))
+                            .w(px(if mobile {
+                                crate::design::MOBILE_STEPPER_LABEL_WIDTH
+                            } else {
+                                264.
+                            }))
+                            .flex_none()
+                            .min_w_0()
+                            .h(px(crate::design::TOUCH_TARGET))
                             .justify_between()
                             .label(display_name)
                             .dropdown_menu(move |mut menu, _, cx| {
@@ -614,6 +623,8 @@ impl SettingsPanel {
                         Button::new("next-colour-theme")
                             .ghost()
                             .small()
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
                             .icon(IconName::ChevronRight)
                             .accessibility_label(crate::i18n::tr(cx, "Следующая тема"))
                             .on_click(move |_, window, cx| {
@@ -2621,6 +2632,7 @@ impl Render for SettingsPanel {
             let weak = cx.weak_entity();
             Button::new("mobile-settings-page-menu")
                 .w_full()
+                .h(px(crate::design::TOUCH_TARGET))
                 .justify_between()
                 .label(
                     page_labels
@@ -2665,8 +2677,8 @@ impl Render for SettingsPanel {
                         Button::new("close-mobile-settings")
                             .ghost()
                             .small()
-                            .w(px(40.))
-                            .h(px(40.))
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
                             .icon(gpui_kit::assets::IconName::X)
                             .accessibility_label(crate::i18n::tr(cx, "Закрыть настройки"))
                             .on_click(|_, _, cx| {

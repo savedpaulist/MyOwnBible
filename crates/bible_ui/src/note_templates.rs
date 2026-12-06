@@ -354,7 +354,7 @@ impl Render for NoteTemplatesWindow {
             }))
             .children(mobile.then(|| {
                 h_flex()
-                    .h(px(48.))
+                    .h(px(crate::design::TOOLBAR_HEIGHT))
                     .w_full()
                     .flex_shrink_0()
                     .items_center()
@@ -371,8 +371,8 @@ impl Render for NoteTemplatesWindow {
                         Button::new("close-mobile-note-templates")
                             .ghost()
                             .small()
-                            .w(px(40.))
-                            .h(px(40.))
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
                             .icon(gpui_kit::assets::IconName::X)
                             .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
                             .on_click(|_, window, _| window.remove_window()),

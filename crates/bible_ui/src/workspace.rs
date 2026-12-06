@@ -106,11 +106,14 @@ impl WorkspaceView {
         skin.set_toggle_button_visible(false, cx);
         skin.set_collapsed_tab_bar_visible(false, cx);
 
+        // Start from a complete platform-appropriate shell. A synchronized
+        // workspace only replaces the center tabs; docks and their geometry
+        // stay local to desktop/Android.
+        Self::reset_default_layout(&dock_area, window, cx);
         match Self::load_layout(&dock_area, window, cx) {
             Ok(()) => log::info!("layout restored from layout.json"),
             Err(error) => {
                 log::info!("layout.json not applied ({error:#}); using default layout");
-                Self::reset_default_layout(&dock_area, window, cx);
             }
         }
 
@@ -175,6 +178,25 @@ impl WorkspaceView {
             &crate::navigation::bus(cx),
             window,
             |_, _, _: &crate::navigation::SettingsChanged, _, cx| cx.notify(),
+        )
+        .detach();
+
+        // Google Drive carries only the portable center tabs, never device-
+        // specific dock sizes. Apply a changed remote snapshot after the sync
+        // event has fully finished, avoiding nested DockArea updates.
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |_, _, _: &crate::navigation::UserDataSynced, window, cx| {
+                let workspace = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        if let Err(error) = workspace.apply_synced_workspace(window, cx) {
+                            log::error!("failed to apply synchronized tabs: {error:#}");
+                        }
+                    });
+                });
+            },
         )
         .detach();
 
@@ -557,12 +579,37 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<()> {
-        let json =
-            shell::layout::read_layout().ok_or_else(|| anyhow::anyhow!("layout.json is absent"))?;
-        let state: DockAreaState = serde_json::from_str(&json)?;
-        if state.version != Some(DOCK_VERSION) {
-            anyhow::bail!("layout version {:?} != {DOCK_VERSION}", state.version);
+        let local = if crate::mobile::is_mobile_layout() {
+            // Migrate the former shared layout.json on the first Android run
+            // after platform-specific layout files were introduced.
+            shell::layout::read_mobile_layout().or_else(shell::layout::read_layout)
+        } else {
+            shell::layout::read_layout()
+        };
+        let default = dock_area.read(cx).dump(cx);
+        let parsed_local = local
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<DockAreaState>(json).ok());
+        let mut base = parsed_local
+            .clone()
+            .filter(|state| state.version == Some(DOCK_VERSION))
+            .unwrap_or(default);
+        // A v7 desktop layout and a v9 mobile layout have different dock
+        // geometry but compatible panel payloads. Preserve their center tabs
+        // during migration even before the portable file exists.
+        if shell::layout::read_workspace_tabs().is_none()
+            && let Some(legacy) = parsed_local
+        {
+            let center = serde_json::to_value(legacy)?
+                .get("center")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("legacy layout has no center"))?;
+            let mut value = serde_json::to_value(&base)?;
+            value["center"] = center;
+            value["version"] = serde_json::json!(DOCK_VERSION);
+            base = serde_json::from_value(value)?;
         }
+        let state = Self::state_with_portable_center(&base)?;
         dock_area.update(cx, |area, cx| {
             area.load(state, window, cx)?;
             for placement in [
@@ -574,6 +621,50 @@ impl WorkspaceView {
             }
             Ok::<(), anyhow::Error>(())
         })?;
+        Ok(())
+    }
+
+    fn state_with_portable_center(base: &DockAreaState) -> anyhow::Result<DockAreaState> {
+        let Some(portable) = shell::layout::read_workspace_tabs() else {
+            return Ok(base.clone());
+        };
+        let portable: serde_json::Value = serde_json::from_str(&portable)?;
+        if portable.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+            anyhow::bail!("unsupported workspace tabs version");
+        }
+        let center = portable
+            .get("center")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("workspace tabs have no center"))?;
+        let mut state = serde_json::to_value(base)?;
+        state["version"] = serde_json::json!(DOCK_VERSION);
+        state["center"] = center;
+        Ok(serde_json::from_value(state)?)
+    }
+
+    fn apply_synced_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let current = self.dock_area.read(cx).dump(cx);
+        let next = Self::state_with_portable_center(&current)?;
+        if next == current {
+            return Ok(());
+        }
+        self.dock_area.update(cx, |area, cx| {
+            area.load(next.clone(), window, cx)?;
+            for placement in [
+                DockPlacement::Left,
+                DockPlacement::Bottom,
+                DockPlacement::Right,
+            ] {
+                area.set_dock_collapsible(placement, true, window, cx);
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+        self.last_layout = Some(next);
+        cx.notify();
         Ok(())
     }
 
@@ -604,7 +695,19 @@ impl WorkspaceView {
 
     fn save_state(state: &DockAreaState) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(state)?;
-        shell::layout::write_layout(&json)
+        if crate::mobile::is_mobile_layout() {
+            shell::layout::write_mobile_layout(&json)?;
+        } else {
+            shell::layout::write_layout(&json)?;
+        }
+        let value = serde_json::to_value(state)?;
+        let center = value
+            .get("center")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("layout has no center"))?;
+        let portable = serde_json::json!({ "v": 1, "center": center });
+        shell::layout::write_workspace_tabs(&serde_json::to_string_pretty(&portable)?)?;
+        Ok(())
     }
 
     fn toggle_dock(&mut self, placement: DockPlacement, window: &mut Window, cx: &mut App) {
@@ -1024,7 +1127,7 @@ impl WorkspaceView {
             return h_flex()
                 .id("mobile-title-bar")
                 .w_full()
-                .h(px(48.))
+                .h(px(crate::design::TOOLBAR_HEIGHT))
                 .flex_shrink_0()
                 .items_center()
                 .px_1()

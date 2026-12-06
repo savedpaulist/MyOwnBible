@@ -10,6 +10,7 @@ pub mod bidi;
 pub mod chains;
 pub mod command_palette;
 pub mod context;
+pub mod design;
 mod dictionary;
 pub mod i18n;
 pub mod jump;

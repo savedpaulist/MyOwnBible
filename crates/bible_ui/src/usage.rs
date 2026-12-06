@@ -341,7 +341,7 @@ impl Render for UsageWindow {
             .text_size(px(chart_font_size))
             .child(
                 h_flex()
-                    .h(px(48.))
+                    .h(px(crate::design::TOOLBAR_HEIGHT))
                     .w_full()
                     .flex_shrink_0()
                     .items_center()
@@ -360,8 +360,8 @@ impl Render for UsageWindow {
                         Button::new("close-mobile-usage")
                             .ghost()
                             .small()
-                            .w(px(40.))
-                            .h(px(40.))
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
                             .icon(gpui_kit::assets::IconName::X)
                             .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
                             .on_click(|_, _, cx| crate::navigation::request_close_mobile_usage(cx)),

@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bible_domain::ports::VerseSource as _;
 use gpui_kit::base::{SelectableText, TextSelection, TextSelectionCopy, h_flex, v_flex};
@@ -402,6 +402,11 @@ pub struct ReaderPanel {
     book_short: String,
     /// Текущее место по верхнему видимому стиху — в шапке «Бытие 3:16».
     position: (u16, u16),
+    /// Non-fatal explanation when a synchronized tab requests a module that
+    /// is not installed on this device.
+    restore_notice: Option<String>,
+    last_position_publish: Instant,
+    _position_publish_task: Option<Task<()>>,
     error: Option<String>,
     navigator: Option<Navigator>,
     /// Панель «Слово» сейчас видна: hover-карточки тогда не показываем
@@ -416,6 +421,10 @@ pub struct ReaderPanel {
     /// zoom that group without destroying the user's dock layout.
     tab_group: Option<WeakEntity<TabGroup>>,
     usage_owns_zoom: bool,
+    /// Monotonic token for deferred zoom work. Opening, closing and changing
+    /// tabs can happen in one event flush; stale deferred work must not undo
+    /// the newest state.
+    usage_zoom_generation: u64,
     /// Last clicked word, rendered as an optional block cursor.
     reading_cursor: Option<ReadingCursor>,
     /// Android long-press enters verse-selection mode. Further taps extend a
@@ -505,16 +514,51 @@ impl ReaderPanel {
         }
         // Пустая вкладка (module == "") переживает перезапуск пустой.
         if !payload.module.is_empty() && payload.book > 0 {
+            let requested_module = ModuleId(payload.module.clone());
+            let module_available = app_services(cx)
+                .registry
+                .module(&requested_module)
+                .is_some();
+            let module = if module_available {
+                Some(requested_module)
+            } else {
+                app_services(cx).default_translation()
+            };
+            let Some(module) = module else {
+                this.restore_notice = Some(format!(
+                    "Модуль «{}» из синхронизированной вкладки отсутствует на этом устройстве.",
+                    payload.module
+                ));
+                return this;
+            };
+            let books = app_services(cx).registry.lock().books_of(&module);
+            let book = books
+                .iter()
+                .find(|book| book.book_number == payload.book)
+                .or_else(|| books.first())
+                .map(|book| BookNumber(book.book_number));
+            let Some(book) = book else {
+                this.restore_notice = Some(format!(
+                    "Для синхронизированной вкладки не найдено доступной книги в модуле «{module}»."
+                ));
+                return this;
+            };
             this.open_book(
                 &OpenBook {
-                    module: ModuleId(payload.module),
-                    book: BookNumber(payload.book),
+                    module,
+                    book,
                     chapter: Some(payload.chapter),
                     verse: Some(payload.verse),
                 },
                 window,
                 cx,
             );
+            if !module_available {
+                this.restore_notice = Some(format!(
+                    "Модуль «{}» отсутствует на этом устройстве. Открыт доступный перевод.",
+                    payload.module
+                ));
+            }
         }
         this
     }
@@ -693,7 +737,7 @@ impl ReaderPanel {
         // 120 Hz device spends its 8.3 ms budget on visible rows; desktop
         // retains the larger buffer for wheel/trackpad jumps.
         let overdraw = if crate::mobile::is_mobile_layout() {
-            px(256.)
+            px(128.)
         } else {
             px(1024.)
         };
@@ -726,6 +770,9 @@ impl ReaderPanel {
             book_title: String::new(),
             book_short: String::new(),
             position: (1, 1),
+            restore_notice: None,
+            last_position_publish: Instant::now() - Duration::from_secs(1),
+            _position_publish_task: None,
             error: None,
             navigator: None,
             word_panel_visible: navigation::word_panel_visible(cx),
@@ -733,6 +780,7 @@ impl ReaderPanel {
             usage: None,
             tab_group: None,
             usage_owns_zoom: false,
+            usage_zoom_generation: 0,
             reading_cursor: None,
             mobile_selection_anchor: None,
             mobile_selected_verses: BTreeSet::new(),
@@ -879,6 +927,7 @@ impl ReaderPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.restore_notice = None;
         self.open_book_impl(request, true, window, cx);
     }
 
@@ -1392,8 +1441,30 @@ impl ReaderPanel {
             return;
         }
         self.position = position;
-        self.publish_location(cx);
-        cx.notify();
+        // Avoid rebuilding the reader, title bar, context panel and layout
+        // serializer on every 8.3 ms frame of a 120 Hz fling. The list keeps
+        // scrolling independently; the location label is published at a
+        // still-immediate 20 Hz cadence.
+        if self.last_position_publish.elapsed() >= Duration::from_millis(50) {
+            self.last_position_publish = Instant::now();
+            self.publish_location(cx);
+            cx.notify();
+            return;
+        }
+        if self._position_publish_task.is_some() {
+            return;
+        }
+        self._position_publish_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this._position_publish_task = None;
+                this.last_position_publish = Instant::now();
+                this.publish_location(cx);
+                cx.notify();
+            });
+        }));
     }
 
     // --- Навигатор «книга → глава → стих» ---------------------------------
@@ -1637,8 +1708,28 @@ impl ReaderPanel {
         if group.read(cx).is_zoomed() {
             return;
         }
-        group.update(cx, |group, cx| group.toggle_zoom(window, cx));
-        self.usage_owns_zoom = group.read(cx).is_zoomed();
+        // TabGroup::toggle_zoom asks its active panel whether it is visible.
+        // Calling it while ReaderPanel itself is inside Entity::update causes
+        // GPUI's double-lease panic. Defer until this update is fully released.
+        self.usage_owns_zoom = true;
+        self.usage_zoom_generation = self.usage_zoom_generation.wrapping_add(1);
+        let generation = self.usage_zoom_generation;
+        let reader = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let should_zoom = reader.upgrade().is_some_and(|reader| {
+                let reader = reader.read(cx);
+                reader.usage_zoom_generation == generation
+                    && reader.usage_owns_zoom
+                    && reader.active
+                    && reader.usage.is_some()
+            });
+            if !should_zoom {
+                return;
+            }
+            if !group.read(cx).is_zoomed() {
+                group.update(cx, |group, cx| group.toggle_zoom(window, cx));
+            }
+        });
     }
 
     fn release_usage_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1646,12 +1737,22 @@ impl ReaderPanel {
             return;
         }
         self.usage_owns_zoom = false;
+        self.usage_zoom_generation = self.usage_zoom_generation.wrapping_add(1);
+        let generation = self.usage_zoom_generation;
+        let reader = cx.weak_entity();
         let Some(group) = self.tab_group.as_ref().and_then(WeakEntity::upgrade) else {
             return;
         };
-        if group.read(cx).is_zoomed() {
-            group.update(cx, |group, cx| group.toggle_zoom(window, cx));
-        }
+        // Symmetric with acquire: unzooming also queries the active panel.
+        window.defer(cx, move |window, cx| {
+            let should_unzoom = reader.upgrade().is_none_or(|reader| {
+                let reader = reader.read(cx);
+                reader.usage_zoom_generation == generation && !reader.usage_owns_zoom
+            });
+            if should_unzoom && group.read(cx).is_zoomed() {
+                group.update(cx, |group, cx| group.toggle_zoom(window, cx));
+            }
+        });
     }
 
     fn mobile_selected_range(&self) -> Option<VerseRef> {
@@ -2990,7 +3091,11 @@ impl ReaderPanel {
                 .id(id)
                 .w(px(if mobile { 120. } else { 156. }))
                 .flex_shrink_0()
-                .h_7()
+                .h(px(if mobile {
+                    crate::design::TOUCH_TARGET
+                } else {
+                    28.
+                }))
                 .px_2()
                 .items_center()
                 .min_w_0()
@@ -3066,7 +3171,11 @@ impl ReaderPanel {
             )
             .on_click(cx.listener(|this, _, window, cx| this.open_navigator(window, cx)));
         let back = Button::new("reader-history-back")
-            .when(mobile, |item| item.small().w(px(40.)).h(px(40.)))
+            .when(mobile, |item| {
+                item.small()
+                    .w(px(crate::design::TOUCH_TARGET))
+                    .h(px(crate::design::TOUCH_TARGET))
+            })
             .when(!crate::mobile::is_mobile_layout(), |item| {
                 item.xsmall().tooltip(crate::i18n::tr_static("Назад"))
             })
@@ -3078,7 +3187,11 @@ impl ReaderPanel {
             back.icon(gpui_kit::component::IconName::ChevronLeft)
         };
         let forward = Button::new("reader-history-forward")
-            .when(mobile, |item| item.small().w(px(40.)).h(px(40.)))
+            .when(mobile, |item| {
+                item.small()
+                    .w(px(crate::design::TOUCH_TARGET))
+                    .h(px(crate::design::TOUCH_TARGET))
+            })
             .when(!crate::mobile::is_mobile_layout(), |item| {
                 item.xsmall().tooltip(crate::i18n::tr_static("Вперёд"))
             })
@@ -4142,6 +4255,19 @@ impl Render for ReaderPanel {
             .size_full()
             .relative()
             .child(self.render_header(cx))
+            .children(self.restore_notice.as_ref().map(|notice| {
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().warning.opacity(0.12))
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(notice.clone())
+            }))
             .child(
                 div()
                     .id("reader-text-area")
