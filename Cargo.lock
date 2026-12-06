@@ -717,6 +717,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bible_domain",
+ "chrono",
  "env_logger",
  "fuzzy_search",
  "gpui-kit",

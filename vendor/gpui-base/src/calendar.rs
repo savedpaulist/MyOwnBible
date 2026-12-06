@@ -415,6 +415,7 @@ pub enum CalendarItemKind {
 #[derive(Clone, Copy, Debug)]
 pub struct CalendarItemState {
     kind: CalendarItemKind,
+    date: Option<NaiveDate>,
     active: bool,
     in_range: bool,
     muted: bool,
@@ -427,12 +428,23 @@ impl CalendarItemState {
     pub fn new(kind: CalendarItemKind) -> Self {
         Self {
             kind,
+            date: None,
             active: false,
             in_range: false,
             muted: false,
             disabled: false,
             today: false,
         }
+    }
+
+    /// Calendar date represented by a day cell. Non-day controls return None.
+    pub fn date(&self) -> Option<NaiveDate> {
+        self.date
+    }
+
+    fn with_date(mut self, date: NaiveDate) -> Self {
+        self.date = Some(date);
+        self
     }
 
     pub fn active(mut self, active: bool) -> Self {
@@ -768,6 +780,7 @@ impl RenderOnce for Calendar {
                             let disabled =
                                 s.disabled_matcher_ref().is_some_and(|x| x.matched(&date));
                             CalendarItemState::new(CalendarItemKind::Day)
+                                .with_date(date)
                                 .active(s.date().is_active(&date))
                                 .in_range(s.date().is_in_range(&date))
                                 .muted(date.month() != m || disabled)

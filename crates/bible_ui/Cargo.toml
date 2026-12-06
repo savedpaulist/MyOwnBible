@@ -19,6 +19,7 @@ env_logger.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+chrono.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 gpui-mobile = { package = "gpui-pre-mobile", path = "../../vendor/gpui-mobile", default-features = false }

@@ -321,6 +321,15 @@ impl WorkspaceView {
         cx.subscribe_in(
             &crate::navigation::bus(cx),
             window,
+            |this, _, event: &crate::navigation::OpenReadingPlanDay, window, cx| {
+                this.open_reading_plan_day(event.date, window, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
             |this, _, event: &crate::navigation::OpenCommentary, window, cx| {
                 let module = event.module.clone();
                 let reference = event.reference;
@@ -986,6 +995,26 @@ impl WorkspaceView {
         self.open_notes.insert(relpath, tab.downgrade());
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(panel_handle(tab), DockPlacement::Center, None, window, cx);
+            area.select_panel(id, window, cx);
+        });
+    }
+
+    fn open_reading_plan_day(
+        &mut self,
+        date: chrono::NaiveDate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reader = cx.new(|cx| ReaderPanel::new_reading_plan(date, window, cx));
+        let id = PanelId::from(reader.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                panel_handle(reader),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
             area.select_panel(id, window, cx);
         });
     }

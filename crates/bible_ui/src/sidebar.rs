@@ -33,6 +33,7 @@ use crate::services::app_services;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Section {
     Search,
+    ReadingPlan,
     Dictionaries,
     Notes,
     Comments,
@@ -189,6 +190,7 @@ impl Section {
     fn from_settings(value: &str) -> Self {
         match value {
             "search" => Self::Search,
+            "reading_plan" => Self::ReadingPlan,
             "notes" => Self::Notes,
             "comments" => Self::Comments,
             "tags" => Self::Tags,
@@ -201,6 +203,7 @@ impl Section {
     fn as_settings(self) -> &'static str {
         match self {
             Self::Search => "search",
+            Self::ReadingPlan => "reading_plan",
             Self::Dictionaries => "dictionaries",
             Self::Notes => "notes",
             Self::Comments => "comments",
@@ -215,6 +218,7 @@ impl Section {
             cx,
             match self {
                 Self::Search => "Поиск",
+                Self::ReadingPlan => "План чтения",
                 Self::Dictionaries => "Словари",
                 Self::Notes => "Заметки",
                 Self::Comments => "Комментарии",
@@ -228,6 +232,7 @@ impl Section {
     fn icon(self) -> gpui_kit::assets::IconName {
         match self {
             Self::Search => gpui_kit::assets::IconName::Search,
+            Self::ReadingPlan => gpui_kit::assets::IconName::BookOpen,
             Self::Dictionaries => gpui_kit::assets::IconName::BookA,
             Self::Notes => gpui_kit::assets::IconName::NotebookPen,
             Self::Comments => gpui_kit::assets::IconName::MessageSquare,
@@ -245,6 +250,7 @@ pub struct SidebarView {
     content_visible: bool,
     content_width: Pixels,
     search: Entity<SearchPanel>,
+    reading_plan: Entity<crate::reading_plan::ReadingPlanPanel>,
     dictionaries: Entity<DictionaryBrowser>,
     chains: Entity<crate::chains::ChainsPanel>,
     questions: Entity<crate::questions::QuestionsPanel>,
@@ -281,6 +287,7 @@ pub struct SidebarView {
 impl SidebarView {
     pub fn new(search: Entity<SearchPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dictionaries = cx.new(|cx| DictionaryBrowser::new(window, cx));
+        let reading_plan = cx.new(|cx| crate::reading_plan::ReadingPlanPanel::new(window, cx));
         let chains = cx.new(|cx| crate::chains::ChainsPanel::new(window, cx));
         let questions = cx.new(|cx| crate::questions::QuestionsPanel::new(window, cx));
         let notes_tree = cx.new(|cx| TreeState::new(cx));
@@ -455,6 +462,7 @@ impl SidebarView {
             content_visible: settings.sidebar_visible,
             content_width: px(settings.sidebar_content_width.max(120.)),
             search,
+            reading_plan,
             dictionaries,
             chains,
             questions,
@@ -1570,6 +1578,7 @@ impl SidebarView {
     fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.section {
             Section::Search => self.search.clone().into_any_element(),
+            Section::ReadingPlan => self.reading_plan.clone().into_any_element(),
             Section::Dictionaries => self.dictionaries.clone().into_any_element(),
             Section::Notes => self.render_notes(cx),
             Section::Comments => self.render_comments(cx),
@@ -1592,6 +1601,7 @@ impl Render for SidebarView {
         let rail_foreground = cx.theme().sidebar_foreground;
         let menu = [
             Section::Search,
+            Section::ReadingPlan,
             Section::Dictionaries,
             Section::Notes,
             Section::Comments,

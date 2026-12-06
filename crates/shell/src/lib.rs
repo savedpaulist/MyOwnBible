@@ -10,6 +10,7 @@ pub mod layout;
 pub mod navigation;
 pub mod notes;
 pub mod questions;
+pub mod reading_plan;
 pub mod search;
 pub mod services;
 pub mod settings;

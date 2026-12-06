@@ -6,6 +6,7 @@ pub mod chains;
 pub mod db;
 pub mod paths;
 pub mod questions;
+pub mod reading_plan;
 pub mod session;
 pub mod settings;
 pub mod sync_data;

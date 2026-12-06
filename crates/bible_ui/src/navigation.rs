@@ -231,6 +231,12 @@ pub struct OpenNote {
     pub relpath: String,
 }
 
+/// Open one calendar day of the Professor Horner plan in a normal reader tab.
+#[derive(Debug, Clone)]
+pub struct OpenReadingPlanDay {
+    pub date: chrono::NaiveDate,
+}
+
 /// Раздел левой менюшки (этап 15). Зеркалит Section в sidebar.rs;
 /// живёт здесь, чтобы событие шины не тянуло UI-тип панели.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +335,7 @@ impl EventEmitter<TagsChanged> for Navigation {}
 impl EventEmitter<OpenTagPicker> for Navigation {}
 impl EventEmitter<OpenChainPicker> for Navigation {}
 impl EventEmitter<OpenNote> for Navigation {}
+impl EventEmitter<OpenReadingPlanDay> for Navigation {}
 impl EventEmitter<OpenSidebarModule> for Navigation {}
 
 pub struct NavBus(pub Entity<Navigation>);
@@ -354,6 +361,10 @@ pub fn bus(cx: &App) -> Entity<Navigation> {
 
 pub fn request_close_context_dock(cx: &mut App) {
     bus(cx).update(cx, |_, cx| cx.emit(CloseContextDock));
+}
+
+pub fn request_open_reading_plan_day(cx: &mut App, date: chrono::NaiveDate) {
+    bus(cx).update(cx, |_, cx| cx.emit(OpenReadingPlanDay { date }));
 }
 
 pub fn request_open_mobile_settings(cx: &mut App) {

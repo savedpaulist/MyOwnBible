@@ -61,6 +61,11 @@ pub fn session_file() -> PathBuf {
     data_dir().join("session.json")
 }
 
+/// Local reading-plan configuration and completion history.
+pub fn reading_plan_file() -> PathBuf {
+    data_dir().join("reading-plan.json")
+}
+
 /// Базовый путь для FTS5-индексов. Файлы модулей лежат рядом в index.modules.
 pub fn index_db_file() -> PathBuf {
     data_dir().join("index.db")
