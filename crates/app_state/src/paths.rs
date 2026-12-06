@@ -46,12 +46,6 @@ pub fn mobile_layout_file() -> PathBuf {
     data_dir().join("layout-mobile.json")
 }
 
-/// Device-independent center tabs. Dock placement and dimensions remain in
-/// the platform-specific layout files; this document is safe to sync.
-pub fn workspace_tabs_file() -> PathBuf {
-    data_dir().join("workspace-tabs.json")
-}
-
 /// Собственная БД состояния (этапы 2+).
 pub fn state_db_file() -> PathBuf {
     data_dir().join("app_state.db")

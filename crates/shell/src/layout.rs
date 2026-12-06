@@ -21,14 +21,6 @@ pub fn write_mobile_layout(json: &str) -> Result<()> {
     write(app_state::paths::mobile_layout_file(), json)
 }
 
-pub fn read_workspace_tabs() -> Option<String> {
-    std::fs::read_to_string(app_state::paths::workspace_tabs_file()).ok()
-}
-
-pub fn write_workspace_tabs(json: &str) -> Result<()> {
-    write(app_state::paths::workspace_tabs_file(), json)
-}
-
 fn write(path: std::path::PathBuf, json: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

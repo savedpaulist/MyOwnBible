@@ -13,6 +13,39 @@ use mybible::{CommentarySearchRow, DictionarySearchRow};
 
 use crate::services::AppServices;
 
+/// Query interpretation shared by the main search panel and every embedded
+/// Bible verse picker. Keeping the formatter here prevents dialogs from
+/// drifting into subtly different FTS syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Exact,
+    Partial,
+    Similar,
+}
+
+impl SearchMode {
+    pub fn query(self, input: &str) -> String {
+        let input = input.trim();
+        match self {
+            Self::Exact => format!("\"{}\"", input.replace('"', "\"\"")),
+            Self::Partial | Self::Similar => {
+                let separator = if self == Self::Similar { " OR " } else { " " };
+                input
+                    .split_whitespace()
+                    .map(|word| {
+                        word.trim_matches(|ch: char| {
+                            !ch.is_alphanumeric() && ch != '_' && ch != '-'
+                        })
+                    })
+                    .filter(|word| !word.is_empty())
+                    .map(|word| format!("{}*", word.trim_end_matches('*')))
+                    .collect::<Vec<_>>()
+                    .join(separator)
+            }
+        }
+    }
+}
+
 /// Одна находка для панели поиска.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
@@ -100,6 +133,16 @@ pub fn search_translations(
         .map(|meta| meta.id)
         .collect::<std::collections::HashSet<_>>();
     search_sources(services, input, corpus, |id| translations.contains(id))
+}
+
+/// Default Bible text search used by verse/location pickers. This is the
+/// same partial-word mode selected by default in the main left search panel.
+pub fn search_translations_partial(
+    services: &AppServices,
+    input: &str,
+    corpus: Corpus,
+) -> Result<SearchResultsViewModel> {
+    search_translations(services, &SearchMode::Partial.query(input), corpus)
 }
 
 pub fn search_sources(

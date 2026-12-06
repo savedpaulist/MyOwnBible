@@ -238,6 +238,16 @@ impl ContextPanel {
                     cx.notify();
                 },
             ),
+            // All three add routes (single-verse menu, selected range and
+            // this panel) emit the same event after writing the same store.
+            // Refresh here so "Мои параллельные места" never looks like a
+            // separate database merely because another surface made the edit.
+            cx.subscribe(
+                &navigation::bus(cx),
+                |this, _, _: &navigation::AnnotationsChanged, cx| {
+                    this.refresh_user_cross_refs(cx);
+                },
+            ),
             // Правка цепочек — перечитать полосу попаданий.
             cx.subscribe_in(
                 &navigation::bus(cx),
@@ -1022,20 +1032,9 @@ impl ContextPanel {
             .xsmall()
             .label(crate::i18n::tr(cx, "+ Добавить параллельное место"))
             .on_click(cx.listener(move |_, _, window, cx| {
-                let owner = cx.weak_entity();
-                crate::verse_picker::open(
-                    "Добавить параллельное место",
+                crate::verse_picker::open_for_personal_cross_ref(
+                    source,
                     Some(module.clone()),
-                    move |picked, _, cx| {
-                        shell::verse_context::add_user_cross_ref(
-                            app_services(cx),
-                            source,
-                            picked.reference,
-                        )?;
-                        let _ = owner.update(cx, |this, cx| this.refresh_user_cross_refs(cx));
-                        navigation::notify_annotations_changed(cx);
-                        Ok(())
-                    },
                     window,
                     cx,
                 );

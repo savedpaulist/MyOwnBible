@@ -26,6 +26,7 @@ use bible_domain::search::Corpus;
 
 use crate::navigation::{self, OpenBook};
 use crate::services::app_services_arc;
+use shell::search::SearchMode;
 
 #[derive(Clone, Copy)]
 enum ResultKind {
@@ -34,14 +35,11 @@ enum ResultKind {
     Commentary,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SearchMode {
-    Exact,
-    Partial,
-    Similar,
+trait SearchModeLabel {
+    fn label(self, cx: &App) -> SharedString;
 }
 
-impl SearchMode {
+impl SearchModeLabel for SearchMode {
     fn label(self, cx: &App) -> SharedString {
         crate::i18n::tr(
             cx,
@@ -51,27 +49,6 @@ impl SearchMode {
                 Self::Similar => "Похожее",
             },
         )
-    }
-
-    fn query(self, input: &str) -> String {
-        let input = input.trim();
-        match self {
-            Self::Exact => format!("\"{}\"", input.replace('"', "\"\"")),
-            Self::Partial | Self::Similar => {
-                let separator = if self == Self::Similar { " OR " } else { " " };
-                input
-                    .split_whitespace()
-                    .map(|word| {
-                        word.trim_matches(|ch: char| {
-                            !ch.is_alphanumeric() && ch != '_' && ch != '-'
-                        })
-                    })
-                    .filter(|word| !word.is_empty())
-                    .map(|word| format!("{}*", word.trim_end_matches('*')))
-                    .collect::<Vec<_>>()
-                    .join(separator)
-            }
-        }
     }
 }
 
@@ -1360,7 +1337,7 @@ impl Render for SearchPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::SearchMode;
+    use shell::search::SearchMode;
 
     #[test]
     fn search_modes_build_stable_fts_queries() {
@@ -1369,6 +1346,7 @@ mod tests {
             "\"благодать и истина\""
         );
         assert_eq!(SearchMode::Partial.query("благо мир"), "благо* мир*");
+        assert_eq!(SearchMode::Partial.query("хром слеп"), "хром* слеп*");
         assert_eq!(SearchMode::Similar.query("благо мир"), "благо* OR мир*");
         assert_eq!(SearchMode::Partial.query("\"благо\""), "благо*");
     }

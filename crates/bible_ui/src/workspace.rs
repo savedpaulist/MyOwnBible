@@ -5,14 +5,13 @@
 //! чтение при создании окна. При несовпадении версии раскладки —
 //! мягкий сброс к дефолтной.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::dock::{
-    DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin, PanelId, PanelInfo,
-    PanelState, panel_handle,
+    DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin, PanelId, panel_handle,
 };
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, TitleBar};
 use gpui_kit::component::{
@@ -54,84 +53,6 @@ fn context_dock_placement() -> DockPlacement {
     } else {
         DockPlacement::Right
     }
-}
-
-/// A synchronized workspace is a set of useful tabs, not an instruction to
-/// replace this device's layout.  Keep the local split tree and active index,
-/// then append only tabs that are absent locally.
-fn merge_center_tabs(local: &mut PanelState, remote: &PanelState) {
-    let mut local_leaves = Vec::new();
-    collect_leaf_panels(local, &mut local_leaves);
-    let mut identities: HashSet<String> = local_leaves.into_iter().map(panel_identity).collect();
-
-    let mut additions = Vec::new();
-    let mut remote_leaves = Vec::new();
-    collect_leaf_panels(remote, &mut remote_leaves);
-    for panel in remote_leaves {
-        if identities.insert(panel_identity(panel)) {
-            additions.push(panel.clone());
-        }
-    }
-    if additions.is_empty() {
-        return;
-    }
-    if !append_to_first_tab_group(local, &mut additions) {
-        // A valid DockArea always has a TabPanel. This fallback preserves
-        // synchronized tabs if a damaged or future layout has none.
-        *local = remote.clone();
-    }
-}
-
-fn collect_leaf_panels<'a>(panel: &'a PanelState, leaves: &mut Vec<&'a PanelState>) {
-    if matches!(panel.panel_name.as_str(), "StackPanel" | "TabPanel") {
-        for child in &panel.children {
-            collect_leaf_panels(child, leaves);
-        }
-    } else {
-        leaves.push(panel);
-    }
-}
-
-fn append_to_first_tab_group(panel: &mut PanelState, additions: &mut Vec<PanelState>) -> bool {
-    if panel.panel_name == "TabPanel" {
-        panel.children.append(additions);
-        return true;
-    }
-    panel
-        .children
-        .iter_mut()
-        .any(|child| append_to_first_tab_group(child, additions))
-}
-
-fn panel_identity(panel: &PanelState) -> String {
-    let payload = match &panel.info {
-        PanelInfo::Panel(payload) => payload,
-        _ => return panel.panel_name.clone(),
-    };
-    let field = |name: &str| payload.get(name).cloned().unwrap_or_default();
-    let identity = match panel.panel_name.as_str() {
-        // A reader tab keeps its identity while the user moves through the
-        // same book; the local device's current position wins.
-        "reader" => match payload.get("sync_id").and_then(serde_json::Value::as_str) {
-            Some(id) if !id.is_empty() => serde_json::json!([id]),
-            _ => serde_json::json!([field("module"), field("book")]),
-        },
-        "note" => serde_json::json!([field("relpath")]),
-        "article" => serde_json::json!([
-            field("kind"),
-            field("module"),
-            field("topic"),
-            field("book"),
-            field("chapter"),
-            field("verse_range")
-        ]),
-        _ => payload.clone(),
-    };
-    format!(
-        "{}:{}",
-        panel.panel_name,
-        serde_json::to_string(&identity).unwrap_or_default()
-    )
 }
 
 pub struct WorkspaceView {
@@ -257,25 +178,6 @@ impl WorkspaceView {
             &crate::navigation::bus(cx),
             window,
             |_, _, _: &crate::navigation::SettingsChanged, _, cx| cx.notify(),
-        )
-        .detach();
-
-        // Google Drive carries only the portable center tabs, never device-
-        // specific dock sizes. Apply a changed remote snapshot after the sync
-        // event has fully finished, avoiding nested DockArea updates.
-        cx.subscribe_in(
-            &crate::navigation::bus(cx),
-            window,
-            |_, _, _: &crate::navigation::UserDataSynced, window, cx| {
-                let workspace = cx.weak_entity();
-                window.defer(cx, move |window, cx| {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        if let Err(error) = workspace.apply_synced_workspace(window, cx) {
-                            log::error!("failed to apply synchronized tabs: {error:#}");
-                        }
-                    });
-                });
-            },
         )
         .detach();
 
@@ -673,10 +575,12 @@ impl WorkspaceView {
             .clone()
             .filter(|state| state.version == Some(DOCK_VERSION))
             .unwrap_or(default);
-        // A v7 desktop layout and a v9 mobile layout have different dock
-        // geometry but compatible panel payloads. Preserve their center tabs
-        // during migration even before the portable file exists.
-        if shell::layout::read_workspace_tabs().is_none()
+        // Preserve the local center tabs when this device migrates between
+        // compatible layout schema versions. Tabs are deliberately never
+        // read from or written to synchronization storage.
+        if parsed_local
+            .as_ref()
+            .is_some_and(|state| state.version != Some(DOCK_VERSION))
             && let Some(legacy) = parsed_local
         {
             let center = serde_json::to_value(legacy)?
@@ -688,10 +592,8 @@ impl WorkspaceView {
             value["version"] = serde_json::json!(DOCK_VERSION);
             base = serde_json::from_value(value)?;
         }
-        let state = Self::state_with_portable_center(&base)?;
-        let persisted_state = state.clone();
         dock_area.update(cx, |area, cx| {
-            area.load(state, window, cx)?;
+            area.load(base, window, cx)?;
             for placement in [
                 DockPlacement::Left,
                 DockPlacement::Bottom,
@@ -701,57 +603,6 @@ impl WorkspaceView {
             }
             Ok::<(), anyhow::Error>(())
         })?;
-        // Persist the union immediately. This makes synchronization an
-        // exchange: the next upload contains tabs from both devices.
-        Self::save_state(&persisted_state)?;
-        Ok(())
-    }
-
-    fn state_with_portable_center(base: &DockAreaState) -> anyhow::Result<DockAreaState> {
-        let Some(portable) = shell::layout::read_workspace_tabs() else {
-            return Ok(base.clone());
-        };
-        let portable: serde_json::Value = serde_json::from_str(&portable)?;
-        if portable.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
-            anyhow::bail!("unsupported workspace tabs version");
-        }
-        let center = portable
-            .get("center")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("workspace tabs have no center"))?;
-        let remote_center: PanelState = serde_json::from_value(center)?;
-        let mut state = base.clone();
-        state.version = Some(DOCK_VERSION);
-        merge_center_tabs(&mut state.center, &remote_center);
-        Ok(state)
-    }
-
-    fn apply_synced_workspace(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let current = self.dock_area.read(cx).dump(cx);
-        let next = Self::state_with_portable_center(&current)?;
-        if next == current {
-            return Ok(());
-        }
-        self.dock_area.update(cx, |area, cx| {
-            area.load(next.clone(), window, cx)?;
-            for placement in [
-                DockPlacement::Left,
-                DockPlacement::Bottom,
-                DockPlacement::Right,
-            ] {
-                area.set_dock_collapsible(placement, true, window, cx);
-            }
-            Ok::<(), anyhow::Error>(())
-        })?;
-        // Save the merged set, rather than leaving the just-downloaded
-        // remote-only set in workspace-tabs.json.
-        Self::save_state(&next)?;
-        self.last_layout = Some(next);
-        cx.notify();
         Ok(())
     }
 
@@ -787,13 +638,6 @@ impl WorkspaceView {
         } else {
             shell::layout::write_layout(&json)?;
         }
-        let value = serde_json::to_value(state)?;
-        let center = value
-            .get("center")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("layout has no center"))?;
-        let portable = serde_json::json!({ "v": 1, "center": center });
-        shell::layout::write_workspace_tabs(&serde_json::to_string_pretty(&portable)?)?;
         Ok(())
     }
 
@@ -1516,77 +1360,5 @@ impl Render for WorkspaceView {
                     .child(div().h(px(32.)).flex_shrink_0().bg(cx.theme().background))
                     .child(div().flex_1().min_h_0().child(settings))
             }))
-    }
-}
-
-#[cfg(test)]
-mod workspace_merge_tests {
-    use gpui_kit::component::dock::{PanelInfo, PanelState};
-
-    use super::merge_center_tabs;
-
-    fn leaf(name: &str, payload: serde_json::Value) -> PanelState {
-        let mut panel = PanelState::new(name);
-        panel.info = PanelInfo::panel(payload);
-        panel
-    }
-
-    fn tabs(active_index: usize, children: Vec<PanelState>) -> PanelState {
-        PanelState {
-            panel_name: "TabPanel".into(),
-            children,
-            info: PanelInfo::tabs(active_index),
-        }
-    }
-
-    #[test]
-    fn synchronized_tabs_are_merged_without_changing_local_active_tab() {
-        let local_reader = leaf(
-            "reader",
-            serde_json::json!({"module":"RST", "book":10, "chapter":3, "verse":16}),
-        );
-        let local_note = leaf("note", serde_json::json!({"relpath":"local.md"}));
-        let mut local = tabs(1, vec![local_reader, local_note]);
-
-        let moved_same_reader = leaf(
-            "reader",
-            serde_json::json!({"module":"RST", "book":10, "chapter":4, "verse":1}),
-        );
-        let remote_note = leaf("note", serde_json::json!({"relpath":"remote.md"}));
-        let remote = tabs(0, vec![moved_same_reader, remote_note]);
-
-        merge_center_tabs(&mut local, &remote);
-
-        assert_eq!(local.children.len(), 3);
-        assert_eq!(local.info.active_index(), Some(1));
-        assert_eq!(
-            local.children[0].info,
-            PanelInfo::panel(serde_json::json!({
-                "module":"RST", "book":10, "chapter":3, "verse":16
-            }))
-        );
-        assert_eq!(local.children[2].panel_name, "note");
-    }
-
-    #[test]
-    fn different_reader_books_remain_distinct_tabs() {
-        let mut local = tabs(
-            0,
-            vec![leaf(
-                "reader",
-                serde_json::json!({"module":"RST", "book":10}),
-            )],
-        );
-        let remote = tabs(
-            0,
-            vec![leaf(
-                "reader",
-                serde_json::json!({"module":"RST", "book":20}),
-            )],
-        );
-
-        merge_center_tabs(&mut local, &remote);
-
-        assert_eq!(local.children.len(), 2);
     }
 }

@@ -14,3 +14,6 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 sys-locale = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

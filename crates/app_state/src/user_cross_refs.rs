@@ -120,3 +120,33 @@ fn coordinates(source: VerseRef, target: VerseRef) -> (i64, i64, i64, i64, i64, 
         i64::from(target.end_verse.unwrap_or(0)),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_and_range_sources_are_read_from_the_same_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = UserCrossRefs::open(&directory.path().join("refs.sqlite3")).unwrap();
+        let target = VerseRef::single(BookNumber(500), 3, 16);
+        let single = VerseRef::single(BookNumber(10), 1, 1);
+        let range = VerseRef {
+            book: BookNumber(20),
+            chapter: 2,
+            verse: 4,
+            end_verse: Some(6),
+        };
+
+        store.add(single, target).unwrap();
+        store.add(range, target).unwrap();
+
+        assert_eq!(store.for_verse(single).unwrap(), vec![target]);
+        assert_eq!(
+            store
+                .for_verse(VerseRef::single(BookNumber(20), 2, 5))
+                .unwrap(),
+            vec![target]
+        );
+    }
+}

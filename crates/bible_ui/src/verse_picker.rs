@@ -357,7 +357,11 @@ impl VersePicker {
                 let (search_services, query) = (services.clone(), query.clone());
                 let result = executor
                     .spawn(async move {
-                        shell::search::search_translations(&search_services, &query, Corpus::All)
+                        shell::search::search_translations_partial(
+                            &search_services,
+                            &query,
+                            Corpus::All,
+                        )
                     })
                     .await;
                 let pending = result

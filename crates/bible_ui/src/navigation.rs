@@ -152,7 +152,7 @@ pub struct OpenMobileUsage(pub shell::WordDescription);
 pub struct CloseMobileUsage;
 
 /// Пользовательские аннотации изменились (выделение/подчёркивание/цвет,
-/// комментарий к стиху). Чтение и панель «Контекст» перечитывают данные
+/// комментарий или личное параллельное место). Чтение и панель «Контекст» перечитывают данные
 /// (architecture.md §5.3: add_annotation/remove_annotation).
 #[derive(Debug, Clone, Copy)]
 pub struct AnnotationsChanged;
