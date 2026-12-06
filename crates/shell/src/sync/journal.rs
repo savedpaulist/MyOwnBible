@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{Result, ensure};
 use app_state::sync_data::{Key, Record, Records};
@@ -97,6 +97,18 @@ impl History {
             return Some(first_value.cloned());
         }
 
+        // Workspace tabs are intentionally set-like. Concurrent changes on
+        // two devices must exchange tabs rather than become a conflict where
+        // the user has to choose one device and lose the other one's tabs.
+        let key = &self.revisions.get(first)?.key;
+        if key.kind == app_state::sync_data::Kind::Workspace && key.id == "tabs" {
+            let values = heads
+                .iter()
+                .map(|id| self.value(*id))
+                .collect::<Option<Vec<_>>>()?;
+            return merge_workspace_tabs(values).map(Some);
+        }
+
         let mut common = self.ancestors(*first);
         for id in rest {
             let ancestors = self.ancestors(*id);
@@ -134,6 +146,108 @@ impl History {
         }
         Some(Some(Value::Object(result)))
     }
+}
+
+fn merge_workspace_tabs(values: Vec<&Value>) -> Option<Value> {
+    let (first, rest) = values.split_first()?;
+    if first.get("v")?.as_u64()? != 1 {
+        return None;
+    }
+    let mut result = (*first).clone();
+    let center = result.get_mut("center")?;
+    let mut local = Vec::new();
+    collect_workspace_leaves(center, &mut local);
+    let mut identities: HashSet<String> = local.into_iter().map(workspace_panel_identity).collect();
+
+    for workspace in rest {
+        if workspace.get("v")?.as_u64()? != 1 {
+            return None;
+        }
+        let mut remote = Vec::new();
+        collect_workspace_leaves(workspace.get("center")?, &mut remote);
+        let mut additions = remote
+            .into_iter()
+            .filter_map(|panel| {
+                identities
+                    .insert(workspace_panel_identity(panel))
+                    .then(|| panel.clone())
+            })
+            .collect::<Vec<_>>();
+        if !additions.is_empty() && !append_workspace_tabs(center, &mut additions) {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn collect_workspace_leaves<'a>(panel: &'a Value, leaves: &mut Vec<&'a Value>) {
+    let name = panel
+        .get("panel_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if matches!(name, "StackPanel" | "TabPanel") {
+        if let Some(children) = panel.get("children").and_then(Value::as_array) {
+            for child in children {
+                collect_workspace_leaves(child, leaves);
+            }
+        }
+    } else {
+        leaves.push(panel);
+    }
+}
+
+fn append_workspace_tabs(panel: &mut Value, additions: &mut Vec<Value>) -> bool {
+    let name = panel
+        .get("panel_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if name == "TabPanel" {
+        let Some(children) = panel.get_mut("children").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        children.append(additions);
+        return true;
+    }
+    panel
+        .get_mut("children")
+        .and_then(Value::as_array_mut)
+        .is_some_and(|children| {
+            children
+                .iter_mut()
+                .any(|child| append_workspace_tabs(child, additions))
+        })
+}
+
+fn workspace_panel_identity(panel: &Value) -> String {
+    let name = panel
+        .get("panel_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let payload = panel
+        .get("info")
+        .and_then(|info| info.get("panel"))
+        .unwrap_or(&Value::Null);
+    let field = |key: &str| payload.get(key).cloned().unwrap_or_default();
+    let identity = match name {
+        "reader" => match payload.get("sync_id").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() => serde_json::json!([id]),
+            _ => serde_json::json!([field("module"), field("book")]),
+        },
+        "note" => serde_json::json!([field("relpath")]),
+        "article" => serde_json::json!([
+            field("kind"),
+            field("module"),
+            field("topic"),
+            field("book"),
+            field("chapter"),
+            field("verse_range")
+        ]),
+        _ => payload.clone(),
+    };
+    format!(
+        "{name}:{}",
+        serde_json::to_string(&identity).unwrap_or_default()
+    )
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -234,4 +348,79 @@ pub fn records(values: Records) -> Vec<Record> {
         .into_iter()
         .map(|(key, value)| Record { key, value })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use app_state::sync_data::{Key, Kind};
+
+    use super::*;
+
+    fn workspace(tab: Value) -> Value {
+        serde_json::json!({
+            "v": 1,
+            "center": {
+                "panel_name": "StackPanel",
+                "children": [{
+                    "panel_name": "TabPanel",
+                    "children": [tab],
+                    "info": {"tabs": {"active_index": 0}}
+                }],
+                "info": {"stack": {"sizes": [400.0], "axis": 0}}
+            }
+        })
+    }
+
+    fn reader(book: i64, chapter: u16) -> Value {
+        serde_json::json!({
+            "panel_name": "reader",
+            "children": [],
+            "info": {"panel": {
+                "v": 1, "module": "RST", "book": book,
+                "chapter": chapter, "verse": 1
+            }}
+        })
+    }
+
+    #[test]
+    fn concurrent_workspace_revisions_exchange_tabs() {
+        let key = Key {
+            kind: Kind::Workspace,
+            id: "tabs".into(),
+        };
+        let base = Revision::new(key.clone(), Vec::new(), Some(workspace(reader(10, 1))));
+        let left = Revision::new(key.clone(), vec![base.id], Some(workspace(reader(20, 1))));
+        let right = Revision::new(key, vec![base.id], Some(workspace(reader(30, 1))));
+        let heads = vec![left.id, right.id];
+        let mut history = History::default();
+        history.insert(base).unwrap();
+        history.insert(left).unwrap();
+        history.insert(right).unwrap();
+
+        let merged = history.merge(&heads).unwrap().unwrap();
+        let tabs = merged
+            .pointer("/center/children/0/children")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].pointer("/info/panel/book"), Some(&Value::from(20)));
+        assert_eq!(tabs[1].pointer("/info/panel/book"), Some(&Value::from(30)));
+    }
+
+    #[test]
+    fn same_reader_book_is_not_duplicated_when_position_differs() {
+        let left = workspace(reader(10, 1));
+        let right = workspace(reader(10, 8));
+
+        let merged = merge_workspace_tabs(vec![&left, &right]).unwrap();
+        let tabs = merged
+            .pointer("/center/children/0/children")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(
+            tabs[0].pointer("/info/panel/chapter"),
+            Some(&Value::from(1))
+        );
+    }
 }

@@ -369,6 +369,10 @@ static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 pub struct ReaderTabPayload {
     /// Версия схемы payload — мягкое чтение старых записей.
     pub v: u32,
+    /// Stable cross-device identity. Older layouts have no value and fall
+    /// back to content identity during their first merge.
+    #[serde(default)]
+    pub sync_id: String,
     /// ModuleId (stem файла). Пустая строка — вкладка без открытой книги.
     pub module: String,
     pub book: i64,
@@ -383,6 +387,9 @@ pub struct ReaderPanel {
     focus_handle: FocusHandle,
     /// Идентификатор вкладки (per-вкладка история, адресные события).
     tab_id: u64,
+    /// Persisted identity used to merge this tab across devices without
+    /// confusing two intentionally separate tabs opened on the same book.
+    sync_id: String,
     /// Вкладка сейчас отображается в своей группе (set_active от дока).
     /// Публикуют место и пишут current_location ТОЛЬКО активные вкладки.
     active: bool,
@@ -509,6 +516,9 @@ impl ReaderPanel {
         payload: ReaderTabPayload,
     ) -> Self {
         let mut this = Self::build(None, window, cx);
+        if !payload.sync_id.is_empty() {
+            this.sync_id = payload.sync_id.clone();
+        }
         if let Some(history) = payload.history {
             navigation::history_register_stack(cx, this.tab_id, history);
         }
@@ -759,6 +769,7 @@ impl ReaderPanel {
         let this = Self {
             focus_handle: cx.focus_handle(),
             tab_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
+            sync_id: uuid::Uuid::now_v7().to_string(),
             active: false,
             module_select,
             translation_options: translations,
@@ -4052,6 +4063,7 @@ impl BasePanel for ReaderPanel {
     fn dump(&self, cx: &App) -> PanelState {
         let payload = ReaderTabPayload {
             v: 1,
+            sync_id: self.sync_id.clone(),
             module: self
                 .module
                 .as_ref()

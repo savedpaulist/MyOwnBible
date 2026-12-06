@@ -294,13 +294,16 @@ fn sized_tabs(
         .map(|(visible_index, (index, panel))| {
             let id = panel.panel_id(cx);
             let title = panel_title(panel, window, cx);
+            let width = if crate::mobile::is_mobile_layout() {
+                crate::design::MOBILE_TAB_WIDTH
+            } else {
+                crate::design::DESKTOP_TAB_WIDTH
+            };
             Tab::new()
-                .max_w(px(if crate::mobile::is_mobile_layout() {
-                    180.
-                } else {
-                    280.
-                }))
-                .min_w_0()
+                .w(px(width))
+                .min_w(px(width))
+                .max_w(px(width))
+                .flex_shrink_0()
                 .overflow_hidden()
                 .child(
                     div()
