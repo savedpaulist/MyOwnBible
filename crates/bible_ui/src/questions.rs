@@ -58,6 +58,16 @@ impl QuestionsPanel {
                 cx.notify();
             },
         );
+        let changed_subscription = cx.subscribe(
+            &crate::navigation::bus(cx),
+            |this, _, _: &crate::navigation::QuestionsChanged, cx| {
+                match shell::questions::list(app_services(cx)) {
+                    Ok(questions) => this.questions = questions,
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            },
+        );
         let question = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, usize::MAX)
@@ -102,6 +112,7 @@ impl QuestionsPanel {
             autosave: None,
             _subscriptions: vec![
                 sync_subscription,
+                changed_subscription,
                 question_subscription,
                 answer_subscription,
             ],
@@ -217,6 +228,7 @@ impl QuestionsPanel {
             draft.answered_at = saved.answered_at;
         }
         self.questions = shell::questions::list(app_services(cx))?;
+        crate::navigation::notify_questions_changed(cx);
         self.error = None;
         cx.notify();
         Ok(())
@@ -393,6 +405,9 @@ impl QuestionsPanel {
                                                             this.draft = None;
                                                         }
                                                         this.error = None;
+                                                        crate::navigation::notify_questions_changed(
+                                                            cx,
+                                                        );
                                                     }
                                                     Err(error) => {
                                                         this.error = Some(error.to_string());

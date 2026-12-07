@@ -24,6 +24,18 @@ pub fn list(services: &AppServices) -> Result<Vec<QuestionSummary>> {
     database(services)?.questions()
 }
 
+pub fn marks(
+    services: &AppServices,
+    book: bible_domain::ids::BookNumber,
+) -> std::collections::BTreeSet<(u16, u16)> {
+    database(services)
+        .and_then(|database| database.question_marks(book))
+        .unwrap_or_else(|error| {
+            log::warn!("question marks for book {} failed: {error:#}", book.0);
+            Default::default()
+        })
+}
+
 pub fn get(services: &AppServices, id: &str) -> Result<Option<Question>> {
     database(services)?.question(id)
 }

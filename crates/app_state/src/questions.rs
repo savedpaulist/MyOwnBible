@@ -26,6 +26,22 @@ pub struct QuestionVerse {
 }
 
 impl StateDb {
+    pub fn question_marks(
+        &self,
+        book: BookNumber,
+    ) -> Result<std::collections::BTreeSet<(u16, u16)>> {
+        self.with(|conn| {
+            let rows: Vec<(i64, i64)> = conn.select_bound(
+                "SELECT DISTINCT chapter, verse FROM study_question_verses
+                 WHERE book = ? ORDER BY chapter, verse",
+            )?(book.0)?;
+            Ok(rows
+                .into_iter()
+                .map(|(chapter, verse)| (chapter as u16, verse as u16))
+                .collect())
+        })
+    }
+
     pub fn questions(&self) -> Result<Vec<QuestionSummary>> {
         self.with(|conn| {
             let rows: Vec<(String, String, String, Option<String>)> = conn.select(
@@ -174,7 +190,14 @@ mod tests {
         )
         .unwrap();
 
+        assert!(
+            db.question_marks(BookNumber(500))
+                .unwrap()
+                .contains(&(3, 16))
+        );
+
         assert!(db.delete_question("q1").unwrap());
+        assert!(db.question_marks(BookNumber(500)).unwrap().is_empty());
         assert!(db.question("q1").unwrap().is_none());
         assert!(!db.delete_question("q1").unwrap());
     }

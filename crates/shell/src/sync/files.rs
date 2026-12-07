@@ -127,6 +127,96 @@ fn note_records(root: &Path) -> Result<Records> {
     Ok(result)
 }
 
+fn reading_plan_records() -> Result<Records> {
+    let path = app_state::paths::reading_plan_file();
+    let Some(plan) = read_json::<app_state::reading_plan::ReadingPlan>(&path)? else {
+        return Ok(Records::new());
+    };
+    let mut records = Records::new();
+    let mut settings = plan.clone();
+    settings.completed.clear();
+    records.insert(
+        Key {
+            kind: Kind::ReadingPlan,
+            id: "settings".to_string(),
+        },
+        serde_json::to_value(settings)?,
+    );
+    for (date, day) in plan.completed {
+        records.insert(
+            Key {
+                kind: Kind::ReadingPlan,
+                id: format!("day:{date}"),
+            },
+            serde_json::to_value(day)?,
+        );
+    }
+    Ok(records)
+}
+
+fn replace_reading_plan(
+    key: &Key,
+    expected: Option<&Value>,
+    target: Option<&Value>,
+) -> Result<bool> {
+    ensure!(
+        key.id == "settings" || key.id.starts_with("day:"),
+        "Неизвестная запись плана чтения"
+    );
+    let _guard = app_state::reading_plan::WRITE.lock();
+    let path = app_state::paths::reading_plan_file();
+    let existing = read_json::<app_state::reading_plan::ReadingPlan>(&path)?;
+    let current = if key.id == "settings" {
+        existing.as_ref().map(|plan| {
+            let mut settings = plan.clone();
+            settings.completed.clear();
+            serde_json::to_value(settings).expect("reading plan is serializable")
+        })
+    } else {
+        let date = key.id.trim_start_matches("day:");
+        existing
+            .as_ref()
+            .and_then(|plan| plan.completed.get(date))
+            .map(|day| serde_json::to_value(day).expect("reading plan day is serializable"))
+    };
+    if current.as_ref() == target {
+        return Ok(true);
+    }
+    if current.as_ref() != expected {
+        return Ok(false);
+    }
+    if key.id == "settings" && target.is_none() {
+        match fs::remove_file(&path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut plan = existing.unwrap_or_else(|| {
+        app_state::reading_plan::ReadingPlan::professor_horner(
+            crate::reading_plan::today().to_string(),
+        )
+    });
+    if key.id == "settings" {
+        let mut settings: app_state::reading_plan::ReadingPlan =
+            serde_json::from_value(target.cloned().context("Нет настроек плана чтения")?)?;
+        settings.validate()?;
+        settings.completed = std::mem::take(&mut plan.completed);
+        plan = settings;
+    } else {
+        let date = key.id.trim_start_matches("day:");
+        if let Some(target) = target {
+            let day: app_state::reading_plan::CompletedReadingDay =
+                serde_json::from_value(target.clone())?;
+            plan.completed.insert(date.to_string(), day);
+        } else {
+            plan.completed.remove(date);
+        }
+    }
+    app_state::reading_plan::save_at_locked(&path, &plan)?;
+    Ok(true)
+}
+
 // Serialize app writes against sync's compare-and-replace. Files edited by
 // other programs are checked again immediately before being replaced.
 pub(crate) static NOTE_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -178,6 +268,7 @@ impl SyncService {
                 .context("Хранилище параллельных мест недоступно")?
                 .sync_records()?,
         );
+        records.extend(reading_plan_records()?);
         if let Some(root) = root {
             records.extend(note_records(root)?);
         }
@@ -202,6 +293,7 @@ impl SyncService {
                 // captured by current builds.
                 Ok(true)
             }
+            Kind::ReadingPlan => replace_reading_plan(key, expected, target),
             Kind::Note => replace_note(
                 root.context("Выберите папку для заметок")?,
                 &key.id,
@@ -322,5 +414,83 @@ impl SyncService {
         }
         self.save_journal(&journal)?;
         self.materialize(&mut journal, root.as_deref()).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod reading_plan_tests {
+    use super::*;
+    use app_state::reading_plan::{CompletedReadingDay, PlannedChapter, ReadingPlan};
+
+    struct DataDirGuard;
+
+    impl Drop for DataDirGuard {
+        fn drop(&mut self) {
+            app_state::paths::set_data_dir_override(None);
+        }
+    }
+
+    #[test]
+    fn plan_settings_and_completed_days_are_independent_sync_records() {
+        let directory = tempfile::tempdir().unwrap();
+        app_state::paths::set_data_dir_override(Some(directory.path().to_path_buf()));
+        let _guard = DataDirGuard;
+        let mut plan = ReadingPlan::professor_horner("2026-12-01");
+        plan.module = Some("RST".to_string());
+        plan.completed.insert(
+            "2026-12-02".to_string(),
+            CompletedReadingDay {
+                readings: vec![PlannedChapter {
+                    section_id: "torah".to_string(),
+                    section_name: "Тора".to_string(),
+                    book: 10,
+                    chapter: 2,
+                }],
+            },
+        );
+        app_state::reading_plan::save(&plan).unwrap();
+
+        let records = reading_plan_records().unwrap();
+        let settings_key = Key {
+            kind: Kind::ReadingPlan,
+            id: "settings".to_string(),
+        };
+        let day_key = Key {
+            kind: Kind::ReadingPlan,
+            id: "day:2026-12-02".to_string(),
+        };
+        assert!(records.contains_key(&settings_key));
+        assert!(records.contains_key(&day_key));
+        assert!(
+            records[&settings_key]["completed"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+
+        let new_day = CompletedReadingDay {
+            readings: vec![PlannedChapter {
+                section_id: "torah".to_string(),
+                section_name: "Тора".to_string(),
+                book: 10,
+                chapter: 3,
+            }],
+        };
+        let new_day_key = Key {
+            kind: Kind::ReadingPlan,
+            id: "day:2026-12-03".to_string(),
+        };
+        assert!(
+            replace_reading_plan(
+                &new_day_key,
+                None,
+                Some(&serde_json::to_value(new_day).unwrap())
+            )
+            .unwrap()
+        );
+        let merged =
+            app_state::reading_plan::load_at(&app_state::paths::reading_plan_file()).unwrap();
+        assert!(merged.completed.contains_key("2026-12-02"));
+        assert!(merged.completed.contains_key("2026-12-03"));
     }
 }

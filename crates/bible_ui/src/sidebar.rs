@@ -263,6 +263,7 @@ pub struct SidebarView {
     new_note_input: Entity<InputState>,
     new_folder_input: Entity<InputState>,
     new_tag_input: Entity<InputState>,
+    tag_search_input: Entity<InputState>,
     commentary_module: Option<ModuleId>,
     commentary_rows: Arc<Vec<SidebarCommentaryRow>>,
     commentary_tree: Entity<TreeState>,
@@ -310,6 +311,9 @@ impl SidebarView {
         });
         let new_tag_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr_static("Имя нового тега…"))
+        });
+        let tag_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr_static("Поиск по тегам…"))
         });
         let subscriptions = vec![
             cx.subscribe(&notes_tree, |this, _, event: &TreeEvent, cx| {
@@ -381,9 +385,31 @@ impl SidebarView {
                 },
             ),
             cx.subscribe_in(
+                &tag_search_input,
+                window,
+                |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &navigation::bus(cx),
                 window,
                 |this, _, _: &navigation::OpenChain, _, cx| this.show_section(Section::Chains, cx),
+            ),
+            cx.subscribe_in(
+                &navigation::bus(cx),
+                window,
+                |this, _, event: &navigation::OpenTagSearch, window, cx| {
+                    this.show_section(Section::Tags, cx);
+                    this.open_tag = None;
+                    this.tag_search_input.update(cx, |input, cx| {
+                        input.set_value(event.query.clone(), window, cx);
+                        input.focus_handle(cx).focus(window, cx);
+                    });
+                    cx.notify();
+                },
             ),
             // Теги изменились (пикер в чтении, действия здесь) —
             // перечитываем список и открытый тег.
@@ -473,6 +499,7 @@ impl SidebarView {
             new_note_input,
             new_folder_input,
             new_tag_input,
+            tag_search_input,
             commentary_module: None,
             commentary_rows: Arc::new(Vec::new()),
             commentary_tree,
@@ -776,7 +803,7 @@ impl SidebarView {
             match self.tags.iter().find(|tag| tag.id == open.id) {
                 Some(fresh) => {
                     let fresh = fresh.clone();
-                    self.tag_verses = shell::tags::verses_of_tag(services, fresh.id);
+                    self.tag_verses = shell::tags::grouped_verses_of_tag(services, fresh.id);
                     self.open_tag = Some(fresh);
                 }
                 None => {
@@ -790,7 +817,7 @@ impl SidebarView {
 
     /// Drill-down в тег: стихи + поле переименования с текущим именем.
     fn open_tag_drilldown(&mut self, tag: Tag, window: &mut Window, cx: &mut Context<Self>) {
-        self.tag_verses = shell::tags::verses_of_tag(app_services(cx), tag.id);
+        self.tag_verses = shell::tags::grouped_verses_of_tag(app_services(cx), tag.id);
         let name = tag.name.clone();
         self.tag_rename_input.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -907,6 +934,7 @@ impl SidebarView {
 
     /// Список тегов со счётчиками стихов (drill-down — render_tag_verses).
     fn render_tags(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = bible_domain::normalize::normalize(&self.tag_search_input.read(cx).value());
         let mut list = v_flex()
             .id("sidebar-tags")
             .w_full()
@@ -927,6 +955,10 @@ impl SidebarView {
             );
         }
         for tag in &self.tags {
+            if !query.is_empty() && !bible_domain::normalize::normalize(&tag.name).contains(&query)
+            {
+                continue;
+            }
             let tag = tag.clone();
             let count = self.tag_counts.get(&tag.id).copied().unwrap_or(0);
             let tag_for_click = tag.clone();
@@ -981,6 +1013,12 @@ impl SidebarView {
                     .p_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .child(Input::new(&self.tag_search_input).small()),
+                    )
                     .child(
                         Button::new("sidebar-tag-create")
                             .small()
@@ -1183,11 +1221,16 @@ impl SidebarView {
         }
         for reference in &self.tag_verses {
             let reference = *reference;
+            let range = reference
+                .end_verse
+                .filter(|end| *end != reference.verse)
+                .map_or_else(String::new, |end| format!("–{end}"));
             let label = format!(
-                "{} {}:{}",
+                "{} {}:{}{}",
                 self.book_label(reference.book, cx),
                 reference.chapter,
-                reference.verse
+                reference.verse,
+                range
             );
             list = list.child(
                 div()

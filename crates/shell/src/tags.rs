@@ -136,6 +136,54 @@ pub fn verses_of_tag(services: &AppServices, tag_id: i64) -> Vec<VerseRef> {
         .unwrap_or_default()
 }
 
+/// Consecutive tagged verses are presented as one canonical range.
+pub fn grouped_verses_of_tag(services: &AppServices, tag_id: i64) -> Vec<VerseRef> {
+    coalesce_verse_ranges(verses_of_tag(services, tag_id))
+}
+
+pub fn coalesce_verse_ranges(mut verses: Vec<VerseRef>) -> Vec<VerseRef> {
+    verses.sort_by_key(|reference| (reference.book, reference.chapter, reference.verse));
+    let mut grouped: Vec<VerseRef> = Vec::new();
+    for reference in verses {
+        if let Some(last) = grouped.last_mut() {
+            let last_end = last.end_verse.unwrap_or(last.verse);
+            if last.book == reference.book
+                && last.chapter == reference.chapter
+                && reference.verse == last_end.saturating_add(1)
+            {
+                last.end_verse = Some(reference.verse);
+                continue;
+            }
+        }
+        grouped.push(VerseRef::single(
+            reference.book,
+            reference.chapter,
+            reference.verse,
+        ));
+    }
+    grouped
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_tagged_verses_render_as_one_range() {
+        let book = BookNumber(520);
+        let grouped = coalesce_verse_ranges(vec![
+            VerseRef::single(book, 6, 4),
+            VerseRef::single(book, 6, 2),
+            VerseRef::single(book, 6, 6),
+            VerseRef::single(book, 6, 3),
+            VerseRef::single(book, 6, 5),
+        ]);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].verse, 2);
+        assert_eq!(grouped[0].end_verse, Some(6));
+    }
+}
+
 /// Маркеры тегов книги для чтения: (глава, стих) → теги (для цветных
 /// точек в строке стиха). Книга грузится целиком — один запрос мест
 /// плюс детали только помеченных стихов.

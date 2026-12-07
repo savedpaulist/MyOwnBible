@@ -369,6 +369,7 @@ fn render_conflict(conflict: Conflict) -> impl IntoElement {
         Kind::Chain => crate::i18n::tr_static("Цепочка"),
         Kind::Tag => crate::i18n::tr_static("Тег"),
         Kind::Question => crate::i18n::tr_static("Вопрос"),
+        Kind::ReadingPlan => crate::i18n::tr_static("План чтения"),
         Kind::CrossReference => crate::i18n::tr_static("Параллельное место"),
         Kind::Note => crate::i18n::tr_static("Заметка"),
         Kind::Workspace => crate::i18n::tr_static("Состояние вкладок"),

@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
+/// Serializes normal plan edits against sync compare-and-replace.
+pub static WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +162,11 @@ pub fn save(plan: &ReadingPlan) -> Result<()> {
 }
 
 pub fn save_at(path: &Path, plan: &ReadingPlan) -> Result<()> {
+    let _guard = WRITE.lock();
+    save_at_locked(path, plan)
+}
+
+pub fn save_at_locked(path: &Path, plan: &ReadingPlan) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -359,6 +359,20 @@ impl WorkspaceView {
         cx.subscribe_in(
             &crate::navigation::bus(cx),
             window,
+            |this, _, _: &crate::navigation::OpenTagSearch, _, cx| {
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.show_content(cx));
+                if crate::mobile::is_mobile_layout() {
+                    this.mobile_sidebar_open = true;
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
             |this, _, _: &crate::navigation::OpenMobileSettings, window, cx| {
                 if this.mobile_settings.is_none() {
                     this.mobile_settings =

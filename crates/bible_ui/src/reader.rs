@@ -392,6 +392,13 @@ struct ChainPicker {
     error: Option<String>,
 }
 
+struct QuestionComposer {
+    module: ModuleId,
+    reference: VerseRef,
+    input: Entity<TextareaState>,
+    error: Option<String>,
+}
+
 /// Счётчик идентификаторов вкладок чтения: per-вкладка стеки истории и
 /// адресная навигация из неё (§5.5). Не персистентен — после перезапуска
 /// вкладка получает новый id, а её стек восстанавливается из payload.
@@ -482,11 +489,13 @@ pub struct ReaderPanel {
     tag_marks: Rc<BTreeMap<(u16, u16), Vec<Tag>>>,
     /// Personal parallel references are module-independent, like tags.
     cross_ref_marks: Rc<std::collections::BTreeSet<(u16, u16)>>,
+    question_marks: Rc<std::collections::BTreeSet<(u16, u16)>>,
     /// Multi-book marker caches used by a reading-plan tab.
     plan_annotations: Rc<HashMap<BookNumber, shell::BookAnnotations>>,
     plan_chain_marks: Rc<HashMap<BookNumber, HashMap<u16, HashSet<u16>>>>,
     plan_tag_marks: Rc<HashMap<BookNumber, BTreeMap<(u16, u16), Vec<Tag>>>>,
     plan_cross_ref_marks: Rc<HashMap<BookNumber, std::collections::BTreeSet<(u16, u16)>>>,
+    plan_question_marks: Rc<HashMap<BookNumber, std::collections::BTreeSet<(u16, u16)>>>,
     plan_date: Option<chrono::NaiveDate>,
     plan_readings: Vec<shell::reading_plan::PlannedChapter>,
     plan_completed: bool,
@@ -494,6 +503,7 @@ pub struct ReaderPanel {
     tag_picker: Option<TagPicker>,
     /// Открытый пикер «стих → цепочка» (модалка, этап 23).
     chain_picker: Option<ChainPicker>,
+    question_composer: Option<QuestionComposer>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -743,6 +753,14 @@ impl ReaderPanel {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &navigation::bus(cx),
+            window,
+            |this, _, _: &navigation::QuestionsChanged, _, cx| {
+                this.reload_question_marks(cx);
+            },
+        ));
+
         // Запрос пикера тегов (Status bar — без ссылки, контекстное
         // меню стиха — со ссылкой). Откликается только активная вкладка.
         subscriptions.push(cx.subscribe_in(
@@ -773,6 +791,16 @@ impl ReaderPanel {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &navigation::bus(cx),
+            window,
+            |this, _, event: &navigation::OpenQuestionComposer, window, cx| {
+                if event.target_tab == this.tab_id {
+                    this.open_question_composer(event.module.clone(), event.reference, window, cx);
+                }
+            },
+        ));
+
         // Настройки изменились: обновляем список переводов (каталог мог
         // быть пересканирован) и переоткрываем книгу с новыми опциями
         // разбора текста (критический аппарат и др., architecture.md §9).
@@ -781,6 +809,18 @@ impl ReaderPanel {
             window,
             |this, _, _: &navigation::SettingsChanged, window, cx| {
                 this.on_settings_changed(window, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &navigation::bus(cx),
+            window,
+            |this, _, _: &navigation::UserDataSynced, window, cx| {
+                if let Some(date) = this.plan_date {
+                    this.load_reading_plan(date, window, cx);
+                } else {
+                    this.reload_question_marks(cx);
+                }
             },
         ));
 
@@ -853,15 +893,18 @@ impl ReaderPanel {
             chain_marks: Rc::new(HashMap::new()),
             tag_marks: Rc::new(BTreeMap::new()),
             cross_ref_marks: Rc::default(),
+            question_marks: Rc::default(),
             plan_annotations: Rc::new(HashMap::new()),
             plan_chain_marks: Rc::new(HashMap::new()),
             plan_tag_marks: Rc::new(HashMap::new()),
             plan_cross_ref_marks: Rc::new(HashMap::new()),
+            plan_question_marks: Rc::new(HashMap::new()),
             plan_date: None,
             plan_readings: Vec::new(),
             plan_completed: false,
             tag_picker: None,
             chain_picker: None,
+            question_composer: None,
             _subscriptions: subscriptions,
         };
 
@@ -1150,10 +1193,12 @@ impl ReaderPanel {
         ));
         self.tag_marks = Rc::new(shell::tags::book_tag_marks(app_services(cx), model.book));
         self.cross_ref_marks = Rc::new(shell::user_cross_ref_marks(app_services(cx), model.book));
+        self.question_marks = Rc::new(shell::questions::marks(app_services(cx), model.book));
         self.plan_annotations = Rc::new(HashMap::new());
         self.plan_chain_marks = Rc::new(HashMap::new());
         self.plan_tag_marks = Rc::new(HashMap::new());
         self.plan_cross_ref_marks = Rc::new(HashMap::new());
+        self.plan_question_marks = Rc::new(HashMap::new());
         self.sync_module_select(window, cx);
         self.publish_location(cx);
 
@@ -1197,6 +1242,7 @@ impl ReaderPanel {
         let mut chain_marks = HashMap::new();
         let mut tag_marks = HashMap::new();
         let mut cross_ref_marks = HashMap::new();
+        let mut question_marks = HashMap::new();
         let mut first_cursor = None;
         let mut first_book = None;
         let mut first_title = String::new();
@@ -1264,6 +1310,7 @@ impl ReaderPanel {
             );
             tag_marks.insert(book, shell::tags::book_tag_marks(app_services(cx), book));
             cross_ref_marks.insert(book, shell::user_cross_ref_marks(app_services(cx), book));
+            question_marks.insert(book, shell::questions::marks(app_services(cx), book));
         }
         rows.push(Row::PlanCompletion);
 
@@ -1283,6 +1330,7 @@ impl ReaderPanel {
         self.plan_chain_marks = Rc::new(chain_marks);
         self.plan_tag_marks = Rc::new(tag_marks);
         self.plan_cross_ref_marks = Rc::new(cross_ref_marks);
+        self.plan_question_marks = Rc::new(question_marks);
         self.plan_date = Some(date);
         self.plan_readings = readings;
         self.plan_completed = plan.is_completed(&date.to_string());
@@ -1290,6 +1338,7 @@ impl ReaderPanel {
         self.chain_marks = Rc::new(HashMap::new());
         self.tag_marks = Rc::new(BTreeMap::new());
         self.cross_ref_marks = Rc::default();
+        self.question_marks = Rc::default();
         self.sync_module_select(window, cx);
         self.list_state.reset(self.rows.len());
         self.list_state.scroll_to(ListOffset {
@@ -1437,6 +1486,24 @@ impl ReaderPanel {
             );
         } else {
             self.cross_ref_marks = Rc::new(shell::user_cross_ref_marks(app_services(cx), book));
+        }
+        cx.notify();
+    }
+
+    fn reload_question_marks(&mut self, cx: &mut Context<Self>) {
+        let Some(book) = self.book else { return };
+        if self.plan_date.is_some() {
+            self.plan_question_marks = Rc::new(
+                self.plan_readings
+                    .iter()
+                    .map(|reading| BookNumber(reading.book))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|book| (book, shell::questions::marks(app_services(cx), book)))
+                    .collect(),
+            );
+        } else {
+            self.question_marks = Rc::new(shell::questions::marks(app_services(cx), book));
         }
         cx.notify();
     }
@@ -1691,6 +1758,81 @@ impl ReaderPanel {
                 cx.notify();
             }
         }
+    }
+
+    fn open_question_composer(
+        &mut self,
+        module: ModuleId,
+        reference: VerseRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder(crate::i18n::tr_static("Введите вопрос"))
+        });
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        self.question_composer = Some(QuestionComposer {
+            module,
+            reference,
+            input,
+            error: None,
+        });
+        self.word_preview = None;
+        cx.notify();
+    }
+
+    fn close_question_composer(&mut self, cx: &mut Context<Self>) {
+        self.question_composer = None;
+        cx.notify();
+    }
+
+    fn save_question_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(composer) = &mut self.question_composer else {
+            return;
+        };
+        let question = composer.input.read(cx).value().trim().to_string();
+        if question.is_empty() {
+            composer.error = Some("Введите вопрос.".to_string());
+            cx.notify();
+            return;
+        }
+        let end = composer
+            .reference
+            .end_verse
+            .unwrap_or(composer.reference.verse);
+        let links = (composer.reference.verse..=end)
+            .map(|verse| shell::questions::QuestionVerse {
+                module: composer.module.clone(),
+                reference: VerseRef::single(
+                    composer.reference.book,
+                    composer.reference.chapter,
+                    verse,
+                ),
+                comment: String::new(),
+            })
+            .collect::<Vec<_>>();
+        match shell::questions::save_if_current(
+            app_services(cx),
+            &bible_domain::chains::new_id(),
+            &question,
+            "",
+            None,
+            &links,
+            None,
+        ) {
+            Ok(()) => {
+                self.question_composer = None;
+                navigation::notify_questions_changed(cx);
+            }
+            Err(error) => {
+                if let Some(composer) = &mut self.question_composer {
+                    composer.error = Some(format!("Не удалось сохранить вопрос: {error:#}"));
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Синхронизирует выпадающий список переводов с активным модулем
@@ -2148,6 +2290,7 @@ impl ReaderPanel {
         chain_marks: &HashMap<u16, HashSet<u16>>,
         tag_marks: &BTreeMap<(u16, u16), Vec<Tag>>,
         cross_ref_marks: &std::collections::BTreeSet<(u16, u16)>,
+        question_marks: &std::collections::BTreeSet<(u16, u16)>,
         cx: &App,
     ) -> AnyElement {
         match row {
@@ -2402,6 +2545,14 @@ impl ReaderPanel {
                             .text_color(cx.theme().accent),
                     );
                 }
+                if question_marks.contains(&(chapter, verse)) {
+                    markers = markers.child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().accent)
+                            .child("?"),
+                    );
+                }
                 let text_cell: AnyElement = if reading_column_width > 0.0 {
                     div()
                         .flex_1()
@@ -2606,6 +2757,17 @@ impl ReaderPanel {
                 }
             }),
         );
+        let tag_query = word
+            .as_ref()
+            .map(|token| token.text.clone())
+            .unwrap_or_default();
+        menu = menu.item(
+            PopupMenuItem::new(crate::i18n::tr_static("Искать по тегам…")).on_click(
+                move |_, _, cx| {
+                    navigation::request_open_tag_search(cx, tag_query.clone());
+                },
+            ),
+        );
         if let Some(token) = &word {
             menu = menu.item(Self::local_style_item(
                 "Цвет слова",
@@ -2667,6 +2829,22 @@ impl ReaderPanel {
                 let reference = VerseRef::single(book, chapter, verse);
                 move |_, _, cx| {
                     navigation::request_open_chain_picker_for_tab(cx, reference, target_tab);
+                }
+            }),
+        );
+
+        let question_reference =
+            selected_range.unwrap_or_else(|| VerseRef::single(book, chapter, verse));
+        menu = menu.item(
+            PopupMenuItem::new(crate::i18n::tr_static("Добавить вопрос…")).on_click({
+                let module = module.clone();
+                move |_, _, cx| {
+                    navigation::request_open_question_composer(
+                        cx,
+                        module.clone(),
+                        question_reference,
+                        target_tab,
+                    );
                 }
             }),
         );
@@ -3384,6 +3562,14 @@ impl ReaderPanel {
         menu = menu.item(
             PopupMenuItem::new(crate::i18n::tr_static("Искать слово"))
                 .on_click(move |_, _, cx| navigation::request_search(cx, query.clone())),
+        );
+        let tag_query = description.word.clone();
+        menu = menu.item(
+            PopupMenuItem::new(crate::i18n::tr_static("Искать по тегам…")).on_click(
+                move |_, _, cx| {
+                    navigation::request_open_tag_search(cx, tag_query.clone());
+                },
+            ),
         );
         if let Some(strong) = &description.strong {
             let query = strong.clone();
@@ -4173,6 +4359,110 @@ impl ReaderPanel {
             .into_any_element()
     }
 
+    fn render_question_composer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(composer) = &self.question_composer else {
+            return div().into_any_element();
+        };
+        let end = composer
+            .reference
+            .end_verse
+            .filter(|end| *end != composer.reference.verse)
+            .map_or_else(String::new, |end| format!("–{end}"));
+        let book = app_services(cx)
+            .registry
+            .lock()
+            .books_of(&composer.module)
+            .into_iter()
+            .find(|book| book.book_number == composer.reference.book.0)
+            .map(|book| book.short_name)
+            .unwrap_or_else(|| format!("Книга {}", composer.reference.book.0));
+        let place = format!(
+            "{book} {}:{}{end}",
+            composer.reference.chapter, composer.reference.verse
+        );
+        let mut card = v_flex()
+            .w_full()
+            .max_w(px(520.))
+            .mx_3()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Добавить вопрос"),
+                    )
+                    .child(
+                        Button::new("close-question-composer")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.close_question_composer(cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .bg(cx.theme().secondary)
+                    .text_sm()
+                    .child(place),
+            )
+            .child(Textarea::new(&composer.input).h(px(96.)));
+        if let Some(error) = &composer.error {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        card = card.child(
+            h_flex()
+                .w_full()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("cancel-question-composer")
+                        .small()
+                        .label("Отмена")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_question_composer(cx))),
+                )
+                .child(
+                    Button::new("save-question-composer")
+                        .primary()
+                        .small()
+                        .label("OK")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_question_composer(cx))),
+                ),
+        );
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(0.4))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_question_composer(cx)),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
     fn render_nav_header(&self, title: String, show_back: bool, cx: &mut Context<Self>) -> Div {
         h_flex()
             .w_full()
@@ -4594,10 +4884,12 @@ impl Render for ReaderPanel {
             let chain_marks = self.chain_marks.clone();
             let tag_marks = self.tag_marks.clone();
             let cross_ref_marks = self.cross_ref_marks.clone();
+            let question_marks = self.question_marks.clone();
             let plan_annotations = self.plan_annotations.clone();
             let plan_chain_marks = self.plan_chain_marks.clone();
             let plan_tag_marks = self.plan_tag_marks.clone();
             let plan_cross_ref_marks = self.plan_cross_ref_marks.clone();
+            let plan_question_marks = self.plan_question_marks.clone();
             let plan_date = self.plan_date;
             let plan_completed = self.plan_completed;
             let completion_reader = cx.weak_entity();
@@ -4692,6 +4984,9 @@ impl Render for ReaderPanel {
                 let row_cross_ref_marks = row_book
                     .and_then(|book| plan_cross_ref_marks.get(&book))
                     .unwrap_or(cross_ref_marks.as_ref());
+                let row_question_marks = row_book
+                    .and_then(|book| plan_question_marks.get(&book))
+                    .unwrap_or(question_marks.as_ref());
                 Self::render_row(
                     ix,
                     tab_id,
@@ -4714,6 +5009,7 @@ impl Render for ReaderPanel {
                     row_chain_marks,
                     row_tag_marks,
                     row_cross_ref_marks,
+                    row_question_marks,
                     cx,
                 )
             })
@@ -4824,6 +5120,11 @@ impl Render for ReaderPanel {
                 self.chain_picker
                     .is_some()
                     .then(|| self.render_chain_picker(cx)),
+            )
+            .children(
+                self.question_composer
+                    .is_some()
+                    .then(|| self.render_question_composer(cx)),
             )
             .into_any_element()
     }

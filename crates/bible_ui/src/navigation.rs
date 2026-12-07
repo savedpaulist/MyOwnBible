@@ -237,6 +237,21 @@ pub struct OpenReadingPlanDay {
     pub date: chrono::NaiveDate,
 }
 
+#[derive(Debug, Clone)]
+pub struct OpenQuestionComposer {
+    pub module: ModuleId,
+    pub reference: bible_domain::ids::VerseRef,
+    pub target_tab: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QuestionsChanged;
+
+#[derive(Debug, Clone)]
+pub struct OpenTagSearch {
+    pub query: String,
+}
+
 /// Раздел левой менюшки (этап 15). Зеркалит Section в sidebar.rs;
 /// живёт здесь, чтобы событие шины не тянуло UI-тип панели.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +351,9 @@ impl EventEmitter<OpenTagPicker> for Navigation {}
 impl EventEmitter<OpenChainPicker> for Navigation {}
 impl EventEmitter<OpenNote> for Navigation {}
 impl EventEmitter<OpenReadingPlanDay> for Navigation {}
+impl EventEmitter<OpenQuestionComposer> for Navigation {}
+impl EventEmitter<QuestionsChanged> for Navigation {}
+impl EventEmitter<OpenTagSearch> for Navigation {}
 impl EventEmitter<OpenSidebarModule> for Navigation {}
 
 pub struct NavBus(pub Entity<Navigation>);
@@ -365,6 +383,33 @@ pub fn request_close_context_dock(cx: &mut App) {
 
 pub fn request_open_reading_plan_day(cx: &mut App, date: chrono::NaiveDate) {
     bus(cx).update(cx, |_, cx| cx.emit(OpenReadingPlanDay { date }));
+}
+
+pub fn request_open_question_composer(
+    cx: &mut App,
+    module: ModuleId,
+    reference: bible_domain::ids::VerseRef,
+    target_tab: u64,
+) {
+    bus(cx).update(cx, |_, cx| {
+        cx.emit(OpenQuestionComposer {
+            module,
+            reference,
+            target_tab,
+        })
+    });
+}
+
+pub fn notify_questions_changed(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(QuestionsChanged));
+}
+
+pub fn request_open_tag_search(cx: &mut App, query: impl Into<String>) {
+    bus(cx).update(cx, |_, cx| {
+        cx.emit(OpenTagSearch {
+            query: query.into(),
+        })
+    });
 }
 
 pub fn request_open_mobile_settings(cx: &mut App) {

@@ -69,6 +69,17 @@ impl ReadingPlanPanel {
                 }
             }),
         );
+        subscriptions.push(cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, _: &crate::navigation::UserDataSynced, _, cx| {
+                this.plan = shell::reading_plan::load();
+                this.draft = None;
+                this.section_name_inputs.clear();
+                this.error = None;
+                cx.notify();
+            },
+        ));
         Self {
             plan,
             draft: None,

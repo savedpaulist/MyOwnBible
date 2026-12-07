@@ -18,6 +18,7 @@ pub enum Kind {
     Chain,
     Tag,
     Question,
+    ReadingPlan,
     CrossReference,
     Note,
     Workspace,
