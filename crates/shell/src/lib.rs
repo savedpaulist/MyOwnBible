@@ -33,6 +33,6 @@ pub use services::{
     AppServices, BookViewModel, CurrentLocation, VerseItem, WordDescription, WordUsageBook,
     WordUsageHit, WordUsageViewModel, describe_word, open_book, redescribe, word_usage,
 };
-pub use verse_context::{VerseContextViewModel, user_cross_ref_marks, verse_context};
+pub use verse_context::{VerseContextViewModel, cross_ref_marks, verse_context};
 
 pub mod sync;

@@ -130,8 +130,14 @@ impl PickedVerse {
             .map(|book| book.short_name)
             .unwrap_or_else(|| format!("Кн. {}", self.reference.book.0));
         format!(
-            "{book_label} {}:{}",
-            self.reference.chapter, self.reference.verse
+            "{book_label} {}:{}{}",
+            self.reference.chapter,
+            self.reference.verse,
+            self.reference
+                .end_verse
+                .filter(|end| *end > self.reference.verse)
+                .map(|end| format!("–{end}"))
+                .unwrap_or_default()
         )
     }
 }
@@ -244,6 +250,7 @@ struct VersePicker {
     preview_rows: Rc<Vec<PreviewRow>>,
     preview_task: Option<Task<()>>,
     pending: Option<PreviewRow>,
+    range_end: Entity<InputState>,
     selected: Option<PickedVerse>,
     hits: Rc<Vec<shell::search::SearchHit>>,
     reference_hits: Rc<Vec<shell::search::SearchHit>>,
@@ -319,6 +326,9 @@ impl VersePicker {
             preview_rows: Rc::default(),
             preview_task: None,
             pending: None,
+            range_end: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("По стих включительно (необязательно)")
+            }),
             selected: None,
             hits: Rc::default(),
             reference_hits: Rc::default(),
@@ -596,7 +606,33 @@ impl VersePicker {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = &self.pending else { return };
-        self.commit(row.picked.clone(), window, cx);
+        let mut picked = row.picked.clone();
+        let end = self.range_end.read(cx).value().trim().to_owned();
+        if !end.is_empty() {
+            match end.parse::<u16>() {
+                Ok(end) if end >= picked.reference.verse => {
+                    let last =
+                        VerseRef::single(picked.reference.book, picked.reference.chapter, end);
+                    if !app_services(cx)
+                        .registry
+                        .verse_range(&picked.module, &last)
+                        .is_ok_and(|text| !text.trim().is_empty())
+                    {
+                        self.save_error =
+                            Some("Последний стих отсутствует в выбранной главе.".into());
+                        cx.notify();
+                        return;
+                    }
+                    picked.reference.end_verse = Some(end);
+                }
+                _ => {
+                    self.save_error = Some("Последний стих должен быть не меньше первого.".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.commit(picked, window, cx);
     }
 
     fn commit(&mut self, picked: PickedVerse, window: &mut Window, cx: &mut Context<Self>) {
@@ -682,6 +718,7 @@ impl VersePicker {
         v_flex()
             .size_full()
             .gap_2()
+            .child(Input::new(&self.range_end))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -705,7 +742,8 @@ impl VersePicker {
                     .child(
                         Button::new("verse-confirm-back")
                             .ghost()
-                            .label(crate::i18n::tr_static("← Назад"))
+                            .icon(gpui_kit::assets::IconName::ArrowLeft)
+                            .label(crate::i18n::tr_static("← Назад").trim_start_matches("← "))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pending = None;
                                 this.save_error = None;
@@ -804,7 +842,8 @@ impl VersePicker {
                         Button::new("verse-picker-back")
                             .xsmall()
                             .ghost()
-                            .label(crate::i18n::tr_static("← Книги"))
+                            .icon(gpui_kit::assets::IconName::ArrowLeft)
+                            .label(crate::i18n::tr_static("← Книги").trim_start_matches("← "))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reset_book();
                                 cx.notify();
@@ -968,10 +1007,9 @@ impl VersePicker {
                                         })
                                         .child(text),
                                 )
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak.update(cx, |picker, cx| {
-                                        picker.commit(picked.clone(), window, cx)
-                                    });
+                                .on_click(move |_, _window, cx| {
+                                    let _ = weak
+                                        .update(cx, |picker, cx| picker.choose(picked.clone(), cx));
                                 })
                                 .into_any_element()
                         })
@@ -1043,10 +1081,9 @@ impl VersePicker {
                                         })
                                         .child(text),
                                 )
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak.update(cx, |picker, cx| {
-                                        picker.commit(picked.clone(), window, cx)
-                                    });
+                                .on_click(move |_, _window, cx| {
+                                    let _ = weak
+                                        .update(cx, |picker, cx| picker.choose(picked.clone(), cx));
                                 })
                                 .into_any_element()
                         })

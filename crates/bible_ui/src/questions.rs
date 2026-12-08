@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{InputEvent, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     switch::Switch,
@@ -29,6 +29,7 @@ struct Draft {
 }
 
 pub(crate) struct QuestionsPanel {
+    filter: Entity<InputState>,
     available: bool,
     questions: Vec<QuestionSummary>,
     draft: Option<Draft>,
@@ -42,6 +43,9 @@ pub(crate) struct QuestionsPanel {
 
 impl QuestionsPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по вопросам и ответам…"));
+        let filter_subscription = cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify());
         let services = app_services(cx);
         let available = shell::questions::available(services);
         let (questions, error) = match shell::questions::list(services) {
@@ -102,6 +106,7 @@ impl QuestionsPanel {
             },
         );
         Self {
+            filter,
             available,
             questions,
             draft: None,
@@ -111,6 +116,7 @@ impl QuestionsPanel {
             comment,
             autosave: None,
             _subscriptions: vec![
+                filter_subscription,
                 sync_subscription,
                 changed_subscription,
                 question_subscription,
@@ -297,15 +303,20 @@ impl QuestionsPanel {
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let filtered =
+            shell::questions::search(app_services(cx), self.filter.read(cx).value().as_ref())
+                .unwrap_or_default();
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().accent.opacity(0.12);
         let panel = cx.weak_entity();
         v_flex()
             .gap_2()
+            .child(Input::new(&self.filter))
             .child(
                 Button::new("new-question")
                     .small()
-                    .label(crate::i18n::tr_static("+ Новый вопрос"))
+                    .icon(gpui_kit::assets::IconName::Plus)
+                    .label(crate::i18n::tr_static("+ Новый вопрос").trim_start_matches("+ "))
                     .disabled(!self.available)
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Err(error) = this.open(None, window, cx) {
@@ -314,15 +325,17 @@ impl QuestionsPanel {
                         }
                     })),
             )
-            .children(
-                (self.questions.is_empty() && self.error.is_none()).then(|| {
-                    div()
-                        .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
-                        .text_color(muted)
-                        .child(crate::i18n::tr_static("Вопросов пока нет."))
-                }),
-            )
-            .children(self.questions.iter().enumerate().map(|(index, summary)| {
+            .children((filtered.is_empty() && self.error.is_none()).then(|| {
+                div()
+                    .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
+                    .text_color(muted)
+                    .child(if self.filter.read(cx).value().trim().is_empty() {
+                        "Вопросов пока нет."
+                    } else {
+                        "Ничего не найдено."
+                    })
+            }))
+            .children(filtered.iter().enumerate().map(|(index, summary)| {
                 let id = summary.id.clone();
                 let delete_id = id.clone();
                 let delete_panel = panel.clone();
@@ -511,7 +524,8 @@ impl QuestionsPanel {
                     Button::new("questions-back")
                         .xsmall()
                         .ghost()
-                        .label(crate::i18n::tr_static("← Назад"))
+                        .icon(gpui_kit::assets::IconName::ArrowLeft)
+                        .label(crate::i18n::tr_static("← Назад").trim_start_matches("← "))
                         .when(!crate::mobile::is_mobile_layout(), |item| {
                             item.tooltip(crate::i18n::tr_static("Вернуться к списку вопросов"))
                         })
@@ -566,7 +580,11 @@ impl QuestionsPanel {
             .child(
                 Button::new("add-question-verse")
                     .xsmall()
-                    .label(crate::i18n::tr_static("+ Добавить ссылку на стих"))
+                    .icon(gpui_kit::assets::IconName::Plus)
+                    .label(
+                        crate::i18n::tr_static("+ Добавить ссылку на стих")
+                            .trim_start_matches("+ "),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.add_verse(window, cx))),
             );
         let book_labels = if draft.links.is_empty() {

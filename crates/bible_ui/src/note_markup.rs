@@ -33,32 +33,68 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
         .border_b_1()
         .border_color(cx.theme().border);
     for (id, label, hint, action) in [
-        ("bold", "B", "Полужирный", Format::Wrap("**", "**")),
-        ("italic", "I", "Курсив", Format::Wrap("*", "*")),
+        (
+            "bold",
+            gpui_kit::assets::IconName::Bold,
+            "Полужирный",
+            Format::Wrap("**", "**"),
+        ),
+        (
+            "italic",
+            gpui_kit::assets::IconName::Italic,
+            "Курсив",
+            Format::Wrap("*", "*"),
+        ),
         (
             "underline",
-            "U̲",
+            gpui_kit::assets::IconName::Underline,
             "Подчёркивание",
             Format::Wrap("<u>", "</u>"),
         ),
-        ("strike", "S̶", "Зачёркивание", Format::Wrap("~~", "~~")),
+        (
+            "strike",
+            gpui_kit::assets::IconName::Strikethrough,
+            "Зачёркивание",
+            Format::Wrap("~~", "~~"),
+        ),
         (
             "highlight",
-            "▧",
+            gpui_kit::assets::IconName::Highlighter,
             "Выделение цветом",
             Format::Wrap("<mark>", "</mark>"),
         ),
-        ("heading", "H₂", "Заголовок", Format::Prefix("## ")),
-        ("list", "•", "Список", Format::Prefix("- ")),
-        ("quote", "❯", "Цитата", Format::Prefix("> ")),
-        ("code", "` `", "Код", Format::Wrap("`", "`")),
+        (
+            "heading",
+            gpui_kit::assets::IconName::Heading2,
+            "Заголовок",
+            Format::Prefix("## "),
+        ),
+        (
+            "list",
+            gpui_kit::assets::IconName::List,
+            "Список",
+            Format::Prefix("- "),
+        ),
+        (
+            "quote",
+            gpui_kit::assets::IconName::Quote,
+            "Цитата",
+            Format::Prefix("> "),
+        ),
+        (
+            "code",
+            gpui_kit::assets::IconName::Code,
+            "Код",
+            Format::Wrap("`", "`"),
+        ),
     ] {
         let editor = editor.clone();
         bar = bar.child(
             Button::new(id)
                 .ghost()
                 .xsmall()
-                .label(label)
+                .icon(label)
+                .accessibility_label(hint)
                 .when(!crate::mobile::is_mobile_layout(), |item| {
                     item.tooltip(hint)
                 })
@@ -86,6 +122,7 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
             .dropdown_menu(move |mut menu, _, _| {
                 for kind in [
                     LinkKind::Bible,
+                    LinkKind::BibleText,
                     LinkKind::Dictionary,
                     LinkKind::Commentary,
                     LinkKind::Note,
@@ -174,6 +211,7 @@ fn format_edit(
 #[derive(Clone, Copy)]
 enum LinkKind {
     Bible,
+    BibleText,
     Dictionary,
     Commentary,
     Note,
@@ -183,6 +221,7 @@ impl LinkKind {
     fn title(self) -> &'static str {
         match self {
             Self::Bible => "Библейский стих",
+            Self::BibleText => "Вставить стих с текстом",
             Self::Dictionary => "Статья словаря",
             Self::Commentary => "Комментарий",
             Self::Note => "Другая заметка",
@@ -191,7 +230,7 @@ impl LinkKind {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Bible => "Выберите стих",
+            Self::Bible | Self::BibleText => "Выберите стих",
             Self::Dictionary => "Модуль/Тема, например Strong/G3056",
             Self::Commentary => "Модуль/Ссылка, например Комментарий/Ин 3:16",
             Self::Note => "Название или путь заметки внутри хранилища",
@@ -200,7 +239,7 @@ impl LinkKind {
 
     fn prefix(self) -> &'static str {
         match self {
-            Self::Bible => "bible:",
+            Self::Bible | Self::BibleText => "bible:",
             Self::Dictionary => "dict:",
             Self::Commentary => "commentary:",
             Self::Note => "",
@@ -218,7 +257,7 @@ fn open_link_dialog(
     let Some(edit) = editor.upgrade() else { return };
     let selected = edit.read(cx).selected_text().to_string();
     let range = edit.read(cx).selected_range();
-    if matches!(kind, LinkKind::Bible) {
+    if matches!(kind, LinkKind::Bible | LinkKind::BibleText) {
         crate::verse_picker::open(
             "Вставить ссылку на стих",
             None,
@@ -227,10 +266,25 @@ fn open_link_dialog(
                 let label = picked.label(cx);
                 let alias = wiki_alias(&selected).unwrap_or(&label);
                 let address = format!(
-                    "@{}/{}:{}",
-                    reference.book.0, reference.chapter, reference.verse
+                    "@{}/{}:{}{}",
+                    reference.book.0,
+                    reference.chapter,
+                    reference.verse,
+                    reference
+                        .end_verse
+                        .filter(|end| *end > reference.verse)
+                        .map(|end| format!("-{end}"))
+                        .unwrap_or_default()
                 );
-                let link = format!("[[bible:{address}|{alias}]]");
+                let mut link = format!("[[bible:{address}|{alias}]]");
+                if matches!(kind, LinkKind::BibleText) {
+                    use bible_domain::ports::VerseSource as _;
+                    let raw = app_services(cx)
+                        .registry
+                        .verse_range(&picked.module, &reference)?;
+                    link.push_str(": ");
+                    link.push_str(&crate::verse_preview::plain_text(&raw));
+                }
                 insert_wikilink(
                     &editor,
                     range.clone(),

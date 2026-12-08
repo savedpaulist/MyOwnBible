@@ -28,9 +28,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use bible_domain::annotations::VerseComment;
-use bible_domain::content::{ContentBlock, ContentInline, TextMarks};
 use bible_domain::ids::{AnchoredRef, ModuleId, VerseRef};
-use bible_domain::link::LinkTarget;
 use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
 
 use crate::article;
@@ -122,7 +120,6 @@ pub struct ContextPanel {
     /// Раскрытые переводы в секции «Другие переводы» (по id модуля,
     /// этап 14). Переживает смену активного стиха.
     open_translations: BTreeSet<String>,
-    open_cross_refs: BTreeSet<String>,
     /// Раскрытые источники в секции «Комментарии» (ключ — модуль + индекс
     /// записи, переживает смену стиха).
     open_commentaries: BTreeSet<String>,
@@ -294,7 +291,6 @@ impl ContextPanel {
             dict_select,
             open_section: Some(SECTION_WORD),
             open_translations: BTreeSet::new(),
-            open_cross_refs: BTreeSet::new(),
             open_commentaries: BTreeSet::new(),
             _subscriptions: subscriptions,
         };
@@ -837,47 +833,6 @@ impl ContextPanel {
 
     // --- Секции «Параллельные ссылки» и «Комментарии» -----------------------
 
-    fn cross_refs_html(&self) -> Option<String> {
-        let context = self.context.as_ref()?;
-        if context.cross_refs.is_empty() {
-            return None;
-        }
-        let mut blocks: Vec<ContentBlock> = Vec::new();
-        for group in &context.cross_refs {
-            blocks.push(ContentBlock::Heading {
-                level: 3,
-                content: vec![ContentInline::Text {
-                    text: group.label.clone(),
-                    marks: TextMarks::default(),
-                }],
-            });
-            let items = group
-                .targets
-                .iter()
-                .map(|target| {
-                    vec![
-                        ContentInline::Link {
-                            target: LinkTarget::Bible(target.reference),
-                            label: target.label.clone(),
-                        },
-                        ContentInline::Text {
-                            text: format!(" ({})", target.votes),
-                            marks: TextMarks {
-                                small: true,
-                                ..Default::default()
-                            },
-                        },
-                    ]
-                })
-                .collect();
-            blocks.push(ContentBlock::List {
-                ordered: false,
-                items,
-            });
-        }
-        Some(article::blocks_to_html(&blocks))
-    }
-
     /// «Комментарии»: каждый источник — Collapsible с row-триггером, как в
     /// «Других переводах» (по умолчанию свёрнут). Раскрытие помнится по
     /// модулю и номеру записи и переживает смену стиха.
@@ -898,7 +853,12 @@ impl ContextPanel {
                     .when(crate::mobile::is_mobile_layout(), |button| {
                         button.w_full().h(px(44.))
                     })
-                    .label(crate::i18n::tr(cx, "+ Добавить свой комментарий"))
+                    .icon(gpui_kit::assets::IconName::Plus)
+                    .label(
+                        crate::i18n::tr(cx, "+ Добавить свой комментарий")
+                            .trim_start_matches("+ ")
+                            .to_string(),
+                    )
                     .on_click(move |_, _, cx| {
                         let _ = open_editor.update(cx, |this, cx| {
                             this.open_section = Some(SECTION_NOTES);
@@ -1030,7 +990,12 @@ impl ContextPanel {
         let module = location.module.clone();
         let add = Button::new("add-personal-cross-ref")
             .xsmall()
-            .label(crate::i18n::tr(cx, "+ Добавить параллельное место"))
+            .icon(gpui_kit::assets::IconName::Plus)
+            .label(
+                crate::i18n::tr(cx, "+ Добавить параллельное место")
+                    .trim_start_matches("+ ")
+                    .to_string(),
+            )
             .on_click(cx.listener(move |_, _, window, cx| {
                 crate::verse_picker::open_for_personal_cross_ref(
                     source,
@@ -1066,11 +1031,11 @@ impl ContextPanel {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(crate::verse_preview::text_link(
+                                .child(crate::verse_preview::parallel_link(
                                     ("personal-cross-ref", index),
                                     target.label.clone(),
                                     reference,
-                                    None,
+                                    location.module.clone(),
                                     cx,
                                 )),
                         )
@@ -1103,66 +1068,12 @@ impl ContextPanel {
                 );
             }
         }
-        if crate::mobile::is_mobile_layout() && !context.cross_refs.is_empty() {
-            let weak = cx.weak_entity();
-            for (group_index, group) in context.cross_refs.iter().enumerate() {
-                let key = format!("{group_index}:{}", group.label);
-                let open = self.open_cross_refs.contains(&key);
-                let toggle_key = key.clone();
-                let weak = weak.clone();
-                column = column.child(
-                    div()
-                        .id(SharedString::from(format!("cross-ref-group-{group_index}")))
-                        .w_full()
-                        .px_2()
-                        .py_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .cursor_pointer()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{} {}", if open { "⌄" } else { "›" }, group.label))
-                        .on_click(move |_, _, cx| {
-                            let _ = weak.update(cx, |panel, cx| {
-                                if !panel.open_cross_refs.remove(&toggle_key) {
-                                    panel.open_cross_refs.insert(toggle_key.clone());
-                                }
-                                cx.notify();
-                            });
-                        }),
-                );
-                if !open {
-                    continue;
-                }
-                for (target_index, target) in group.targets.iter().enumerate() {
-                    column =
-                        column.child(
-                            h_flex()
-                                .w_full()
-                                .gap_1()
-                                .child(div().flex_1().min_w_0().child(
-                                    crate::verse_preview::text_link(
-                                        format!("mobile-cross-ref-{group_index}-{target_index}"),
-                                        target.label.clone(),
-                                        target.reference,
-                                        None,
-                                        cx,
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("({})", target.votes)),
-                                ),
-                        );
-                }
-            }
-        } else if let Some(html) = self.cross_refs_html() {
-            column = column.child(
-                article::linked_text_view(TextView::html("context-xrefs", html), cx).w_full(),
-            );
-        } else if context.user_cross_refs.is_empty() {
+        for (index, group) in context.cross_refs.iter().enumerate() {
+            column = column.child(div().id(("context-cross-ref-source", index)).child(
+                crate::verse_preview::parallel_group(group, &location.module, cx),
+            ));
+        }
+        if context.cross_refs.is_empty() && context.user_cross_refs.is_empty() {
             column = column.child(Self::empty_hint(
                 "Нет параллельных мест для этого стиха.",
                 cx,
@@ -1303,7 +1214,7 @@ impl ContextPanel {
                     .small()
                     .w(px(44.))
                     .h(px(44.))
-                    .label("⋮")
+                    .icon(gpui_kit::assets::IconName::EllipsisVertical)
                     .accessibility_label(crate::i18n::tr_static("Меню слова"))
                     .dropdown_menu(move |menu, _, _| {
                         crate::reader::ReaderPanel::word_preview_menu(menu, description.clone())
@@ -1379,17 +1290,16 @@ impl ContextPanel {
             .dropdown_menu(move |mut menu, _, _| {
                 for (index, label) in menu_titles.iter().cloned().enumerate() {
                     let weak = menu_weak.clone();
-                    let label = if index == selected {
-                        format!("✓ {label}")
-                    } else {
-                        label
-                    };
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |panel, cx| {
-                            panel.open_section = Some(index);
-                            cx.notify();
-                        });
-                    }));
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(index == selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |panel, cx| {
+                                    panel.open_section = Some(index);
+                                    cx.notify();
+                                });
+                            }),
+                    );
                 }
                 menu
             });
@@ -1403,7 +1313,7 @@ impl ContextPanel {
                     .w(px(44.))
                     .h(px(crate::design::TOUCH_TARGET))
                     .px_0()
-                    .label("…")
+                    .icon(gpui_kit::assets::IconName::Ellipsis)
                     .accessibility_label(crate::i18n::tr_static("Контекстное меню слова"))
                     .dropdown_menu(move |menu, _, _| {
                         crate::reader::ReaderPanel::word_preview_menu(menu, description.clone())

@@ -699,34 +699,36 @@ impl Render for NotesPanel {
                 );
         }
 
-        let mut left =
-            v_flex()
-                .h_full()
-                .w(px(240.))
-                .flex_shrink_0()
-                .border_r_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_1()
-                        .p_2()
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.new_note_input)),
-                        )
-                        .child(Button::new("note-create").xsmall().label("+").on_click(
-                            cx.listener(|this, _, window, cx| {
+        let mut left = v_flex()
+            .h_full()
+            .w(px(240.))
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.new_note_input)),
+                    )
+                    .child(
+                        Button::new("note-create")
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::Plus)
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let name = this.new_note_input.read(cx).value().to_string();
                                 this.create_note(name, window, cx);
-                            }),
-                        )),
-                )
-                .child(div().flex_1().min_h_0().child(self.render_note_list(cx)));
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(self.render_note_list(cx)));
         if let Some(error) = &self.error {
             left = left.child(
                 div()

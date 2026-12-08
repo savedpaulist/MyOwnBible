@@ -1022,7 +1022,12 @@ impl SidebarView {
                     .child(
                         Button::new("sidebar-tag-create")
                             .small()
-                            .label(crate::i18n::tr(cx, "+ Новый тег"))
+                            .icon(gpui_kit::assets::IconName::Plus)
+                            .label(
+                                crate::i18n::tr(cx, "+ Новый тег")
+                                    .trim_start_matches("+ ")
+                                    .to_string(),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let name = this.new_tag_input.read(cx).value().to_string();
                                 this.create_tag(name, window, cx);
@@ -1545,7 +1550,7 @@ impl SidebarView {
                     .child(
                         Button::new("sidebar-note-create")
                             .small()
-                            .label(crate::i18n::tr(cx, "+ Новая заметка"))
+                            .icon(gpui_kit::assets::IconName::Plus).label(crate::i18n::tr(cx, "+ Новая заметка").trim_start_matches("+ ").to_string())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let name = this.new_note_input.read(cx).value().to_string();
                                 this.create_note(name, window, cx);
@@ -1570,7 +1575,7 @@ impl SidebarView {
                             .child(
                                 Button::new("sidebar-folder-create")
                                     .xsmall()
-                                    .label(crate::i18n::tr(cx, "+ Новая папка"))
+                                    .icon(gpui_kit::assets::IconName::Plus).label(crate::i18n::tr(cx, "+ Новая папка").trim_start_matches("+ ").to_string())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let name = this.new_folder_input.read(cx).value().to_string();
                                         this.create_note_folder(name, window, cx);

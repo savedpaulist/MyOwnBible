@@ -16,6 +16,194 @@ use gpui_kit::*;
 
 use crate::{article, bidi, services::app_services};
 
+/// Click-to-preview link used by every parallel-reference surface. Unlike
+/// generic Scripture previews, it never falls back to another translation.
+pub(crate) fn parallel_link(
+    id: impl Into<ElementId>,
+    label: String,
+    reference: VerseRef,
+    module: ModuleId,
+    cx: &App,
+) -> AnyElement {
+    gpui_kit::component::popover::Popover::new(id)
+        .trigger(
+            Button::new("parallel-link")
+                .ghost()
+                .xsmall()
+                .label(label.clone())
+                .text_color(cx.theme().link),
+        )
+        .content(move |_, window, cx| {
+            let text = app_services(cx)
+                .registry
+                .verse_range(&module, &reference)
+                .ok()
+                .map(|raw| plain_text(&raw))
+                .filter(|text| !text.is_empty());
+            let available = text.is_some();
+            let module = module.clone();
+            let popup = cx.weak_entity();
+            v_flex()
+                .id("parallel-verse-preview")
+                .gap_2()
+                .p_2()
+                .w((window.viewport_size().width - px(32.))
+                    .min(px(420.))
+                    .max(px(120.)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{} · {}", label, module)),
+                )
+                .child(
+                    div()
+                        .id("parallel-preview-text")
+                        .max_h(px(240.))
+                        .when(
+                            text.as_ref()
+                                .is_some_and(|text| bidi::is_hebrew_paragraph(text)),
+                            |el| el.text_right(),
+                        )
+                        .child(text.unwrap_or_else(|| "В текущем модуле стих отсутствует.".into()))
+                        .overflow_y_scrollbar(),
+                )
+                .when(available, |el| el.cursor_pointer())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if available {
+                        crate::navigation::request_open_book(
+                            cx,
+                            crate::navigation::OpenBook {
+                                module: module.clone(),
+                                book: reference.book,
+                                chapter: Some(reference.chapter),
+                                verse: Some(reference.verse),
+                            },
+                        );
+                        let _ = popup.update(cx, |state, cx| state.dismiss(window, cx));
+                    }
+                })
+        })
+        .into_any_element()
+}
+
+pub(crate) fn parallel_group(
+    group: &shell::verse_context::CrossRefGroup,
+    module: &ModuleId,
+    cx: &App,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(group.label.clone()),
+        )
+        .children(group.targets.iter().enumerate().map(|(index, target)| {
+            h_flex()
+                .id(("parallel-target-row", index))
+                .gap_1()
+                .items_center()
+                .child(parallel_link(
+                    ("parallel-target", index),
+                    target.label.clone(),
+                    target.reference,
+                    module.clone(),
+                    cx,
+                ))
+                .when(target.votes > 0, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("({})", target.votes)),
+                    )
+                })
+        }))
+        .into_any_element()
+}
+
+pub(crate) fn parallel_button(
+    id: impl Into<ElementId>,
+    module: ModuleId,
+    source: VerseRef,
+    cx: &App,
+) -> AnyElement {
+    gpui_kit::component::popover::Popover::new(id)
+        .trigger(
+            Button::new("verse-parallels")
+                .ghost()
+                .xsmall()
+                .child(
+                    gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Link2)
+                        .size(crate::ui_scale::icon_size(cx)),
+                )
+                .accessibility_label(crate::i18n::tr_static("Параллельные места")),
+        )
+        .content(move |_, window, cx| {
+            let location = shell::CurrentLocation {
+                module: module.clone(),
+                book: source.book,
+                chapter: source.chapter,
+                verse: source.verse,
+                book_title: String::new(),
+                book_short: String::new(),
+            };
+            let mut groups = shell::verse_context::module_cross_refs(app_services(cx), &location);
+            let personal = shell::verse_context::user_cross_refs(app_services(cx), &location);
+            if !personal.is_empty() {
+                groups.insert(
+                    0,
+                    shell::verse_context::CrossRefGroup {
+                        module: ModuleId("personal".into()),
+                        label: "Мои параллельные места".into(),
+                        targets: personal,
+                    },
+                );
+            }
+            let add_module = module.clone();
+            let popup = cx.weak_entity();
+            v_flex()
+                .id("parallel-reference-list")
+                .child(
+                    Button::new("parallel-add")
+                        .xsmall()
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::Plus)
+                        .label("Добавить параллельный стих")
+                        .on_click(move |_, window, cx| {
+                            let _ = popup.update(cx, |state, cx| state.dismiss(window, cx));
+                            crate::verse_picker::open_for_personal_cross_ref(
+                                source,
+                                Some(add_module.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+                .gap_2()
+                .p_2()
+                .w((window.viewport_size().width - px(32.))
+                    .min(px(420.))
+                    .max(px(120.)))
+                .max_h((window.viewport_size().height * 0.6).min(px(480.)))
+                .when(groups.is_empty(), |el| {
+                    el.child("Нет параллельных мест для этого стиха.")
+                })
+                .children(groups.iter().enumerate().map(|(index, group)| {
+                    div()
+                        .id(("parallel-source", index))
+                        .child(parallel_group(group, &module, cx))
+                }))
+                .overflow_y_scrollbar()
+        })
+        .into_any_element()
+}
+
 pub(crate) fn with_preview(view: TextView) -> TextView {
     with_preview_in(view, None)
 }

@@ -336,6 +336,42 @@ mod tests {
     }
 
     #[test]
+    fn inserting_before_or_after_splits_one_edge_and_preserves_others() {
+        let store = store();
+        store.chain_upsert("c", "Chain").unwrap();
+        for id in ["a", "b", "branch"] {
+            store.node_upsert(&sample_node(id, "c", vec![])).unwrap();
+        }
+        for target in ["b", "branch"] {
+            store
+                .edge_insert(&ChainEdge {
+                    chain_id: "c".into(),
+                    source_node_id: "a".into(),
+                    target_node_id: target.into(),
+                })
+                .unwrap();
+        }
+        store
+            .insert_node(&sample_node("new", "c", vec![]), Some("a"), Some("b"))
+            .unwrap();
+        let edges = store.edges_for_chain("c").unwrap();
+        let pairs = edges
+            .iter()
+            .map(|edge| (edge.source_node_id.as_str(), edge.target_node_id.as_str()))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            pairs,
+            std::collections::BTreeSet::from([("a", "new"), ("new", "b"), ("a", "branch")])
+        );
+        assert!(
+            store
+                .insert_node(&sample_node("bad", "c", vec![]), Some("a"), Some("b"))
+                .is_err()
+        );
+        assert!(store.node_get("bad").unwrap().is_none());
+    }
+
+    #[test]
     fn node_and_edge_crud_with_cascade() {
         let store = store();
         store.chain_upsert("c1", "Цепочка").unwrap();

@@ -2659,17 +2659,16 @@ impl Render for SettingsPanel {
                 .dropdown_menu(move |mut menu, _, _| {
                     for (page_ix, label) in page_labels.iter().cloned().enumerate() {
                         let weak = weak.clone();
-                        let label = if page_ix == selected_page {
-                            format!("✓ {label}")
-                        } else {
-                            label
-                        };
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            let _ = weak.update(cx, |panel, cx| {
-                                panel.mobile_page = page_ix;
-                                cx.notify();
-                            });
-                        }));
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(page_ix == selected_page)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |panel, cx| {
+                                        panel.mobile_page = page_ix;
+                                        cx.notify();
+                                    });
+                                }),
+                        );
                     }
                     menu
                 })

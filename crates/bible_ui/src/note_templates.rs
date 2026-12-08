@@ -240,7 +240,8 @@ impl Render for NoteTemplatesWindow {
             .child(
                 Button::new("template-new")
                     .small()
-                    .label("+ Новый шаблон")
+                    .icon(gpui_kit::assets::IconName::Plus)
+                    .label("Новый шаблон")
                     .on_click(cx.listener(|this, _, window, cx| this.new_template(window, cx))),
             )
             .children(self.templates.iter().enumerate().map(|(index, template)| {

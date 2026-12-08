@@ -72,18 +72,9 @@ pub fn verse_context(services: &AppServices, location: &CurrentLocation) -> Vers
     );
     let verse_ref = VerseRef::single(location.book, location.chapter, location.verse);
 
+    let cross_refs = module_cross_refs(services, location);
     let modules = services.registry.modules();
     let mut registry = services.registry.lock();
-
-    // Имена книг для подписей — из активного перевода.
-    let books = registry.books_of(&location.module);
-    let book_name = |book_number: i64| -> String {
-        books
-            .iter()
-            .find(|book| book.book_number == book_number)
-            .map(|book| book.short_name.clone())
-            .unwrap_or_else(|| format!("Кн. {book_number}"))
-    };
 
     // Другие переводы этого же стиха.
     let mut translations = Vec::new();
@@ -105,52 +96,6 @@ pub fn verse_context(services: &AppServices, location: &CurrentLocation) -> Vers
                 text,
             });
         }
-    }
-
-    // Параллельные ссылки всех модулей, группами по модулю (без дедупликации,
-    // как в форке: пользователь сворачивает источники сам).
-    let mut cross_refs = Vec::new();
-    for meta in modules
-        .iter()
-        .filter(|m| m.kind == ModuleKind::CrossReferences)
-    {
-        let rows = registry.cross_references_for(
-            &meta.id,
-            location.book,
-            location.chapter,
-            location.verse,
-        );
-        if rows.is_empty() {
-            continue;
-        }
-        let targets = rows
-            .into_iter()
-            .map(|(book_to, chapter_to, verse_start, verse_end, votes)| {
-                let verses = if verse_end > verse_start {
-                    format!("{verse_start}–{verse_end}")
-                } else {
-                    verse_start.to_string()
-                };
-                CrossRefTarget {
-                    reference: VerseRef {
-                        book: bible_domain::ids::BookNumber(book_to),
-                        chapter: chapter_to as u16,
-                        verse: verse_start as u16,
-                        end_verse: (verse_end > verse_start).then_some(verse_end as u16),
-                    },
-                    label: format!("{} {chapter_to}:{verses}", book_name(book_to)),
-                    votes,
-                }
-            })
-            .collect();
-        cross_refs.push(CrossRefGroup {
-            module: meta.id.clone(),
-            label: meta
-                .description
-                .clone()
-                .unwrap_or_else(|| meta.id.to_string()),
-            targets,
-        });
     }
 
     // Комментарии всех модулей, покрывающие стих (диапазон from..=to).
@@ -233,6 +178,69 @@ pub fn verse_context(services: &AppServices, location: &CurrentLocation) -> Vers
     }
 }
 
+/// Module parallel references, shared by the reader, context panel and articles.
+pub fn module_cross_refs(services: &AppServices, location: &CurrentLocation) -> Vec<CrossRefGroup> {
+    let modules = services.registry.modules();
+    let mut registry = services.registry.lock();
+    // Имена книг для подписей — из активного перевода.
+    let books = registry.books_of(&location.module);
+    let book_name = |book_number: i64| -> String {
+        books
+            .iter()
+            .find(|book| book.book_number == book_number)
+            .map(|book| book.short_name.clone())
+            .unwrap_or_else(|| format!("Кн. {book_number}"))
+    };
+
+    // Параллельные ссылки всех модулей, группами по модулю (без дедупликации,
+    // как в форке: пользователь сворачивает источники сам).
+    let mut cross_refs = Vec::new();
+    for meta in modules
+        .iter()
+        .filter(|m| m.kind == ModuleKind::CrossReferences)
+    {
+        let rows = registry.cross_references_for(
+            &meta.id,
+            location.book,
+            location.chapter,
+            location.verse,
+        );
+        if rows.is_empty() {
+            continue;
+        }
+        let targets = rows
+            .into_iter()
+            .map(|(book_to, chapter_to, verse_start, verse_end, votes)| {
+                let verses = if verse_end > verse_start {
+                    format!("{verse_start}–{verse_end}")
+                } else {
+                    verse_start.to_string()
+                };
+                CrossRefTarget {
+                    reference: VerseRef {
+                        book: bible_domain::ids::BookNumber(book_to),
+                        chapter: chapter_to as u16,
+                        verse: verse_start as u16,
+                        end_verse: (verse_end > verse_start).then_some(verse_end as u16),
+                    },
+                    label: format!("{} {chapter_to}:{verses}", book_name(book_to)),
+                    votes,
+                }
+            })
+            .collect();
+        cross_refs.push(CrossRefGroup {
+            module: meta.id.clone(),
+            label: meta
+                .description
+                .clone()
+                .unwrap_or_else(|| meta.id.to_string()),
+            targets,
+        });
+    }
+
+    cross_refs
+}
+
 pub fn user_cross_refs(services: &AppServices, location: &CurrentLocation) -> Vec<CrossRefTarget> {
     let Some(store) = &services.user_cross_refs else {
         return Vec::new();
@@ -269,28 +277,48 @@ pub fn user_cross_refs(services: &AppServices, location: &CurrentLocation) -> Ve
         .collect()
 }
 
-/// Verse positions carrying at least one personal parallel reference.
-pub fn user_cross_ref_marks(
+/// Verse positions carrying parallel references from any installed source.
+pub fn cross_ref_marks(
     services: &AppServices,
     book: bible_domain::ids::BookNumber,
 ) -> std::collections::BTreeSet<(u16, u16)> {
-    let Some(store) = &services.user_cross_refs else {
-        return Default::default();
-    };
-    store.sources_for_book(book).map_or_else(
-        |error| {
-            log::error!("read personal cross-reference marks: {error:#}");
-            Default::default()
-        },
-        |sources| {
-            sources
-                .into_iter()
-                .flat_map(|(chapter, start, end)| {
-                    (start..=end.unwrap_or(start)).map(move |verse| (chapter, verse))
-                })
-                .collect()
-        },
-    )
+    let mut marks: std::collections::BTreeSet<(u16, u16)> = services
+        .user_cross_refs
+        .as_ref()
+        .map(|store| store.sources_for_book(book))
+        .transpose()
+        .map_or_else(
+            |error| {
+                log::error!("read personal cross-reference marks: {error:#}");
+                Default::default()
+            },
+            |sources| {
+                sources
+                    .unwrap_or_default()
+                    .into_iter()
+                    .flat_map(|(chapter, start, end)| {
+                        (start..=end.unwrap_or(start)).map(move |verse| (chapter, verse))
+                    })
+                    .collect()
+            },
+        );
+    let modules = services.registry.modules();
+    let mut registry = services.registry.lock();
+    for module in modules
+        .iter()
+        .filter(|module| module.kind == ModuleKind::CrossReferences)
+    {
+        for (chapter, first, last) in registry.cross_reference_sources(&module.id, book) {
+            if let (Ok(chapter), Ok(first), Ok(last)) = (
+                u16::try_from(chapter),
+                u16::try_from(first),
+                u16::try_from(last),
+            ) {
+                marks.extend((first..=last).map(|verse| (chapter, verse)));
+            }
+        }
+    }
+    marks
 }
 
 pub fn add_user_cross_ref(

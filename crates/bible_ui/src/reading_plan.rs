@@ -352,6 +352,17 @@ impl ReadingPlanPanel {
             .first_day_of_week(Weekday::Mon)
             .label(|kind, value| calendar_label(kind, value))
             .item(move |item, item_state, _, cx| {
+                let item = match item_state.kind() {
+                    CalendarItemKind::Previous => item.child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::ChevronLeft)
+                            .xsmall(),
+                    ),
+                    CalendarItemKind::Next => item.child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::ChevronRight)
+                            .xsmall(),
+                    ),
+                    _ => item,
+                };
                 let is_completed = item_state
                     .date()
                     .is_some_and(|date| completed.contains(&date));
@@ -478,9 +489,11 @@ impl ReadingPlanPanel {
             Button::new("reading-plan-completed-check")
                 .small()
                 .w_full()
-                .when(completed, |button| button.primary())
+                .when(completed, |button| {
+                    button.primary().icon(gpui_kit::assets::IconName::Check)
+                })
                 .label(if completed {
-                    "✓ Прочитано — нажмите, чтобы снять отметку"
+                    "Прочитано — нажмите, чтобы снять отметку"
                 } else {
                     "Отметить выбранный день прочитанным"
                 })
@@ -679,7 +692,7 @@ impl ReadingPlanPanel {
                             .child(
                                 Button::new("plan-remove-section")
                                     .small()
-                                    .label("−")
+                                    .icon(gpui_kit::assets::IconName::Minus)
                                     .disabled(draft.sections.len() <= 1)
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.remove_last_section(cx)),
@@ -692,9 +705,14 @@ impl ReadingPlanPanel {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(draft.sections.len().to_string()),
                             )
-                            .child(Button::new("plan-add-section").small().label("+").on_click(
-                                cx.listener(|this, _, window, cx| this.add_section(window, cx)),
-                            )),
+                            .child(
+                                Button::new("plan-add-section")
+                                    .small()
+                                    .icon(gpui_kit::assets::IconName::Plus)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_section(window, cx)
+                                    })),
+                            ),
                     ),
             )
             .child(sections);
@@ -737,8 +755,7 @@ fn format_date(date: NaiveDate) -> String {
 
 fn calendar_label(kind: CalendarItemKind, value: i32) -> SharedString {
     match kind {
-        CalendarItemKind::Previous => "‹".into(),
-        CalendarItemKind::Next => "›".into(),
+        CalendarItemKind::Previous | CalendarItemKind::Next => "".into(),
         CalendarItemKind::Weekday => ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
             .get(value as usize)
             .copied()

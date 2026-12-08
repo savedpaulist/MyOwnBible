@@ -389,6 +389,8 @@ impl ReadingCursor {
 /// местом, поле утверждения; placement v1 — в конец цепочки (append
 /// ко всем листьям, shell::chains::append_to_chain).
 struct ChainPicker {
+    chosen: Option<shell::chains::ChainView>,
+    insertion: Option<(Option<String>, Option<String>)>,
     /// Стих, который добавляется в цепочку (модуль-независимая ссылка).
     reference: VerseRef,
     chains: Vec<shell::chains::ChainSummary>,
@@ -1257,7 +1259,7 @@ impl ReaderPanel {
             &chapters,
         ));
         self.tag_marks = Rc::new(shell::tags::book_tag_marks(app_services(cx), model.book));
-        self.cross_ref_marks = Rc::new(shell::user_cross_ref_marks(app_services(cx), model.book));
+        self.cross_ref_marks = Rc::new(shell::cross_ref_marks(app_services(cx), model.book));
         self.question_marks = Rc::new(shell::questions::marks(app_services(cx), model.book));
         self.plan_annotations = Rc::new(HashMap::new());
         self.plan_chain_marks = Rc::new(HashMap::new());
@@ -1376,7 +1378,7 @@ impl ReaderPanel {
                 shell::chains::verses_with_chains_in_book(app_services(cx), book.0, &chapters),
             );
             tag_marks.insert(book, shell::tags::book_tag_marks(app_services(cx), book));
-            cross_ref_marks.insert(book, shell::user_cross_ref_marks(app_services(cx), book));
+            cross_ref_marks.insert(book, shell::cross_ref_marks(app_services(cx), book));
             question_marks.insert(book, shell::questions::marks(app_services(cx), book));
         }
         rows.push(Row::PlanCompletion);
@@ -1550,11 +1552,11 @@ impl ReaderPanel {
                     .map(|reading| BookNumber(reading.book))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
-                    .map(|book| (book, shell::user_cross_ref_marks(app_services(cx), book)))
+                    .map(|book| (book, shell::cross_ref_marks(app_services(cx), book)))
                     .collect(),
             );
         } else {
-            self.cross_ref_marks = Rc::new(shell::user_cross_ref_marks(app_services(cx), book));
+            self.cross_ref_marks = Rc::new(shell::cross_ref_marks(app_services(cx), book));
         }
         cx.notify();
     }
@@ -1606,7 +1608,12 @@ impl ReaderPanel {
                 }
             },
         ));
-        window.focus(&filter_input.read(cx).focus_handle(cx), cx);
+        if crate::mobile::is_mobile_layout() {
+            // Opening the picker must not summon the software keyboard.
+            window.focus(&self.focus_handle, cx);
+        } else {
+            window.focus(&filter_input.read(cx).focus_handle(cx), cx);
+        }
         let color = palette::base(bible_domain::tags::DEFAULT_COLOR, cx);
         let new_color = cx.new(|cx| ColorPickerState::new(window, cx).default_value(color));
         let services = app_services(cx);
@@ -1740,7 +1747,16 @@ impl ReaderPanel {
         } else {
             &self.book_short
         };
-        let refs_value = format!("{book} {}:{}", reference.chapter, reference.verse);
+        let refs_value = format!(
+            "{book} {}:{}{}",
+            reference.chapter,
+            reference.verse,
+            reference
+                .end_verse
+                .filter(|end| *end > reference.verse)
+                .map(|end| format!("-{end}"))
+                .unwrap_or_default()
+        );
         let refs_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::tr_static("Ссылки: Ин 3:16, Рим 5:8…"))
@@ -1751,8 +1767,14 @@ impl ReaderPanel {
         let assertion_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(crate::i18n::tr_static("Утверждение…"))
         });
-        window.focus(&filter_input.read(cx).focus_handle(cx), cx);
+        if crate::mobile::is_mobile_layout() {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            window.focus(&filter_input.read(cx).focus_handle(cx), cx);
+        }
         self.chain_picker = Some(ChainPicker {
+            chosen: None,
+            insertion: None,
             reference,
             chains: shell::chains::list_chains(app_services(cx)),
             filter_input,
@@ -1793,7 +1815,19 @@ impl ReaderPanel {
             cx.notify();
             return;
         }
-        match shell::chains::append_to_chain(services, &chain_id, refs, assertion) {
+        let result = if let Some((source, target)) = &picker.insertion {
+            shell::chains::insert_node(
+                services,
+                &chain_id,
+                source.as_deref(),
+                target.as_deref(),
+                refs,
+                assertion,
+            )
+        } else {
+            shell::chains::append_to_chain(services, &chain_id, refs, assertion)
+        };
+        match result {
             Ok(_) => {
                 navigation::notify_chains_changed(cx);
                 self.close_chain_picker(cx);
@@ -1809,6 +1843,57 @@ impl ReaderPanel {
     }
 
     /// Создать цепочку по тексту фильтра и сразу дописать в неё узел.
+    fn chain_picker_choose(&mut self, chain_id: String, cx: &mut Context<Self>) {
+        let result = shell::chains::load_chain(app_services(cx), &chain_id);
+        if let Some(picker) = &mut self.chain_picker {
+            match result {
+                Ok(chain) => {
+                    picker.chosen = chain;
+                    picker.insertion = None;
+                }
+                Err(error) => picker.error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn chain_picker_save_at(
+        &mut self,
+        chain_id: String,
+        node: String,
+        before: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picker) = &mut self.chain_picker {
+            let neighbors = picker
+                .chosen
+                .as_ref()
+                .map(|chain| {
+                    chain
+                        .edges
+                        .iter()
+                        .filter_map(|edge| {
+                            if before && edge.target_node_id == node {
+                                Some(edge.source_node_id.clone())
+                            } else if !before && edge.source_node_id == node {
+                                Some(edge.target_node_id.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let neighbor = (neighbors.len() == 1).then(|| neighbors[0].clone());
+            picker.insertion = Some(if before {
+                (neighbor, Some(node))
+            } else {
+                (Some(node), neighbor)
+            });
+        }
+        self.chain_picker_save(chain_id, cx);
+    }
+
     fn chain_picker_create_and_save(&mut self, cx: &mut Context<Self>) {
         let Some(picker) = &self.chain_picker else {
             return;
@@ -1839,9 +1924,17 @@ impl ReaderPanel {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
-                .placeholder(crate::i18n::tr_static("Введите вопрос"))
+                .placeholder(crate::i18n::tr_static(
+                    "Новый вопрос или поиск существующего…",
+                ))
         });
-        input.read(cx).focus_handle(cx).focus(window, cx);
+        self._subscriptions
+            .push(cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify()));
+        if crate::mobile::is_mobile_layout() {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        }
         self.question_composer = Some(QuestionComposer {
             module,
             reference,
@@ -2574,6 +2667,9 @@ impl ReaderPanel {
                     reading_cursor,
                     show_reading_cursor,
                     *has_critical,
+                    chain_marks
+                        .get(&chapter)
+                        .is_some_and(|verses| verses.contains(&verse)),
                     cross_ref_marks.contains(&(chapter, verse)),
                     verse_number_offset,
                     tag_marks
@@ -2587,9 +2683,6 @@ impl ReaderPanel {
                 // Маркеры справа: ✎ — мой комментарий, • — аннотации или
                 // комментарии в других модулях (только индикатор, §3.6),
                 // ⛓ — стих используется в цепочке (§6.8).
-                let has_chain = chain_marks
-                    .get(&chapter)
-                    .is_some_and(|verses| verses.contains(&verse));
                 let mut markers = h_flex().flex_shrink_0().gap_1().text_xs();
                 if marks.is_some_and(|marks| marks.own_comment) {
                     markers = markers.child(
@@ -2599,23 +2692,17 @@ impl ReaderPanel {
                     );
                 }
                 if marks.is_some_and(|marks| marks.foreign) {
-                    markers =
-                        markers.child(div().text_color(cx.theme().muted_foreground).child("•"));
-                }
-                if has_chain {
-                    // Иконка-ссылка вместо глифа ⛓ (плохо читался, этап 20).
                     markers = markers.child(
-                        Icon::new(gpui_kit::assets::IconName::Link)
-                            .xsmall()
-                            .text_color(cx.theme().accent),
+                        Icon::new(gpui_kit::assets::IconName::Dot)
+                            .size(crate::ui_scale::icon_size(cx))
+                            .text_color(cx.theme().muted_foreground),
                     );
                 }
                 if question_marks.contains(&(chapter, verse)) {
                     markers = markers.child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().accent)
-                            .child("?"),
+                        Icon::new(gpui_kit::assets::IconName::CircleQuestionMark)
+                            .size(crate::ui_scale::icon_size(cx))
+                            .text_color(cx.theme().accent),
                     );
                 }
                 let text_cell: AnyElement = if reading_column_width > 0.0 {
@@ -2663,9 +2750,11 @@ impl ReaderPanel {
             .child(
                 Button::new("finish-reading-plan")
                     .large()
-                    .when(completed, |button| button.primary())
+                    .when(completed, |button| {
+                        button.primary().icon(gpui_kit::assets::IconName::Check)
+                    })
                     .label(if completed {
-                        "✓ Чтение закончено — снять отметку"
+                        "Чтение закончено — снять отметку"
                     } else {
                         "Закончил чтение"
                     })
@@ -3006,6 +3095,7 @@ impl ReaderPanel {
         reading_cursor: Option<&ReadingCursor>,
         show_reading_cursor: bool,
         has_critical: bool,
+        has_chain: bool,
         has_personal_cross_ref: bool,
         verse_number_offset: Pixels,
         tags: &[Tag],
@@ -3597,13 +3687,21 @@ impl ReaderPanel {
             );
         }
 
-        if has_personal_cross_ref {
+        if has_chain {
             spans.push(
-                Icon::new(gpui_kit::assets::IconName::Link2)
-                    .xsmall()
+                Icon::new(gpui_kit::assets::IconName::Link)
+                    .size(crate::ui_scale::icon_size(cx))
                     .text_color(cx.theme().accent)
                     .into_any_element(),
             );
+        }
+        if has_personal_cross_ref && let (Some(module), Some(book)) = (module.clone(), book) {
+            spans.push(crate::verse_preview::parallel_button(
+                ("verse-parallels", row_ix),
+                module,
+                VerseRef::single(book, chapter, verse),
+                cx,
+            ));
         }
         let mut text_flow = h_flex().w_full().min_w_0().flex_wrap().items_baseline();
         if is_hebrew {
@@ -3732,7 +3830,7 @@ impl ReaderPanel {
                     .w(px(32.))
                     .h(px(28.))
                     .px_0()
-                    .label("…")
+                    .icon(gpui_kit::assets::IconName::Ellipsis)
                     .accessibility_label(crate::i18n::tr_static("Контекстное меню слова"))
                     .dropdown_menu(move |menu, _, _| {
                         Self::word_preview_menu(menu, menu_description.clone())
@@ -3806,18 +3904,15 @@ impl ReaderPanel {
 
     /// Содержимое hover-карточки маркера комментария: текст комментария
     /// именно к этому стиху. Запрос — при открытии карточки.
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let control_height = window.rem_size() * 0.875 + px(12.);
         let mobile = crate::mobile::is_mobile_layout();
         let control = |id| {
             h_flex()
                 .id(id)
                 .w(px(if mobile { 120. } else { 156. }))
                 .flex_shrink_0()
-                .h(px(if mobile {
-                    crate::design::TOUCH_TARGET
-                } else {
-                    28.
-                }))
+                .h(control_height)
                 .px_2()
                 .items_center()
                 .min_w_0()
@@ -3841,6 +3936,7 @@ impl ReaderPanel {
                     Button::new("reader-mobile-module")
                         .ghost()
                         .small()
+                        .h(control_height)
                         .w_full()
                         .min_w_0()
                         .px_0()
@@ -3871,6 +3967,7 @@ impl ReaderPanel {
                 .child(
                     Select::new(&self.module_select)
                         .small()
+                        .h(control_height)
                         .appearance(false)
                         .w_full(),
                 )
@@ -3893,37 +3990,31 @@ impl ReaderPanel {
             )
             .on_click(cx.listener(|this, _, window, cx| this.open_navigator(window, cx)));
         let back = Button::new("reader-history-back")
+            .h(control_height)
             .when(mobile, |item| {
                 item.small()
                     .w(px(crate::design::TOUCH_TARGET))
-                    .h(px(crate::design::TOUCH_TARGET))
+                    .h(control_height)
             })
             .when(!crate::mobile::is_mobile_layout(), |item| {
                 item.xsmall().tooltip(crate::i18n::tr_static("Назад"))
             })
             .disabled(!navigation::history_can_back(cx))
             .on_click(|_, _, cx| navigation::history_go_back(cx));
-        let back = if mobile {
-            back.child(div().text_size(px(24.)).child("‹"))
-        } else {
-            back.icon(gpui_kit::component::IconName::ChevronLeft)
-        };
+        let back = back.icon(gpui_kit::component::IconName::ChevronLeft);
         let forward = Button::new("reader-history-forward")
+            .h(control_height)
             .when(mobile, |item| {
                 item.small()
                     .w(px(crate::design::TOUCH_TARGET))
-                    .h(px(crate::design::TOUCH_TARGET))
+                    .h(control_height)
             })
             .when(!crate::mobile::is_mobile_layout(), |item| {
                 item.xsmall().tooltip(crate::i18n::tr_static("Вперёд"))
             })
             .disabled(!navigation::history_can_forward(cx))
             .on_click(|_, _, cx| navigation::history_go_forward(cx));
-        let forward = if mobile {
-            forward.child(div().text_size(px(24.)).child("›"))
-        } else {
-            forward.icon(gpui_kit::component::IconName::ChevronRight)
-        };
+        let forward = forward.icon(gpui_kit::component::IconName::ChevronRight);
         let verse_actions = (mobile && !self.mobile_selected_verses.is_empty())
             .then(|| self.mobile_selected_range())
             .flatten()
@@ -3956,7 +4047,9 @@ impl ReaderPanel {
                 Button::new("mobile-selected-verse-menu")
                     .ghost()
                     .xsmall()
-                    .label(format!("⋯ стих · {count}"))
+                    .icon(gpui_kit::assets::IconName::Ellipsis)
+                    .h(control_height)
+                    .label(format!("стих · {count}"))
                     .accessibility_label(crate::i18n::tr_static("Меню выбранных стихов"))
                     .dropdown_menu(move |menu, _, _| {
                         let menu = Self::verse_context_menu(
@@ -3989,7 +4082,7 @@ impl ReaderPanel {
         h_flex()
             .w_full()
             .px(if mobile { px(4.) } else { px(12.) })
-            .py_2()
+            .py(px(3.))
             .gap(if mobile { px(4.) } else { px(8.) })
             .items_center()
             .border_b_1()
@@ -4049,7 +4142,7 @@ impl ReaderPanel {
     /// Модальный пикер тегов стиха (этап 21): чипы-тоглы, фильтр с
     /// созданием, палитра цвета нового тега. Мутации — через shell,
     /// обновление видно сразу (TagsChanged → маркеры перечитываются).
-    fn render_tag_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tag_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(picker) = &self.tag_picker else {
             return div().into_any_element();
         };
@@ -4184,6 +4277,11 @@ impl ReaderPanel {
         let mut body = v_flex()
             .w(px(440.))
             .max_h(px(480.))
+            .when(crate::mobile::is_mobile_layout(), |body| {
+                body.w_full()
+                    .max_w(px(440.))
+                    .max_h((window.viewport_size().height - px(180.)).clamp(px(160.), px(480.)))
+            })
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
@@ -4247,6 +4345,9 @@ impl ReaderPanel {
             .flex()
             .items_center()
             .justify_center()
+            .when(crate::mobile::is_mobile_layout(), |overlay| {
+                overlay.items_start().pt(px(8.)).px(px(8.))
+            })
             .bg(black().opacity(0.4))
             .on_mouse_down(
                 MouseButton::Left,
@@ -4261,7 +4362,7 @@ impl ReaderPanel {
     /// Модалка «стих → цепочка» (этап 23): выбор/создание цепочки, refs,
     /// утверждение. Клик по цепочке сразу сохраняет (placement v1 — в
     /// конец цепочки), как pick_chain → save в форке, но без стадий.
-    fn render_chain_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_chain_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(picker) = &self.chain_picker else {
             return div().into_any_element();
         };
@@ -4276,7 +4377,7 @@ impl ReaderPanel {
             .chains
             .iter()
             .any(|chain| chain.title.eq_ignore_ascii_case(&filter));
-        let can_create = !filter.is_empty() && !exact_match;
+        let can_create = !filter.is_empty() && !exact_match && picker.chosen.is_none();
         let needle = bible_domain::normalize::normalize(&filter);
         let mut visible: Vec<(u32, shell::chains::ChainSummary)> = picker
             .chains
@@ -4314,7 +4415,7 @@ impl ReaderPanel {
                     .cursor_pointer()
                     .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.chain_picker_save(chain_id.clone(), cx);
+                        this.chain_picker_choose(chain_id.clone(), cx);
                     }))
                     .child(
                         div()
@@ -4329,6 +4430,109 @@ impl ReaderPanel {
                             .child(format!("узлов: {}", chain.node_count)),
                     ),
             );
+        }
+
+        if let Some(chain) = &picker.chosen {
+            let chain_id = chain.id.clone();
+            rows = v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    Button::new("chain-pick-back")
+                        .ghost()
+                        .small()
+                        .label("Выбрать другую цепочку")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(picker) = &mut this.chain_picker {
+                                picker.chosen = None;
+                                picker.insertion = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child(format!("{} — выберите место вставки", chain.title)),
+                )
+                .child(
+                    Button::new("chain-append")
+                        .small()
+                        .label("В конец цепочки")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(picker) = &mut this.chain_picker {
+                                picker.insertion = None;
+                            }
+                            this.chain_picker_save(chain_id.clone(), cx);
+                        })),
+                );
+            for (index, node) in chain.nodes.iter().enumerate() {
+                let before_chain = chain.id.clone();
+                let after_chain = chain.id.clone();
+                let before_node = node.node.id.clone();
+                let after_node = node.node.id.clone();
+                let label = node
+                    .labels
+                    .iter()
+                    .map(|reference| reference.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let before_branch = node.parents > 1;
+                let after_branch = node.children > 1;
+                rows = rows.child(
+                    v_flex()
+                        .id(("chain-position", index))
+                        .p_2()
+                        .gap_1()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded_md()
+                        .child(div().text_sm().child(format!(
+                            "{}. {} {}",
+                            index + 1,
+                            label,
+                            node.node.assertion
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new(("chain-before", index))
+                                        .small()
+                                        .label(if before_branch {
+                                            "До · новая ветвь"
+                                        } else {
+                                            "До"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.chain_picker_save_at(
+                                                before_chain.clone(),
+                                                before_node.clone(),
+                                                true,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("chain-after", index))
+                                        .small()
+                                        .label(if after_branch {
+                                            "После · новая ветвь"
+                                        } else {
+                                            "После"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.chain_picker_save_at(
+                                                after_chain.clone(),
+                                                after_node.clone(),
+                                                false,
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        ),
+                );
+            }
         }
 
         let header = h_flex()
@@ -4361,7 +4565,10 @@ impl ReaderPanel {
 
         let mut body = v_flex()
             .w(px(460.))
-            .max_h(px(560.))
+            .when(crate::mobile::is_mobile_layout(), |body| {
+                body.w_full().max_w(px(460.))
+            })
+            .max_h((window.viewport_size().height - px(180.)).clamp(px(160.), px(560.)))
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
@@ -4388,7 +4595,11 @@ impl ReaderPanel {
                         Button::new("chain-picker-add-verse")
                             .xsmall()
                             .ghost()
-                            .label(crate::i18n::tr_static("+ Добавить ссылку на стих"))
+                            .icon(gpui_kit::assets::IconName::Plus)
+                            .label(
+                                crate::i18n::tr_static("+ Добавить ссылку на стих")
+                                    .trim_start_matches("+ "),
+                            )
                             .on_click({
                                 let input = picker.refs_input.clone();
                                 move |_, window, cx| {
@@ -4443,6 +4654,9 @@ impl ReaderPanel {
             .flex()
             .items_center()
             .justify_center()
+            .when(crate::mobile::is_mobile_layout(), |overlay| {
+                overlay.items_start().pt(px(8.)).px(px(8.))
+            })
             .bg(black().opacity(0.4))
             .on_mouse_down(
                 MouseButton::Left,
@@ -4454,7 +4668,11 @@ impl ReaderPanel {
             .into_any_element()
     }
 
-    fn render_question_composer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_question_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(composer) = &self.question_composer else {
             return div().into_any_element();
         };
@@ -4478,6 +4696,8 @@ impl ReaderPanel {
         let mut card = v_flex()
             .w_full()
             .max_w(px(520.))
+            .max_h((window.viewport_size().height - px(180.)).max(px(160.)))
+            .overflow_y_scrollbar()
             .mx_3()
             .gap_3()
             .p_3()
@@ -4516,6 +4736,53 @@ impl ReaderPanel {
                     .child(place),
             )
             .child(Textarea::new(&composer.input).h(px(96.)));
+        let existing =
+            shell::questions::search(app_services(cx), composer.input.read(cx).value().as_ref())
+                .unwrap_or_default();
+        let source_module = composer.module.clone();
+        let source_reference = composer.reference;
+        card = card
+            .child(
+                div()
+                    .text_sm()
+                    .child("Или добавить стих к существующему вопросу:"),
+            )
+            .child(
+                v_flex()
+                    .id("question-existing-list")
+                    .max_h(px(150.))
+                    .gap_1()
+                    .children(existing.into_iter().map(|question| {
+                        let module = source_module.clone();
+                        Button::new(SharedString::from(format!(
+                            "attach-question-{}",
+                            question.id
+                        )))
+                        .ghost()
+                        .small()
+                        .label(question.question)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match shell::questions::attach_verses(
+                                app_services(cx),
+                                &question.id,
+                                module.clone(),
+                                source_reference,
+                            ) {
+                                Ok(()) => {
+                                    this.close_question_composer(cx);
+                                    navigation::notify_questions_changed(cx);
+                                }
+                                Err(error) => {
+                                    if let Some(form) = &mut this.question_composer {
+                                        form.error = Some(error.to_string());
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                    }))
+                    .overflow_y_scrollbar(),
+            );
         if let Some(error) = &composer.error {
             card = card.child(
                 div()
@@ -4549,6 +4816,9 @@ impl ReaderPanel {
             .flex()
             .items_center()
             .justify_center()
+            .when(crate::mobile::is_mobile_layout(), |overlay| {
+                overlay.items_start().pt(px(8.)).px(px(8.))
+            })
             .bg(black().opacity(0.4))
             .on_mouse_down(
                 MouseButton::Left,
@@ -4578,7 +4848,8 @@ impl ReaderPanel {
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
-                        .child(crate::i18n::tr_static("← Назад"))
+                        .child(Icon::new(gpui_kit::assets::IconName::ArrowLeft).xsmall())
+                        .child(crate::i18n::tr_static("← Назад").trim_start_matches("← "))
                         .on_click(cx.listener(|this, _, _, cx| this.navigator_back(cx))),
                 )
             })
@@ -5238,7 +5509,7 @@ impl Render for ReaderPanel {
         v_flex()
             .size_full()
             .relative()
-            .child(self.render_header(cx))
+            .child(self.render_header(window, cx))
             .children(self.restore_notice.as_ref().map(|notice| {
                 div()
                     .w_full()
@@ -5306,17 +5577,17 @@ impl Render for ReaderPanel {
             .children(
                 self.tag_picker
                     .is_some()
-                    .then(|| self.render_tag_picker(cx)),
+                    .then(|| self.render_tag_picker(window, cx)),
             )
             .children(
                 self.chain_picker
                     .is_some()
-                    .then(|| self.render_chain_picker(cx)),
+                    .then(|| self.render_chain_picker(window, cx)),
             )
             .children(
                 self.question_composer
                     .is_some()
-                    .then(|| self.render_question_composer(cx)),
+                    .then(|| self.render_question_composer(window, cx)),
             )
             .into_any_element()
     }

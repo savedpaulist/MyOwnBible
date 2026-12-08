@@ -5,7 +5,7 @@
 //! рисует и не видит сырой HTML MyBible.
 
 use bible_domain::content::{ContentBlock, ContentInline, TextMarks};
-use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
+use bible_domain::ids::ModuleId;
 use bible_domain::link::LinkTarget;
 
 use crate::services::{AppServices, CurrentLocation};
@@ -127,39 +127,23 @@ pub fn open_cross_references(
         "{label} — {} {}:{}",
         location.book_title, location.chapter, location.verse
     );
-    let mut registry = services.registry.lock();
-    let rows =
-        registry.cross_references_for(module, location.book, location.chapter, location.verse);
-    if rows.is_empty() {
+    let Some(group) = crate::verse_context::module_cross_refs(services, location)
+        .into_iter()
+        .find(|group| &group.module == module)
+    else {
         return ReferenceViewModel::plain(title, "Нет параллельных мест для этого стиха.");
-    }
-    let books = registry.books_of(&location.module);
-    let items = rows
-        .iter()
-        .map(|&(book_to, chapter_to, verse_start, verse_end, votes)| {
-            let book_name = books
-                .iter()
-                .find(|book| book.book_number == book_to)
-                .map(|book| book.short_name.clone())
-                .unwrap_or_else(|| format!("Кн. {book_to}"));
-            let verses = if verse_end > verse_start {
-                format!("{verse_start}–{verse_end}")
-            } else {
-                verse_start.to_string()
-            };
-            let reference = VerseRef {
-                book: BookNumber(book_to),
-                chapter: chapter_to as u16,
-                verse: verse_start as u16,
-                end_verse: (verse_end > verse_start).then_some(verse_end as u16),
-            };
+    };
+    let items = group
+        .targets
+        .into_iter()
+        .map(|target| {
             vec![
                 ContentInline::Link {
-                    target: LinkTarget::Bible(reference),
-                    label: format!("{book_name} {chapter_to}:{verses}"),
+                    target: LinkTarget::Bible(target.reference),
+                    label: target.label,
                 },
                 ContentInline::Text {
-                    text: format!(" ({votes})"),
+                    text: format!(" ({})", target.votes),
                     marks: TextMarks {
                         small: true,
                         ..Default::default()

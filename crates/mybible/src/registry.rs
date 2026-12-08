@@ -598,6 +598,26 @@ impl ModuleRegistry {
         })
     }
 
+    /// Source verse ranges for a whole book, loaded once rather than per row.
+    pub fn cross_reference_sources(
+        &mut self,
+        module: &ModuleId,
+        book: BookNumber,
+    ) -> Vec<(i64, i64, i64)> {
+        let Some(db) = self.db_for(module) else {
+            return Vec::new();
+        };
+        db.with(|conn| {
+            let mut query = conn.select_bound::<i64, (i64, i64, i64)>(
+                "SELECT DISTINCT chapter, verse, CASE WHEN verse_end > verse THEN verse_end ELSE verse END FROM cross_references WHERE book = ?",
+            )?;
+            query(book.0)
+        }).unwrap_or_else(|error| {
+            log::warn!("cross-reference source positions failed for {module}: {error:#}");
+            Vec::new()
+        })
+    }
+
     /// Расшифровка морфологического кода через `morphology_indications`
     /// модуля (architecture.md §6.4). None — нет таблицы или модуль
     /// недоступен; неизвестный код возвращается как есть (Ok-ветка resolve).
@@ -1142,6 +1162,18 @@ mod tests {
 
         let rows = registry.cross_references_for(&module, BookNumber(10), 1, 4);
         assert_eq!(rows, vec![(500, 1, 1, 1, 1)]);
+        let sources = registry.cross_reference_sources(&module, BookNumber(10));
+        assert_eq!(
+            sources
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([(1, 1, 1), (1, 3, 5), (2, 1, 1)])
+        );
+        assert!(
+            registry
+                .cross_reference_sources(&module, BookNumber(20))
+                .is_empty()
+        );
 
         assert!(
             registry

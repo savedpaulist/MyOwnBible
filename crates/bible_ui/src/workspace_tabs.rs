@@ -301,6 +301,14 @@ fn sized_tabs(
                 crate::design::DESKTOP_TAB_WIDTH
             };
             let is_selected = selected == Some(id);
+            let tab_font = window.text_style().font();
+            let tab_font_id = window.text_system().resolve_font(&tab_font);
+            let tab_font_size = window.rem_size() * 0.875;
+            let compact_title_width = window
+                .text_system()
+                .ch_width(tab_font_id, tab_font_size)
+                .unwrap_or(tab_font_size * 0.5)
+                * 6.;
             let closable = group.is_panel_closable(id, cx);
             let close_button = closable.then(|| {
                 let group = group.clone();
@@ -320,7 +328,7 @@ fn sized_tabs(
                 .max_w(px(width))
                 .h(if mobile { px(34.) } else { px(30.) })
                 .gap(px(2.))
-                .pl(px(8.))
+                .pl(if mobile { px(4.) } else { px(8.) })
                 .pr(px(2.))
                 .border_1()
                 .border_color(if is_selected {
@@ -337,20 +345,30 @@ fn sized_tabs(
                 .child(
                     div()
                         .min_w_0()
+                        .when(mobile, |title| title.min_w(compact_title_width))
                         .overflow_hidden()
                         .text_ellipsis()
                         .child(title),
                 )
                 .children(close_button);
             Tab::new()
+                .min_w_0()
                 .max_w(px(width))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .child(tab_content)
                 .selected(is_selected)
-                // Two pixels of the contrasting tab-bar background remain
-                // visible between the rounded tab cards.
-                .when(visible_index > 0, |tab| tab.ml(px(2.)))
+                // Underline TabBar adds a size-dependent native gap. Cancel
+                // it so the actual space between our cards is exactly 1 px.
+                .when(visible_index > 0, |tab| {
+                    let native_gap = match size {
+                        ControlSize::XSmall => 10.,
+                        ControlSize::Small => 12.,
+                        ControlSize::Large => 20.,
+                        _ => 16.,
+                    };
+                    tab.ml(px(1. - native_gap))
+                })
                 .when(closable, |tab| {
                     let group = group.clone();
                     tab.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
@@ -670,7 +688,7 @@ impl TabGroupRenderer for WorkspaceTabBar {
             Button::new(("workspace-mobile-menu", node.as_u64()))
                 .ghost()
                 .small()
-                .w(px(crate::design::TOUCH_TARGET))
+                .w(px(56.))
                 .h(px(crate::design::TOUCH_TARGET))
                 .icon(IconName::Menu)
                 .accessibility_label(crate::i18n::tr(cx, "Левая панель"))

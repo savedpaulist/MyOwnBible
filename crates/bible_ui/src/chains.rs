@@ -710,7 +710,10 @@ impl ChainsPanel {
                     .child(
                         Button::new("chain-create")
                             .small()
-                            .label(crate::i18n::tr_static("+ Новая цепочка"))
+                            .icon(gpui_kit::assets::IconName::Plus)
+                            .label(
+                                crate::i18n::tr_static("+ Новая цепочка").trim_start_matches("+ "),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let title = this.new_chain_input.read(cx).value().to_string();
                                 this.create_chain(title, window, cx);
@@ -775,7 +778,11 @@ impl ChainsPanel {
                 Button::new("chain-add-verse")
                     .xsmall()
                     .ghost()
-                    .label(crate::i18n::tr_static("+ Добавить ссылку на стих"))
+                    .icon(gpui_kit::assets::IconName::Plus)
+                    .label(
+                        crate::i18n::tr_static("+ Добавить ссылку на стих")
+                            .trim_start_matches("+ "),
+                    )
                     .on_click({
                         let input = form.refs_input.clone();
                         move |_, window, cx| {
@@ -890,18 +897,30 @@ impl ChainsPanel {
         let mut markers = h_flex().gap_2();
         if view.parents > 1 {
             markers = markers.child(
-                div()
+                h_flex()
+                    .gap_1()
+                    .items_center()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
                     .text_color(muted)
-                    .child(crate::i18n::tr_static("⩒ слияние")),
+                    .child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::GitMerge)
+                            .xsmall(),
+                    )
+                    .child(crate::i18n::tr_static("⩒ слияние").trim_start_matches("⩒ ")),
             );
         }
         if view.children > 1 {
             markers = markers.child(
-                div()
+                h_flex()
+                    .gap_1()
+                    .items_center()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
                     .text_color(muted)
-                    .child(crate::i18n::tr_static("⩓ ветвь")),
+                    .child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::GitBranch)
+                            .xsmall(),
+                    )
+                    .child(crate::i18n::tr_static("⩓ ветвь").trim_start_matches("⩓ ")),
             );
         }
 
@@ -1048,7 +1067,8 @@ impl ChainsPanel {
                 Button::new(SharedString::from(format!("chain-split-{source}-{target}")))
                     .xsmall()
                     .ghost()
-                    .label(format!("В разрыв → {label}"))
+                    .icon(gpui_kit::assets::IconName::ArrowRight)
+                    .label(format!("В разрыв: {label}"))
                     .when(!crate::mobile::is_mobile_layout(), |item| {
                         item.tooltip(crate::i18n::tr_static("Вставить узел в разрыв этой связи"))
                     })
@@ -1143,7 +1163,7 @@ impl ChainsPanel {
                 Button::new("chain-back")
                     .xsmall()
                     .ghost()
-                    .label("←")
+                    .icon(gpui_kit::assets::IconName::ArrowLeft)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open = None;
                         this.reload_list(cx);
@@ -1154,7 +1174,7 @@ impl ChainsPanel {
                 Button::new("chain-rename")
                     .xsmall()
                     .ghost()
-                    .label("✎")
+                    .icon(gpui_kit::assets::IconName::Pencil)
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(open) = &this.open {
                             let title = open.view.title.clone();
@@ -1172,7 +1192,7 @@ impl ChainsPanel {
                 Button::new("chain-delete")
                     .xsmall()
                     .ghost()
-                    .label("🗑")
+                    .icon(gpui_kit::assets::IconName::Trash)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let Some(open) = &this.open else { return };
                         this.confirm_delete_chain(open.view.id.clone(), true, window, cx);
@@ -1198,7 +1218,8 @@ impl ChainsPanel {
                 .child(
                     Button::new("chain-add-root")
                         .xsmall()
-                        .label(crate::i18n::tr_static("+ Узел"))
+                        .icon(gpui_kit::assets::IconName::Plus)
+                        .label(crate::i18n::tr_static("+ Узел").trim_start_matches("+ "))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.start_form(Placement::Root, window, cx);
                         })),
