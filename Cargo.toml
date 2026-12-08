@@ -98,6 +98,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "MyOwnBible"
+path = "src/main.rs"
+
 [features]
 default = []
 # Runs the Android workspace composition on a desktop GPUI backend.  This is
@@ -123,7 +127,7 @@ embed-resource = "3.0"
 # Bundle metadata is retained for compatible third-party packagers. The
 # supported Catalina workflow uses scripts/build-macos.sh and the same assets.
 [package.metadata.bundle]
-name = "BibleOWN"
+name = "MyOwnBible"
 identifier = "com.bibleown.desktop"
 icon = [
     "resources/branding/windows/mob.ico",

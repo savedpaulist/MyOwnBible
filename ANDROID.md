@@ -1,6 +1,6 @@
 # Android build
 
-BibleOWN uses GPUI Kit directly on Android through `gpui-mobile`; there is no
+MyOwnBible uses GPUI Kit directly on Android through `gpui-mobile`; there is no
 WebView or WASM layer. The desktop executable remains unchanged. Android loads
 the `bibleown_android` Rust `cdylib` from a `NativeActivity`.
 
@@ -22,7 +22,19 @@ The debug APK remains Android-debuggable, but its Rust code uses the
 `android-dev` profile (`opt-level = 2`, stripped debug information) so touch
 scrolling and text layout can be evaluated at realistic speed.
 
-The APK is written to `dist/BibleOWN-debug-arm64-v8a.apk`. Add `-Install` to
+The APK is written to `dist/MyOwnBible-debug-arm64-v8a.apk`. Add `-Install` to
 install it on a connected device with USB debugging enabled. Use `x86_64` for
 an Intel/AMD Android emulator.
+
+## Release builds
+
+```powershell
+.\scripts\build-android.ps1 -Profile release -Abi arm64-v8a
+.\scripts\build-android.ps1 -Profile release -Abi arm64-v8a -EInk
+```
+
+Outputs: `dist/MyOwnBible-release-arm64-v8a.apk` and
+`dist/MyOwnBible-E-ink-release-arm64-v8a.apk`. The application label is
+MyOwnBible. The existing Android package ID and native library name are
+preserved for update compatibility and access to existing user data.
 

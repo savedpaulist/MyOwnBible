@@ -27,7 +27,7 @@ rest="${system_version#*.}"
 minor="${rest%%.*}"
 
 if [ "$major" -lt 10 ] || { [ "$major" -eq 10 ] && [ "$minor" -lt 15 ]; }; then
-  echo "BibleOWN requires macOS 10.15 Catalina or newer (found $system_version)." >&2
+  echo "MyOwnBible requires macOS 10.15 Catalina or newer (found $system_version)." >&2
   exit 1
 fi
 
@@ -79,9 +79,9 @@ else
   profile="debug"
 fi
 
-binary="$output_root/$profile/bibleown"
+binary="$output_root/$profile/MyOwnBible"
 bundle_root="$output_root/$profile/bundle/osx"
-app="$bundle_root/BibleOWN-Catalina.app"
+app="$bundle_root/MyOwnBible-Catalina.app"
 contents="$app/Contents"
 
 if [ ! -f "$binary" ]; then
@@ -114,10 +114,10 @@ fi
 
 # Remove the old cargo-bundle output as well, so Finder cannot accidentally
 # open a stale package whose Info.plist still says macOS 11.
-rm -rf "$bundle_root/BibleOWN.app" "$app"
+rm -rf "$bundle_root/MyOwnBible.app" "$app"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-cp "$binary" "$contents/MacOS/bibleown"
-chmod 755 "$contents/MacOS/bibleown"
+cp "$binary" "$contents/MacOS/MyOwnBible"
+chmod 755 "$contents/MacOS/MyOwnBible"
 cp "resources/branding/macos/mob.icns" "$contents/Resources/mob.icns"
 
 cat > "$contents/Info.plist" <<'PLIST'
@@ -128,9 +128,9 @@ cat > "$contents/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>BibleOWN</string>
+  <string>MyOwnBible</string>
   <key>CFBundleExecutable</key>
-  <string>bibleown</string>
+  <string>MyOwnBible</string>
   <key>CFBundleIconFile</key>
   <string>mob.icns</string>
   <key>CFBundleIdentifier</key>
@@ -138,7 +138,7 @@ cat > "$contents/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>BibleOWN</string>
+  <string>MyOwnBible</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -165,7 +165,7 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$app"
 fi
 
-archive="$bundle_root/BibleOWN-Catalina-$bundle_arch.zip"
+archive="$bundle_root/MyOwnBible-Catalina-$bundle_arch.zip"
 rm -f "$archive"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
 

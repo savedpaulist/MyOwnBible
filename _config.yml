@@ -1,0 +1,30 @@
+title: MyOwnBible
+description: Библия, словари и ваши исследования — в одном рабочем пространстве. Desktop, Android и E-Ink.
+url: https://savedpaulist.github.io
+baseurl: /MyOwnBible
+lang: ru
+markdown: kramdown
+kramdown:
+  input: GFM
+google_site_verification: ""
+exclude:
+  - crates
+  - vendor
+  - android
+  - mobile_flutter
+  - src
+  - scripts
+  - tools
+  - resources
+  - target
+  - dist
+  - Cargo.toml
+  - Cargo.lock
+  - build.rs
+  - README.md
+  - DEVELOPMENT.md
+  - ANDROID.md
+  - UI_DESIGN_AUDIT.md
+  - UI_DESIGN_PLAN.md
+  - LICENSE
+  - OAUTH_PUBLISHING.md

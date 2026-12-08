@@ -25,7 +25,7 @@
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
         android:icon="@drawable/bibleown_icon"
-        android:label="BibleOWN"
+        android:label="MyOwnBible"
         android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@style/BibleOwnTheme">

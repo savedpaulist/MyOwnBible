@@ -109,7 +109,7 @@ if (-not (Test-Path -LiteralPath $sourceApk)) { throw "APK not found at $sourceA
 $dist = Join-Path $projectRoot "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $variant = if ($EInk) { "E-ink-" } else { "" }
-$targetApk = Join-Path $dist "BibleOWN-$variant$Profile-$Abi.apk"
+$targetApk = Join-Path $dist "MyOwnBible-$variant$Profile-$Abi.apk"
 Copy-Item -LiteralPath $sourceApk -Destination $targetApk -Force
 Write-Host "APK: $targetApk"
 

@@ -83,7 +83,7 @@ fn launch(cx: &mut App, mobile_host: bool) {
         } else {
             "com.bibleown.desktop"
         },
-        "BibleOWN",
+        "MyOwnBible",
     );
 
     // Глобальные горячие клавиши (architecture.md §5.5, §6.5): история

@@ -1079,7 +1079,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if crate::mobile::is_mobile_layout() {
-            let location = location_label.unwrap_or_else(|| "BibleOWN".to_string());
+            let location = location_label.unwrap_or_else(|| "MyOwnBible".to_string());
             let bottom = Button::new("mobile-toggle-bottom-panel")
                 .ghost()
                 .xsmall()
@@ -1180,7 +1180,7 @@ impl WorkspaceView {
                     .px_2()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
-                    .child("BibleOWN"),
+                    .child("MyOwnBible"),
             )
             .child(
                 div()
