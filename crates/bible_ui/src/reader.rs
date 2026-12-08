@@ -13,13 +13,16 @@
 //! выделение через границы стихов собирает оконный слой gpui-base,
 //! Ctrl+C обрабатывает Root.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bible_domain::ports::VerseSource as _;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::{SelectableText, TextSelection, TextSelectionCopy, h_flex, v_flex};
+use gpui_kit::component::Icon;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -32,9 +35,12 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _};
-use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+#[derive(Default)]
+struct ReaderLineBounds(RefCell<HashMap<u64, BTreeMap<(usize, usize), Bounds<Pixels>>>>);
+impl Global for ReaderLineBounds {}
 
 use bible_domain::annotations::AnnotationKind;
 use bible_domain::ids::{AnchoredRef, BookNumber, ModuleId, VerseRef};
@@ -528,6 +534,13 @@ impl ReaderPanel {
                 cx,
             );
         }
+        cx.on_release(|this, cx| {
+            cx.global::<ReaderLineBounds>()
+                .0
+                .borrow_mut()
+                .remove(&this.tab_id);
+        })
+        .detach();
         this
     }
 
@@ -585,6 +598,16 @@ impl ReaderPanel {
             .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
         {
             this.load_reading_plan(date, window, cx);
+            if let Some(item_ix) = this.rows.iter().position(|row| {
+                matches!(row,
+                Row::Verse { book, chapter, verse, .. }
+                if book.0 == payload.book && *chapter == payload.chapter && *verse == payload.verse)
+            }) {
+                this.list_state.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+            }
             return this;
         }
         // Пустая вкладка (module == "") переживает перезапуск пустой.
@@ -639,6 +662,9 @@ impl ReaderPanel {
     }
 
     fn build(preferred: Option<ModuleId>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if !cx.has_global::<ReaderLineBounds>() {
+            cx.set_global(ReaderLineBounds::default());
+        }
         // Переводы для выпадающего списка; дефолт — из настроек.
         let translations: Vec<TranslationOption> = app_services(cx)
             .registry
@@ -797,6 +823,18 @@ impl ReaderPanel {
             |this, _, event: &navigation::OpenQuestionComposer, window, cx| {
                 if event.target_tab == this.tab_id {
                     this.open_question_composer(event.module.clone(), event.reference, window, cx);
+                }
+            },
+        ));
+
+        // Настройки изменились: обновляем список переводов (каталог мог
+        subscriptions.push(cx.subscribe(
+            &navigation::bus(cx),
+            |this, _, _: &navigation::ReadingPlanChanged, cx| {
+                if let Some(date) = this.plan_date {
+                    this.plan_completed =
+                        shell::reading_plan::load().is_completed(&date.to_string());
+                    cx.notify();
                 }
             },
         ));
@@ -1016,7 +1054,34 @@ impl ReaderPanel {
     ) {
         match mode {
             shell::settings::HotkeyScrollMode::Page => {
-                let height = self.list_state.viewport_bounds().size.height;
+                let viewport = self.list_state.viewport_bounds();
+                let lines = cx.global::<ReaderLineBounds>().0.borrow();
+                let target = lines
+                    .get(&self.tab_id)
+                    .into_iter()
+                    .flat_map(|rows| rows.iter())
+                    .filter(|((row, _), _)| self.list_state.bounds_for_item(*row).is_some())
+                    .map(|(_, bounds)| bounds)
+                    .filter(|bounds| {
+                        bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()
+                    })
+                    .map(|bounds| bounds.top())
+                    .reduce(|a, b| if down { a.max(b) } else { a.min(b) });
+                let height = target
+                    .map(|y| {
+                        if down {
+                            (y - viewport.top() - px(6.)).max(px(1.))
+                        } else {
+                            let line = lines
+                                .get(&self.tab_id)
+                                .into_iter()
+                                .flat_map(|rows| rows.values())
+                                .find(|bounds| bounds.top() == y)
+                                .map_or(px(24.), |bounds| bounds.size.height);
+                            (viewport.size.height - line - px(6.)).max(px(1.))
+                        }
+                    })
+                    .unwrap_or(viewport.size.height * 0.9);
                 self.list_state
                     .scroll_by(if down { height } else { -height });
             }
@@ -1218,6 +1283,8 @@ impl ReaderPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous_offset =
+            (self.plan_date == Some(date)).then(|| self.list_state.logical_scroll_top());
         let plan = shell::reading_plan::load();
         let Some(module) = shell::reading_plan::resolve_module(app_services(cx), &plan) else {
             self.error = Some("Для плана чтения не найден модуль Библии".to_string());
@@ -1341,10 +1408,11 @@ impl ReaderPanel {
         self.question_marks = Rc::default();
         self.sync_module_select(window, cx);
         self.list_state.reset(self.rows.len());
-        self.list_state.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        });
+        self.list_state
+            .scroll_to(previous_offset.unwrap_or(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            }));
         self.publish_location(cx);
         cx.notify();
     }
@@ -1364,6 +1432,7 @@ impl ReaderPanel {
             Ok(()) => {
                 self.plan_completed = completed;
                 self.error = None;
+                navigation::bus(cx).update(cx, |_, cx| cx.emit(navigation::ReadingPlanChanged));
             }
             Err(error) => {
                 self.error = Some(format!("Не удалось сохранить выполнение плана: {error:#}"));
@@ -2278,6 +2347,7 @@ impl ReaderPanel {
         _current_book_short: &str,
         reading_font: &str,
         reading_size: f32,
+        verse_number_offset: Pixels,
         reading_line_spacing: f32,
         reading_column_width: f32,
         module_is_hebrew: bool,
@@ -2504,6 +2574,8 @@ impl ReaderPanel {
                     reading_cursor,
                     show_reading_cursor,
                     *has_critical,
+                    cross_ref_marks.contains(&(chapter, verse)),
+                    verse_number_offset,
                     tag_marks
                         .get(&(chapter, verse))
                         .map(Vec::as_slice)
@@ -2534,13 +2606,6 @@ impl ReaderPanel {
                     // Иконка-ссылка вместо глифа ⛓ (плохо читался, этап 20).
                     markers = markers.child(
                         Icon::new(gpui_kit::assets::IconName::Link)
-                            .xsmall()
-                            .text_color(cx.theme().accent),
-                    );
-                }
-                if cross_ref_marks.contains(&(chapter, verse)) {
-                    markers = markers.child(
-                        Icon::new(gpui_kit::assets::IconName::Link2)
                             .xsmall()
                             .text_color(cx.theme().accent),
                     );
@@ -2699,7 +2764,7 @@ impl ReaderPanel {
                                     )))
                                     .ghost()
                                     .xsmall()
-                                    .icon(IconName::Close)
+                                    .icon(gpui_kit::assets::IconName::X)
                                     .when(!crate::mobile::is_mobile_layout(), |item| {
                                         item.tooltip(crate::i18n::tr(cx, "Снять"))
                                     })
@@ -2941,6 +3006,8 @@ impl ReaderPanel {
         reading_cursor: Option<&ReadingCursor>,
         show_reading_cursor: bool,
         has_critical: bool,
+        has_personal_cross_ref: bool,
+        verse_number_offset: Pixels,
         tags: &[Tag],
         marks: Option<&shell::VerseMarks>,
         cx: &App,
@@ -2987,7 +3054,16 @@ impl ReaderPanel {
         spans.push(
             div()
                 .mr_1()
-                .text_xs()
+                .relative()
+                .top(-verse_number_offset)
+                .text_size(px({
+                    let settings = app_services(cx).settings.read();
+                    if settings.verse_number_font_size > 0.0 {
+                        settings.verse_number_font_size * settings.interface_scale
+                    } else {
+                        12.0 * settings.interface_scale
+                    }
+                }))
                 .text_color(cx.theme().muted_foreground)
                 .child(verse.to_string())
                 .into_any_element(),
@@ -3389,7 +3465,18 @@ impl ReaderPanel {
                 );
             }
 
-            spans.push(word_span.into_any_element());
+            spans.push(
+                word_span
+                    .on_prepaint(move |bounds, _, cx| {
+                        cx.global::<ReaderLineBounds>()
+                            .0
+                            .borrow_mut()
+                            .entry(tab_id)
+                            .or_default()
+                            .insert((row_ix, id), bounds);
+                    })
+                    .into_any_element(),
+            );
 
             if !trailing_text.is_empty() {
                 let trailing_id = row_ix * CHUNK_BUDGET + spans.len();
@@ -3510,6 +3597,14 @@ impl ReaderPanel {
             );
         }
 
+        if has_personal_cross_ref {
+            spans.push(
+                Icon::new(gpui_kit::assets::IconName::Link2)
+                    .xsmall()
+                    .text_color(cx.theme().accent)
+                    .into_any_element(),
+            );
+        }
         let mut text_flow = h_flex().w_full().min_w_0().flex_wrap().items_baseline();
         if is_hebrew {
             text_flow = text_flow.flex_row_reverse().text_right();
@@ -4082,7 +4177,7 @@ impl ReaderPanel {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
-                    .child("✕")
+                    .child(Icon::new(gpui_kit::assets::IconName::X).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| this.close_tag_picker(cx))),
             );
 
@@ -4260,7 +4355,7 @@ impl ReaderPanel {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
-                    .child("✕")
+                    .child(Icon::new(gpui_kit::assets::IconName::X).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| this.close_chain_picker(cx))),
             );
 
@@ -4405,7 +4500,7 @@ impl ReaderPanel {
                         Button::new("close-question-composer")
                             .ghost()
                             .small()
-                            .icon(IconName::Close)
+                            .icon(gpui_kit::assets::IconName::X)
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.close_question_composer(cx)),
                             ),
@@ -4506,7 +4601,7 @@ impl ReaderPanel {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
-                    .child("✕")
+                    .child(Icon::new(gpui_kit::assets::IconName::X).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| this.close_navigator(cx))),
             )
     }
@@ -4823,16 +4918,28 @@ impl Panel for ReaderPanel {
         } else if self.book_title.is_empty() {
             crate::i18n::tr_static("Чтение").to_string()
         } else if self.book_short.is_empty() {
-            self.book_title.clone()
+            format!(
+                "{} {}:{}",
+                self.book_title, self.position.0, self.position.1
+            )
         } else {
-            // Короткое имя книги — компактные вкладки (этап 20).
-            self.book_short.clone()
+            // On mobile the tab is also the compact location indicator.
+            format!(
+                "{} {}:{}",
+                self.book_short, self.position.0, self.position.1
+            )
         }
     }
 }
 
 impl Render for ReaderPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        cx.global::<ReaderLineBounds>()
+            .0
+            .borrow_mut()
+            .entry(self.tab_id)
+            .or_default()
+            .clear();
         if let Some(usage) = self.usage.clone() {
             // Do not keep the reader header or Bible body behind the graph.
             // The owning tab group is zoomed while active, so this opaque
@@ -4950,7 +5057,40 @@ impl Render for ReaderPanel {
             let mut reading_text_style = window.text_style();
             if reading_size > 0.0 {
                 reading_text_style.font_size = px(reading_size).into();
+            } else {
+                reading_text_style.font_size =
+                    px(14.0 * app_services(cx).settings.read().interface_scale).into();
             }
+            if !reading_font.is_empty() {
+                reading_text_style.font_family = reading_font.clone().into();
+            }
+            let mut number_style = reading_text_style.clone();
+            {
+                let settings = app_services(cx).settings.read();
+                let size = if settings.verse_number_font_size > 0.0 {
+                    settings.verse_number_font_size
+                } else {
+                    12.0
+                };
+                number_style.font_size = px(size * settings.interface_scale).into();
+            }
+            let font_id = window
+                .text_system()
+                .resolve_font(&reading_text_style.font());
+            let main_height = reading_text_style.line_height_in_pixels(window.rem_size());
+            let number_height = number_style.line_height_in_pixels(window.rem_size());
+            let main_baseline = window.text_system().baseline_offset(
+                font_id,
+                reading_text_style.font_size.to_pixels(window.rem_size()),
+                main_height,
+            );
+            let number_baseline = window.text_system().baseline_offset(
+                font_id,
+                number_style.font_size.to_pixels(window.rem_size()),
+                number_height,
+            );
+            let verse_number_offset =
+                (main_height - main_baseline) - (number_height - number_baseline);
             self.list_state.set_last_line_at_top(Some(
                 reading_text_style.line_height_in_pixels(window.rem_size()),
             ));
@@ -4997,6 +5137,7 @@ impl Render for ReaderPanel {
                     &book_short,
                     &reading_font,
                     reading_size,
+                    verse_number_offset,
                     reading_line_spacing,
                     reading_column_width,
                     module_is_hebrew,
@@ -5014,7 +5155,15 @@ impl Render for ReaderPanel {
                 )
             })
             .with_sizing_behavior(ListSizingBehavior::Auto)
+            .pt(px(6.))
             .size_full();
+            let position_reader = cx.weak_entity();
+            let position_list = self.list_state.clone();
+            let position_rows = self.rows.clone();
+            let observed_top =
+                window.use_keyed_state(("reader-observed-scroll-top", self.tab_id), cx, |_, _| {
+                    Cell::new(None)
+                });
             div()
                 .relative()
                 .size_full()
@@ -5039,7 +5188,50 @@ impl Render for ReaderPanel {
                     }
                 }))
                 .child(verses)
-                .vertical_scrollbar(&self.list_state)
+                .child(
+                    gpui_kit::component::scroll::Scrollbar::vertical(&self.list_state)
+                        .mode(if crate::mobile::is_mobile_layout() {
+                            gpui_kit::component::scroll::ScrollbarMode::Scrolling
+                        } else {
+                            gpui_kit::component::scroll::ScrollbarMode::Hover
+                        })
+                        .styles(|styles| {
+                            styles
+                                .track(|style| {
+                                    style
+                                        .bg(transparent_black())
+                                        .border_color(transparent_black())
+                                })
+                                .track_hover(|style| {
+                                    style
+                                        .bg(transparent_black())
+                                        .border_color(transparent_black())
+                                })
+                                .track_active(|style| {
+                                    style
+                                        .bg(transparent_black())
+                                        .border_color(transparent_black())
+                                })
+                                .thumb(|style| style.bg(cx.theme().foreground.opacity(0.35)))
+                                .thumb_hover(|style| style.bg(cx.theme().foreground.opacity(0.5)))
+                                .thumb_active(|style| style.bg(cx.theme().foreground.opacity(0.6)))
+                        }),
+                )
+                // Hardware keys and scrollbar dragging can move ListState
+                // without the wheel handler. Read the settled layout, rather
+                // than relying on a particular input event or device backend.
+                .on_prepaint(move |_, window, cx| {
+                    let top = position_list.logical_scroll_top().item_ix;
+                    let snapshot = (top, Rc::as_ptr(&position_rows) as usize);
+                    if observed_top.read(cx).replace(Some(snapshot)) == Some(snapshot) {
+                        return;
+                    }
+                    window.defer(cx, move |window, cx| {
+                        let _ = position_reader.update(cx, |reader, cx| {
+                            reader.sync_position_to(top, window, cx);
+                        });
+                    });
+                })
                 .into_any_element()
         };
 

@@ -95,6 +95,19 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
+    pub(crate) fn toggle_mobile_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.mobile_sidebar_open = !self.mobile_sidebar_open;
+        if self.mobile_sidebar_open {
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.show_content(cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_mobile_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_dock(context_dock_placement(), window, cx);
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (dock_area, skin) = crate::workspace_tabs::dock_area(DOCK_ID, DOCK_VERSION, window, cx);
         // Крестик на каждой вкладке для быстрого закрытия (по умолчанию в
@@ -211,6 +224,8 @@ impl WorkspaceView {
             &crate::navigation::bus(cx),
             window,
             |this, _, _: &crate::navigation::CloseContextDock, window, cx| {
+                this.dock_area
+                    .update(cx, |area, cx| area.set_zoomed_out(window, cx));
                 if this
                     .dock_area
                     .read(cx)
@@ -1259,7 +1274,10 @@ impl Render for WorkspaceView {
         // render до ~0,9 МБ (временные объекты цепочки живут до конца
         // statement'а) — приложение падало с переполнением стека при
         // добавлении очередной кнопки.
-        let title_bar = self.render_title_bar(can_back, can_forward, location_label, cx);
+        // On Android the tab strip owns the location label and the mobile
+        // chrome buttons, so a separate title row would only duplicate them.
+        let title_bar = (!crate::mobile::is_mobile_layout())
+            .then(|| self.render_title_bar(can_back, can_forward, location_label, cx));
         // The bottom status strip is intentionally gone. The search lives in
         // the left sidebar; the right edge keeps one persistent collapse
         // control so the context panel is always discoverable.
@@ -1335,7 +1353,7 @@ impl Render for WorkspaceView {
                 crate::mobile::is_mobile_layout()
                     .then(|| div().h(px(32.)).flex_shrink_0().bg(cx.theme().background)),
             )
-            .child(title_bar)
+            .children(title_bar)
             .child(
                 // Левая менюшка (этап 15) — вне DockArea: узкая полоса
                 // пунктов + контент выбранного пункта фиксированной ширины.

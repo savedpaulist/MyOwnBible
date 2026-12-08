@@ -689,7 +689,7 @@ impl ChainsPanel {
                         Button::new(SharedString::from(format!("chain-del-{id_for_delete}")))
                             .xsmall()
                             .ghost()
-                            .label("✕")
+                            .icon(gpui_kit::assets::IconName::X)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.confirm_delete_chain(id_for_delete.clone(), false, window, cx);
                             })),
@@ -973,7 +973,7 @@ impl ChainsPanel {
                 Button::new(SharedString::from(format!("chain-node-del-{delete_id}")))
                     .xsmall()
                     .ghost()
-                    .icon(IconName::Close)
+                    .icon(gpui_kit::assets::IconName::X)
                     .text_color(cx.theme().danger)
                     .when(!crate::mobile::is_mobile_layout(), |item| {
                         item.tooltip(crate::i18n::tr_static("Удалить"))

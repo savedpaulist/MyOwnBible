@@ -1205,7 +1205,7 @@ impl SettingsPanel {
         }
         let count = shell::settings::rescan_modules(app_services(cx));
         let services = crate::services::app_services_arc(cx);
-        cx.background_spawn(async move { shell::search::warm_indexes(&services) })
+        cx.background_spawn(async move { shell::search::force_reindex_all(&services) })
             .detach();
         self.status = Some(format!(
             "Каталог модулей применён. Найдено модулей: {count}."
@@ -2219,6 +2219,22 @@ impl SettingsPanel {
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Размер основного текста иврита, греческого и переводов Библии.")),
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Размер номера стиха"),
+                            SettingField::dropdown(
+                                Self::font_size_options(true),
+                                |cx: &App| {
+                                    let size = app_services(cx).settings.read().verse_number_font_size;
+                                    if size > 0.0 { format!("{}", size.round() as u32).into() } else { "".into() }
+                                },
+                                |value, cx| {
+                                    let size = value.parse::<f32>().unwrap_or(0.0).clamp(0.0, 40.0);
+                                    if Self::persist_settings(cx, move |s| s.verse_number_font_size = size) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        ),
                     ]),
                     SettingGroup::new().title(crate::i18n::tr(cx, "График употребляемости")).items([
                         SettingItem::new(

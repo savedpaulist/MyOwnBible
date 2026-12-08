@@ -1059,7 +1059,7 @@ impl VersePicker {
 }
 
 impl Render for VersePicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let browse = self.input.read(cx).value().trim().is_empty();
         v_flex()
             .gap_2()
@@ -1072,7 +1072,7 @@ impl Render for VersePicker {
             .child(
                 div()
                     .h(if crate::mobile::is_mobile_layout() {
-                        px(560.)
+                        (window.viewport_size().height - px(230.)).clamp(px(160.), px(560.))
                     } else {
                         px(340.)
                     })

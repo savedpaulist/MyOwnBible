@@ -1112,7 +1112,7 @@ impl SearchPanel {
                     div()
                         .p_3()
                         .text_color(muted_fg)
-                        .child(crate::i18n::tr(cx, "Совпадений не найдено.")),
+                        .child(crate::i18n::tr(cx, "Ничего не найдено")),
                 )
                 .into_any_element();
         }

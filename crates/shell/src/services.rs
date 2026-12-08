@@ -106,7 +106,8 @@ impl AppServices {
         )
         .map_err(|error| log::error!("user cross references unavailable: {error:#}"))
         .ok();
-        let search_index = match mybible::SearchIndex::open(&app_state::paths::index_db_file()) {
+        let search_index = match mybible::SearchIndex::open(&settings.modules_dir.join("index.db"))
+        {
             Ok(index) => Some(index),
             Err(error) => {
                 log::error!("search index unavailable: {error:#}");

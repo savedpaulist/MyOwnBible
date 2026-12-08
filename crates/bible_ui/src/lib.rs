@@ -167,10 +167,11 @@ fn launch(cx: &mut App, mobile_host: bool) {
         .detach();
     }
 
-    if !services::app_services_arc(cx)
-        .settings
-        .read()
-        .initial_setup_completed
+    if !mobile_host
+        && !services::app_services_arc(cx)
+            .settings
+            .read()
+            .initial_setup_completed
     {
         settings::open_settings_window(cx);
     }

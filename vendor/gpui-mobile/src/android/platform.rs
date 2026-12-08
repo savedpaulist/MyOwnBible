@@ -74,8 +74,27 @@ fn bundled_fonts_only() -> bool {
     BUNDLED_FONTS_ONLY.load(Ordering::SeqCst)
 }
 
-const BUNDLED_UI_FONT: &[u8] =
-    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoSans-Regular.ttf");
+const BUNDLED_TEXT_FONTS: &[&[u8]] = &[
+    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoSans-Regular.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/Arial-Regular.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/Arial-Bold.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/TimesNewRoman-Regular.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/TimesNewRoman-Bold.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/XCharter-Regular.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/XCharter-Bold.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/XCharter-Italic.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/XCharter-BoldItalic.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/CharisSIL-Regular.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/GentiumPlus-Regular.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/Literata-Variable.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoSans-Variable.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoSerif-Variable.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoSansHebrew-Variable.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoSerifHebrew-Variable.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/NotoRashiHebrew-Variable.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/SourceSans3-Variable.ttf"),
+    include_bytes!("../../../../android/app/src/main/assets/fonts/SourceSerif4-Variable.ttf"),
+];
 
 // ── stub: clipboard ───────────────────────────────────────────────────────────
 
@@ -353,9 +372,12 @@ impl AndroidPlatform {
         } else {
             CosmicTextSystem::new("Noto Sans")
         });
-        if let Err(error) = text_system.add_fonts(vec![std::borrow::Cow::Borrowed(BUNDLED_UI_FONT)])
-        {
-            log::warn!("failed to add bundled Noto Sans UI font: {error:#}");
+        let bundled_fonts = BUNDLED_TEXT_FONTS
+            .iter()
+            .map(|font| std::borrow::Cow::Borrowed(*font))
+            .collect();
+        if let Err(error) = text_system.add_fonts(bundled_fonts) {
+            log::warn!("failed to add bundled BibleOWN fonts: {error:#}");
         }
 
         // Load Android system fonts so GPUI's fallback chain can resolve.

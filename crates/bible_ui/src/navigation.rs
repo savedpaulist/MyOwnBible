@@ -167,6 +167,8 @@ pub struct SettingsChanged;
 
 pub struct UserDataSynced;
 
+pub struct ReadingPlanChanged;
+
 /// Запрос поиска из другой панели (кнопки «Искать слово»/«Искать Strong's»
 /// секции «Слово»). WorkspaceView раскрывает панель поиска и публикует
 /// `SearchExecute` — разделение нужно, чтобы только что созданная панель
@@ -336,6 +338,7 @@ impl EventEmitter<ReaderActivated> for Navigation {}
 impl EventEmitter<AnnotationsChanged> for Navigation {}
 impl EventEmitter<SettingsChanged> for Navigation {}
 impl EventEmitter<UserDataSynced> for Navigation {}
+impl EventEmitter<ReadingPlanChanged> for Navigation {}
 impl EventEmitter<SearchRequested> for Navigation {}
 impl EventEmitter<SearchExecute> for Navigation {}
 impl EventEmitter<OpenChain> for Navigation {}

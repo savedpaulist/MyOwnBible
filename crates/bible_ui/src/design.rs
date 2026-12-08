@@ -20,8 +20,7 @@ pub const RADIUS: f32 = 8.0;
 /// supported 360 px viewport (16 px outer insets and two 4 px gaps).
 pub const MOBILE_STEPPER_LABEL_WIDTH: f32 = 232.0;
 
-/// Fixed tab widths keep the close button and the next tab at a stable x
-/// coordinate while titles change. Desktop has room for a little more text;
-/// mobile deliberately keeps two tabs partially discoverable on screen.
-pub const MOBILE_TAB_WIDTH: f32 = 180.0;
-pub const DESKTOP_TAB_WIDTH: f32 = 240.0;
+/// Maximum tab widths. Short titles keep their natural width; long titles are
+/// truncated so several tabs remain visible on narrow screens.
+pub const MOBILE_TAB_WIDTH: f32 = 150.0;
+pub const DESKTOP_TAB_WIDTH: f32 = 210.0;

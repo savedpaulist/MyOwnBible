@@ -80,6 +80,13 @@ impl ReadingPlanPanel {
                 cx.notify();
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &navigation::bus(cx),
+            |this, _, _: &navigation::ReadingPlanChanged, cx| {
+                this.plan = shell::reading_plan::load();
+                cx.notify();
+            },
+        ));
         Self {
             plan,
             draft: None,
@@ -259,7 +266,10 @@ impl ReadingPlanPanel {
             }
         };
         match shell::reading_plan::set_completed(&mut self.plan, date, readings, !completed) {
-            Ok(()) => self.error = None,
+            Ok(()) => {
+                self.error = None;
+                navigation::bus(cx).update(cx, |_, cx| cx.emit(navigation::ReadingPlanChanged));
+            }
             Err(error) => self.error = Some(format!("Не удалось сохранить отметку: {error:#}")),
         }
         cx.notify();
@@ -620,7 +630,7 @@ impl ReadingPlanPanel {
                         Button::new("cancel-reading-plan-edit")
                             .ghost()
                             .small()
-                            .icon(IconName::Close)
+                            .icon(gpui_kit::assets::IconName::X)
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
                     ),
             )

@@ -467,7 +467,10 @@ fn fuzzy_expr(
             format!("( {} )", terms.join(" OR "))
         });
     }
-    Ok(Some((clauses.join(" "), corrections)))
+    // FTS5 accepts implicit AND between ordinary terms, but not reliably
+    // between parenthesized fallback groups. A multi-word typo search could
+    // otherwise fail with `fts5: syntax error near "("`.
+    Ok(Some((clauses.join(" AND "), corrections)))
 }
 
 fn group_hits_by_module<T: Clone>(
@@ -524,7 +527,7 @@ fn queue_indexes(
                     | ModuleKind::GeneralDictionary
                     | ModuleKind::Commentary
             ) && (force || index.needs_refresh(meta))
-                && pending.lock().insert(meta.id.to_string())
+                && (pending.lock().insert(meta.id.to_string()) || force)
         })
         .collect();
     if jobs.is_empty() {
@@ -792,6 +795,24 @@ mod tests {
     }
 
     #[test]
+    fn partial_multiword_query_finds_word_prefixes() {
+        let temp = TempDir::new("partial-prefixes");
+        write_module(&temp.0, "T");
+        let path = temp.0.join("T.sqlite3");
+        let connection = Connection::open_file(path.to_str().unwrap());
+        connection
+            .exec("INSERT INTO verses VALUES(500, 8, 12, 'Бог сказал людям')")
+            .unwrap()()
+        .unwrap();
+        drop(connection);
+        let services = services(&temp.0);
+
+        let result = search_translations_partial(&services, "Бо сказ", Corpus::All).unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].text, "Бог сказал людям");
+    }
+
+    #[test]
     fn fuzzy_expression_quotes_sqlite_vocabulary_as_data() {
         let words = vec!["хром".to_string(), "слеп".to_string()];
         let expression = fuzzy_expr(&words, |word| {
@@ -803,7 +824,22 @@ mod tests {
         .unwrap()
         .unwrap()
         .0;
-        assert_eq!(expression, r#"хромые "слепые\люди""#);
+        assert_eq!(expression, r#"хромые AND "слепые\люди""#);
+    }
+
+    #[test]
+    fn multiword_fuzzy_groups_are_joined_with_explicit_and() {
+        let words = vec!["бо".to_string(), "сказ".to_string()];
+        let expression = fuzzy_expr(&words, |word| {
+            Ok(match word {
+                "бо" => vec!["бог".to_string(), "бога".to_string()],
+                _ => vec!["сказал".to_string(), "сказано".to_string()],
+            })
+        })
+        .unwrap()
+        .unwrap()
+        .0;
+        assert_eq!(expression, "( бог OR бога ) AND ( сказал OR сказано )");
     }
 
     #[test]

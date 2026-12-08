@@ -1438,7 +1438,7 @@ impl ContextPanel {
             .small()
             .w(px(crate::design::TOUCH_TARGET))
             .h(px(crate::design::TOUCH_TARGET))
-            .icon(IconName::Close)
+            .icon(gpui_kit::assets::IconName::X)
             .accessibility_label(crate::i18n::tr_static("Закрыть нижнюю панель"))
             .on_click(|_, _, cx| navigation::request_close_context_dock(cx));
 

@@ -281,6 +281,7 @@ fn sized_tabs(
     }
     let handle = handle.clone();
     let active_panel = group.active_panel().cloned();
+    let mobile = crate::mobile::is_mobile_layout();
     let selected = active_panel.as_ref().map(|panel| panel.panel_id(cx));
     let visible: Vec<_> = group
         .panels()
@@ -299,12 +300,40 @@ fn sized_tabs(
             } else {
                 crate::design::DESKTOP_TAB_WIDTH
             };
-            Tab::new()
-                .w(px(width))
-                .min_w(px(width))
+            let is_selected = selected == Some(id);
+            let closable = group.is_panel_closable(id, cx);
+            let close_button = closable.then(|| {
+                let group = group.clone();
+                Button::new(("workspace-sized-tab-close", index))
+                    .ghost()
+                    .xsmall()
+                    .when(mobile, |button| button.w(px(28.)).h(px(28.)))
+                    .icon(gpui_kit::assets::IconName::X)
+                    .accessibility_label(crate::i18n::tr(cx, "Закрыть вкладку"))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        group.close(id, window, cx);
+                    })
+            });
+            let tab_content = h_flex()
+                .min_w_0()
                 .max_w(px(width))
-                .flex_shrink_0()
-                .overflow_hidden()
+                .h(if mobile { px(34.) } else { px(30.) })
+                .gap(px(2.))
+                .pl(px(8.))
+                .pr(px(2.))
+                .border_1()
+                .border_color(if is_selected {
+                    cx.theme().primary.opacity(0.65)
+                } else {
+                    cx.theme().border.opacity(0.8)
+                })
+                .rounded_md()
+                .bg(if is_selected {
+                    cx.theme().tab_active
+                } else {
+                    cx.theme().secondary.opacity(0.58)
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -312,36 +341,22 @@ fn sized_tabs(
                         .text_ellipsis()
                         .child(title),
                 )
-                .selected(selected == Some(id))
-                .when(visible_index > 0, |tab| {
-                    tab.prefix(div().w(px(1.)).h_4().bg(cx.theme().border.opacity(0.85)))
-                })
-                .when(group.is_panel_closable(id, cx), |tab| {
+                .children(close_button);
+            Tab::new()
+                .max_w(px(width))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(tab_content)
+                .selected(is_selected)
+                // Two pixels of the contrasting tab-bar background remain
+                // visible between the rounded tab cards.
+                .when(visible_index > 0, |tab| tab.ml(px(2.)))
+                .when(closable, |tab| {
                     let group = group.clone();
                     tab.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                         cx.stop_propagation();
                         group.close(id, window, cx);
                     })
-                })
-                .when(group.is_panel_closable(id, cx), |tab| {
-                    let group = group.clone();
-                    tab.suffix(
-                        Button::new(("workspace-sized-tab-close", index))
-                            .ghost()
-                            .when(crate::mobile::is_mobile_layout(), |button| {
-                                button
-                                    .small()
-                                    .w(px(crate::design::TOUCH_TARGET))
-                                    .h(px(crate::design::TOUCH_TARGET))
-                            })
-                            .when(!crate::mobile::is_mobile_layout(), |button| button.xsmall())
-                            .icon(IconName::Close)
-                            .accessibility_label(crate::i18n::tr(cx, "Закрыть вкладку"))
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                group.close(id, window, cx);
-                            }),
-                    )
                 })
                 .on_click({
                     let group = group.clone();
@@ -386,8 +401,8 @@ fn sized_tabs(
     let drop_target = div()
         .id("workspace-tab-end")
         .h_full()
-        .flex_1()
-        .min_w_12()
+        .flex_shrink_0()
+        .w(px(2.))
         .when(group.is_droppable(), |target| {
             target
                 .drag_over::<DragPanel>(|target, _, _, cx| target.bg(cx.theme().tokens.drop_target))
@@ -456,6 +471,7 @@ fn sized_tabs(
                 }))
         });
     let bar = TabBar::new("workspace-sized-tabs")
+        .underline()
         .with_size(size)
         .track_scroll(&handle)
         .children(tabs)
@@ -468,9 +484,9 @@ fn sized_tabs(
     // tab. This is especially important across two existing split groups.
     div()
         .id(("workspace-tab-strip-drop", group.node().as_u64()))
-        .w_full()
         .min_w_0()
         .h_full()
+        .when(!mobile, |strip| strip.w_full())
         .when(group.is_droppable(), |strip| {
             strip
                 .drag_over::<DragPanel>(|strip, _, _, cx| strip.bg(cx.theme().tokens.drop_target))
@@ -606,10 +622,7 @@ impl TabGroupRenderer for WorkspaceTabBar {
         let plus = Button::new(("workspace-new-tab", node.as_u64()))
             .ghost()
             .when(crate::mobile::is_mobile_layout(), |button| {
-                button
-                    .small()
-                    .w(px(crate::design::TOUCH_TARGET))
-                    .h(px(crate::design::TOUCH_TARGET))
+                button.small().w(px(38.)).h(px(crate::design::TOUCH_TARGET))
             })
             .when(!crate::mobile::is_mobile_layout(), |button| button.xsmall())
             .icon(IconName::Plus)
@@ -643,10 +656,7 @@ impl TabGroupRenderer for WorkspaceTabBar {
             Button::new(("workspace-close-split", node.as_u64()))
                 .ghost()
                 .when(crate::mobile::is_mobile_layout(), |button| {
-                    button
-                        .small()
-                        .w(px(crate::design::TOUCH_TARGET))
-                        .h(px(crate::design::TOUCH_TARGET))
+                    button.small().w(px(38.)).h(px(crate::design::TOUCH_TARGET))
                 })
                 .when(!crate::mobile::is_mobile_layout(), |button| button.xsmall())
                 .icon(IconName::PanelLeftClose)
@@ -655,19 +665,97 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 })
                 .on_click(move |_, window, cx| merge_center_into(&area, node, window, cx))
         });
+        let mobile_menu = crate::mobile::is_mobile_layout().then(|| {
+            let workspace = self.workspace.clone();
+            Button::new(("workspace-mobile-menu", node.as_u64()))
+                .ghost()
+                .small()
+                .w(px(crate::design::TOUCH_TARGET))
+                .h(px(crate::design::TOUCH_TARGET))
+                .icon(IconName::Menu)
+                .accessibility_label(crate::i18n::tr(cx, "Левая панель"))
+                .on_click(move |_, _, cx| {
+                    let _ =
+                        workspace.update(cx, |workspace, cx| workspace.toggle_mobile_sidebar(cx));
+                })
+        });
+        let mobile_context = crate::mobile::is_mobile_layout().then(|| {
+            let workspace = self.workspace.clone();
+            Button::new(("workspace-mobile-context", node.as_u64()))
+                .ghost()
+                .small()
+                .w(px(38.))
+                .h(px(crate::design::TOUCH_TARGET))
+                .icon(IconName::PanelBottom)
+                .accessibility_label(crate::i18n::tr(cx, "Нижняя панель"))
+                .on_click(move |_, window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.toggle_mobile_context(window, cx)
+                    });
+                })
+        });
+        let mobile_settings = crate::mobile::is_mobile_layout().then(|| {
+            Button::new(("workspace-mobile-settings", node.as_u64()))
+                .ghost()
+                .small()
+                .w(px(38.))
+                .h(px(crate::design::TOUCH_TARGET))
+                .icon(IconName::Settings)
+                .accessibility_label(crate::i18n::tr(cx, "Настройки"))
+                .on_click(|_, _, cx| crate::navigation::request_open_mobile_settings(cx))
+        });
+        let mobile_tabs = crate::mobile::is_mobile_layout().then(|| {
+            let group = group.clone();
+            let active = group.active_ix();
+            let panels = group
+                .panels()
+                .iter()
+                .enumerate()
+                .filter(|(_, panel)| panel.visible(cx))
+                .map(|(index, panel)| (index, panel.clone()))
+                .collect::<Vec<_>>();
+            Button::new(("workspace-mobile-tabs", node.as_u64()))
+                .ghost()
+                .small()
+                .w(px(38.))
+                .h(px(crate::design::TOUCH_TARGET))
+                .icon(IconName::GalleryVerticalEnd)
+                .accessibility_label(crate::i18n::tr(cx, "Список вкладок"))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (index, panel) in &panels {
+                        let index = *index;
+                        let title_panel = panel.clone();
+                        let select_group = group.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |window, cx| {
+                                panel_title(&title_panel, window, cx)
+                            })
+                            .checked(index == active)
+                            .on_click(move |_, window, cx| {
+                                select_group.select_tab(index, window, cx)
+                            }),
+                        );
+                    }
+                    menu
+                })
+        });
         h_flex()
             .w_full()
             .min_w_0()
             .items_center()
             .bg(inactive_tab_background)
-            .child(div().flex_1().min_w_0().child(bar))
+            .children(mobile_menu)
+            .child(div().flex_1().min_w_0().overflow_hidden().child(bar))
             .child(
                 h_flex()
                     .flex_none()
-                    .gap_1()
-                    .px_1()
+                    .gap(px(1.))
+                    .px(px(2.))
                     .children(close_split)
-                    .child(plus),
+                    .child(plus)
+                    .children(mobile_context)
+                    .children(mobile_tabs)
+                    .children(mobile_settings),
             )
             .into_any_element()
     }

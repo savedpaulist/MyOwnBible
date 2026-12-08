@@ -73,6 +73,8 @@ pub struct Settings {
     pub reading_font_family: String,
     /// Размер текста Библии в px. 0.0 — использовать базовый размер темы.
     pub reading_font_size: f32,
+    #[serde(default)]
+    pub verse_number_font_size: f32,
     /// Показывать блочный курсор на последнем выбранном слове в чтении.
     pub show_reading_cursor: bool,
     /// Дополнительный положительный масштаб текста в еврейских модулях.
@@ -202,6 +204,7 @@ impl Default for Settings {
             ui_font_size: 16.0,
             reading_font_family: String::new(),
             reading_font_size: 0.0,
+            verse_number_font_size: 0.0,
             show_reading_cursor: true,
             hebrew_font_scale: 1.15,
             notes_font_family: String::new(),
