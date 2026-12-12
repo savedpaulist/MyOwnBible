@@ -10,18 +10,20 @@ MyOwnBible — приложение для вдумчивого изучения
 
 <a id="скачать"></a>
 
-## Скачать MyOwnBible 0.1.0 · бета
+## Скачать MyOwnBible 0.1.1 · бета
 
-- [Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible-release-arm64-v8a.apk)
-- [Onyx Boox и другие E-Ink · Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible-E-ink-release-arm64-v8a.apk)
-- [Windows · x64 · EXE](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible.exe)
-- [macOS · Apple Silicon · ZIP](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible-macOS-arm64.zip)
+- [Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible-release-arm64-v8a.apk)
+- [Onyx Boox и другие E-Ink · Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible-E-ink-release-arm64-v8a.apk)
+- [Windows · x64 · EXE](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible.exe)
+- [macOS · Apple Silicon · ZIP](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible-macOS-arm64.zip)
 
-**Переход со старых APK с отладочной подписью.** Сначала экспортируйте данные и сохраните их вне папки приложения. Затем удалите прежнее приложение, установите новую версию и импортируйте данные. У обеих новых версий Android одна релизная подпись, они заменяют друг друга.
+**Что нового в 0.1.1.** Синхронизация объединяет независимые правки. При конфликте побеждает последняя версия, включая удаление. Перед первой синхронизацией сохраните экспорт важных записей. На Android приложение дожидается возврата из браузера и повторяет запрос при временном сбое DNS.
 
-У EXE нет цифровой подписи. На Mac распакуйте ZIP и перенесите MyOwnBible.app в «Программы».
+**Обновление Android.** Установите APK поверх выпуска 0.1.0-beta. Обычная версия и E-Ink заменяют друг друга. Если у вас более ранняя сборка с отладочной подписью, сначала экспортируйте данные за пределы папки приложения. Затем удалите прежнее приложение, установите новую версию и импортируйте данные.
 
-[Описание выпуска](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.0-beta) · [Сборка из исходников](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Обратная связь](https://github.com/savedpaulist/MyOwnBible/issues)
+У EXE нет цифровой подписи. На Mac распакуйте ZIP и перенесите MyOwnBible.app в «Программы». В свойствах новой сборки Mac (20261212.132604) по-прежнему указана версия 0.1.0.
+
+[Описание выпуска](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.1-beta) · [Сборка из исходников](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Обратная связь](https://github.com/savedpaulist/MyOwnBible/issues)
 
 ![Чтение греческого текста с цветовым выделением морфологии и несколькими вкладками](assets/screenshots/reading.jpg)
 
@@ -61,7 +63,7 @@ MyOwnBible — приложение для вдумчивого изучения
 
 ## Как начать
 
-1. [Скачайте MyOwnBible для своего устройства](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.0-beta) и запустите приложение.
+1. [Скачайте MyOwnBible для своего устройства](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.1-beta) и запустите приложение.
 2. Установите нужные модули MyBible (*.SQLite3). Например, их можно найти в [каталоге ph4.ru](https://www.ph4.ru/b4_1.php). Модули не входят в приложение; соблюдайте условия их правообладателей.
 3. Распакуйте модули в общую папку и укажите её в настройках. Выберите перевод и откройте нужное место.
 4. При желании задайте папку Markdown-заметок и подключите синхронизацию Google Drive на своих устройствах.
