@@ -7,6 +7,10 @@
 /android/app/build
 /android/app/src/main/jniLibs
 /dist
+*.keystore
+*.jks
+*.p12
+*.dpapi
 /ZED FROK
 /themes ZED
 themes ZED.zip

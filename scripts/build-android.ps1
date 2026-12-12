@@ -105,6 +105,26 @@ try {
 }
 
 $sourceApk = Join-Path $androidRoot "app\build\outputs\apk\$Profile\app-$Profile.apk"
+if ($Profile -eq "release") {
+    $unsigned = Join-Path $androidRoot "app\build\outputs\apk\release\app-release-unsigned.apk"
+    $keyDir = Join-Path $HOME ".android\MyOwnBible"
+    $keyFile = Join-Path $keyDir "release.p12"
+    $signer = Get-ChildItem "$androidSdk\build-tools\*\apksigner.bat" |
+        Sort-Object { [version]($_.Directory.Name -split '-')[0] } -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (!$signer) { throw "Android SDK apksigner is required" }
+    $password = Get-Content (Join-Path $keyDir "release.dpapi") | ConvertTo-SecureString
+    try {
+        $env:MYOWNBIBLE_SIGN_PASS = [Net.NetworkCredential]::new("", $password).Password
+        & $signer sign --ks $keyFile --ks-key-alias myownbible --ks-pass env:MYOWNBIBLE_SIGN_PASS --out $sourceApk $unsigned
+        if ($LASTEXITCODE -ne 0) { throw "Release signing failed" }
+    } finally {
+        $env:MYOWNBIBLE_SIGN_PASS = $null
+        $password.Dispose()
+    }
+    & $signer verify --print-certs $sourceApk
+    if ($LASTEXITCODE -ne 0) { throw "Release signature verification failed" }
+}
 if (-not (Test-Path -LiteralPath $sourceApk)) { throw "APK not found at $sourceApk" }
 $dist = Join-Path $projectRoot "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null

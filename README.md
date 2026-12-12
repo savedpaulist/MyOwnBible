@@ -8,7 +8,20 @@ MyOwnBible — приложение для вдумчивого изучения
 
 Основная работа доступна офлайн. Облачная синхронизация подключается по желанию.
 
-[Инструкции по сборке](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Исходный код](https://github.com/savedpaulist/MyOwnBible) · [Обратная связь](https://github.com/savedpaulist/MyOwnBible/issues)
+<a id="скачать"></a>
+
+## Скачать MyOwnBible 0.1.0 · бета
+
+- [Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible-release-arm64-v8a.apk)
+- [Onyx Boox и другие E-Ink · Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible-E-ink-release-arm64-v8a.apk)
+- [Windows · x64 · EXE](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible.exe)
+- [macOS · Apple Silicon · ZIP](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.0-beta/MyOwnBible-macOS-arm64.zip)
+
+**Переход со старых APK с отладочной подписью.** Сначала экспортируйте данные и сохраните их вне папки приложения. Затем удалите прежнее приложение, установите новую версию и импортируйте данные. У обеих новых версий Android одна релизная подпись, они заменяют друг друга.
+
+У EXE нет цифровой подписи. На Mac распакуйте ZIP и перенесите MyOwnBible.app в «Программы».
+
+[Описание выпуска](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.0-beta) · [Сборка из исходников](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Обратная связь](https://github.com/savedpaulist/MyOwnBible/issues)
 
 ![Чтение греческого текста с цветовым выделением морфологии и несколькими вкладками](assets/screenshots/reading.jpg)
 
@@ -48,7 +61,7 @@ MyOwnBible — приложение для вдумчивого изучения
 
 ## Как начать
 
-1. Начните с [инструкции по сборке](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md). Готовые бинарники пока не опубликованы в GitHub Releases. Имена собираемых файлов: **MyOwnBible-release-arm64-v8a.apk**, **MyOwnBible-E-ink-release-arm64-v8a.apk**, **MyOwnBible.exe**.
+1. [Скачайте MyOwnBible для своего устройства](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.0-beta) и запустите приложение.
 2. Установите нужные модули MyBible (*.SQLite3). Например, их можно найти в [каталоге ph4.ru](https://www.ph4.ru/b4_1.php). Модули не входят в приложение; соблюдайте условия их правообладателей.
 3. Распакуйте модули в общую папку и укажите её в настройках. Выберите перевод и откройте нужное место.
 4. При желании задайте папку Markdown-заметок и подключите синхронизацию Google Drive на своих устройствах.

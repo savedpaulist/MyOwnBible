@@ -28,6 +28,18 @@ an Intel/AMD Android emulator.
 
 ## Release builds
 
+On Windows, run `./scripts/init-android-signing.ps1` once for a **new**
+distribution identity with the JDK's keytool on PATH. Existing publishers
+must reuse their original signing key. The script refuses to overwrite an
+existing directory. It creates `$HOME/.android/MyOwnBible/release.p12`
+and protects the password with Windows DPAPI in `release.dpapi`.
+Back up the key and its password separately in secure storage. The DPAPI
+file alone cannot restore access on another machine or Windows account.
+Never commit signing credentials.
+
+Gradle builds an unsigned release. The PowerShell script signs it using
+Android SDK apksigner and verifies it before copying it into dist.
+
 ```powershell
 .\scripts\build-android.ps1 -Profile release -Abi arm64-v8a
 .\scripts\build-android.ps1 -Profile release -Abi arm64-v8a -EInk
@@ -35,6 +47,7 @@ an Intel/AMD Android emulator.
 
 Outputs: `dist/MyOwnBible-release-arm64-v8a.apk` and
 `dist/MyOwnBible-E-ink-release-arm64-v8a.apk`. The application label is
-MyOwnBible. The existing Android package ID and native library name are
-preserved for update compatibility and access to existing user data.
+MyOwnBible. Both packages share the same application ID and release key.
+Before migrating from a debug-signed APK, export all user data outside
+the app, uninstall the old APK, install the new one and import the backup.
 

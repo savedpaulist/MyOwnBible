@@ -10,7 +10,7 @@ android {
         applicationId = "com.bibleown.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = 2
         versionName = "0.1.0"
 
         ndk {
@@ -26,9 +26,9 @@ android {
         }
         release {
             isMinifyEnabled = false
-            // Development releases remain directly installable. A Play Store
-            // build should replace this with a private release keystore.
-            signingConfig = signingConfigs.getByName("debug")
+            // scripts/build-android.ps1 signs the unsigned APK with apksigner.
+            isDebuggable = false
+            isJniDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -53,8 +53,7 @@ android {
 
     lint {
         abortOnError = true
-        // Local release APKs are debug-signed performance builds. On this
-        // Windows host AGP's vital-lint worker is terminated externally and
+        // On this Windows host AGP's vital-lint worker is terminated externally and
         // leaves Gradle waiting forever, so keep lint as an explicit CI/Play
         // task instead of blocking local packaging.
         checkReleaseBuilds = false
