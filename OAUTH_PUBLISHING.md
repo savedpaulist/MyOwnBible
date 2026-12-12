@@ -19,7 +19,11 @@ Support email и Developer contact email должны принадлежать �
 
 ## Подтверждение владения
 
-В Google Search Console добавьте URL-prefix property для адреса сайта. Если
+В Google Search Console под аккаунтом владельца или редактора проекта Google Cloud
+добавьте ресурс с префиксом URL `https://savedpaulist.github.io/`. Корневой сайт
+публикуется из [отдельного репозитория](https://github.com/savedpaulist/savedpaulist.github.io).
+Для подтверждения корня укажите метатег в его `index.html`. Если
+дополнительно подтверждаете `https://savedpaulist.github.io/MyOwnBible/` и
 выбран способ HTML tag, перенесите **только значение content** выданного
 `google-site-verification` в поле `google_site_verification` файла `_config.yml`,
 опубликуйте изменение и нажмите Verify в Search Console. Не публикуйте OAuth

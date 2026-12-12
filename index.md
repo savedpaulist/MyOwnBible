@@ -1,5 +1,7 @@
 ---
 layout: default
-title: MyOwnBible — читайте, сравнивайте, исследуйте
+title: MyOwnBible
+description: MyOwnBible — приложение для чтения и изучения Библии с заметками, словарями и синхронизацией через Google Drive по желанию.
 ---
-{% include_relative README.md %}
+{% capture readme %}{% include_relative README.md %}{% endcapture %}
+{{ readme | remove_first: "# MyOwnBible" }}

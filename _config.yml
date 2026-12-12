@@ -6,7 +6,7 @@ lang: ru
 markdown: kramdown
 kramdown:
   input: GFM
-google_site_verification: ""
+google_site_verification: "iYYuMAweYCcK8AWYH2pLxREofDWWJswcvc_4qo0Zyeo"
 exclude:
   - crates
   - vendor
