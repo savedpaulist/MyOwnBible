@@ -6,14 +6,13 @@ use std::{
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    scroll::ScrollableElement as _,
     setting::{SettingGroup, SettingItem, SettingPage},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use shell::sync::{Conflict, Kind, SyncService};
+use shell::sync::SyncService;
 
 use crate::{navigation, services::app_services};
 
@@ -191,15 +190,7 @@ fn render_connection(cx: &App) -> AnyElement {
         .when(!status.configured, |this| this.child(
             div().text_color(theme.muted_foreground).child(crate::i18n::tr(cx, "Выберите JSON-файл OAuth-клиента Google типа Desktop app.")),
         ))
-        .when(!status.conflicts.is_empty(), |this| this.child(
-            Button::new("sync-conflicts").small()
-                .label(if crate::i18n::is_english(cx) {
-                    format!("Conflicts ({})", status.conflicts.len())
-                } else {
-                    format!("Конфликты ({})", status.conflicts.len())
-                })
-                .disabled(running).on_click(|_, window, cx| open_conflicts(window, cx)),
-        )).into_any_element()
+        .into_any_element()
 }
 
 #[derive(Clone, Copy)]
@@ -330,6 +321,10 @@ fn sign_in(cx: &mut App) {
     let service = cx.global::<SyncUi>().service.clone();
     match service.start_login() {
         Ok(login) => {
+            #[cfg(target_os = "android")]
+            let login = login.with_foreground_check(|| {
+                gpui_mobile::android::jni::platform().is_some_and(|platform| platform.is_active())
+            });
             cx.open_url(login.url());
             run(cx, |service, _| {
                 service.complete_login(login)?;
@@ -344,78 +339,4 @@ fn sign_in(cx: &mut App) {
             cx.refresh_windows();
         }
     }
-}
-
-fn open_conflicts(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
-        let status = cx.global::<SyncUi>().service.status();
-        dialog
-            .title(crate::i18n::tr(cx, "Конфликты синхронизации"))
-            .w(px(720.))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .max_h(px(480.))
-                    .overflow_y_scrollbar()
-                    .children(status.conflicts.into_iter().map(render_conflict)),
-            )
-    });
-}
-
-fn render_conflict(conflict: Conflict) -> impl IntoElement {
-    let title = match conflict.key.kind {
-        Kind::Annotation => crate::i18n::tr_static("Оформление стиха или слова"),
-        Kind::VerseComment => crate::i18n::tr_static("Комментарий к стиху"),
-        Kind::Chain => crate::i18n::tr_static("Цепочка"),
-        Kind::Tag => crate::i18n::tr_static("Тег"),
-        Kind::Question => crate::i18n::tr_static("Вопрос"),
-        Kind::ReadingPlan => crate::i18n::tr_static("План чтения"),
-        Kind::CrossReference => crate::i18n::tr_static("Параллельное место"),
-        Kind::Note => crate::i18n::tr_static("Заметка"),
-        Kind::Workspace => crate::i18n::tr_static("Состояние вкладок"),
-    };
-    let note = conflict.key.kind == Kind::Note;
-    v_flex()
-        .gap_2()
-        .p_2()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-        .when(note, |this| this.child(conflict.key.id.clone()))
-        .children(conflict.variants.into_iter().map(|variant| {
-            let key = conflict.key.clone();
-            let id = variant.id;
-            let preview = match variant.value {
-                None => crate::i18n::tr_static("Удаление записи").to_owned(),
-                Some(value) if note => value.as_str().unwrap_or_default().to_owned(),
-                Some(value) => serde_json::to_string_pretty(&value).unwrap_or_default(),
-            };
-            v_flex()
-                .gap_1()
-                .p_2()
-                .border_1()
-                .rounded_md()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("sync-preview-{id}")))
-                        .text_sm()
-                        .max_h(px(180.))
-                        .overflow_y_scrollbar()
-                        .child(preview),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("resolve-{id}")))
-                        .small()
-                        .label(crate::i18n::tr_static("Выбрать эту версию"))
-                        .on_click(move |_, window, cx| {
-                            let key = key.clone();
-                            window.close_dialog(cx);
-                            run(cx, move |service, vault| {
-                                service.resolve(&key, id, vault)?;
-                                Ok(Outcome {
-                                    changed: true,
-                                    ..Outcome::default()
-                                })
-                            });
-                        }),
-                )
-        }))
 }

@@ -104,6 +104,7 @@ impl Client {
             ("prompt", "consent select_account"),
         ]);
         Ok(Login {
+            foreground: None,
             client: self.clone(),
             listener,
             redirect,
@@ -149,6 +150,7 @@ impl Client {
 }
 
 pub struct Login {
+    foreground: Option<fn() -> bool>,
     client: Client,
     listener: TcpListener,
     redirect: String,
@@ -158,6 +160,12 @@ pub struct Login {
 }
 
 impl Login {
+    #[cfg(target_os = "android")]
+    pub fn with_foreground_check(mut self, check: fn() -> bool) -> Self {
+        self.foreground = Some(check);
+        self
+    }
+
     pub fn url(&self) -> &str {
         self.url.as_str()
     }
@@ -168,6 +176,17 @@ impl Login {
 
     pub fn wait(self) -> Result<(Drive, String)> {
         let code = self.wait_for_code()?;
+        // The browser receives the loopback response before the activity resumes.
+        if let Some(active) = self.foreground {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !active() {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Время входа истекло. Повторите вход и вернитесь в MyOwnBible после разрешения доступа."
+                );
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
         let token = self.client.token(&[
             ("code", &code),
             ("code_verifier", &self.verifier),
@@ -223,7 +242,10 @@ impl Login {
             }
             let valid = state.as_deref() == Some(&self.state);
             let (status, message) = if valid && code.is_some() {
-                ("200 OK", "Ответ Google получен. Вернитесь в BibleOWN.")
+                (
+                    "200 OK",
+                    "Ответ Google получен. Вернитесь в MyOwnBible для завершения входа.",
+                )
             } else {
                 ("400 Bad Request", "Запрос авторизации отклонён.")
             };
@@ -608,6 +630,32 @@ fn request(
     Ok(Response { status, body })
 }
 
+#[cfg(any(target_os = "android", test))]
+fn retry_dns<T>(mut send: impl FnMut() -> Result<T>, sleep: impl Fn(Duration)) -> Result<T> {
+    // Only DNS failures precede transmission. Never replay a code on an
+    // ambiguous timeout, a broken connection or an OAuth rejection.
+    for delay_ms in [500, 1500, 3000, 5000, 0] {
+        match send() {
+            Err(error)
+                if error.chain().any(|cause| {
+                    let message = cause.to_string();
+                    message.contains("dns error:")
+                        || message.contains("failed to lookup address information")
+                }) =>
+            {
+                if delay_ms == 0 {
+                    bail!(
+                        "Не удалось определить адрес сервера Google (DNS). Проверьте доступ MyOwnBible к сети и настройки VPN или частного DNS."
+                    );
+                }
+                sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
 #[cfg(target_os = "android")]
 fn request(
     method: &str,
@@ -634,7 +682,16 @@ fn request(
             .body(bytes.to_vec());
     }
 
-    let response = request.send().context("Нет связи с Google Drive")?;
+    let response = retry_dns(
+        || {
+            request
+                .try_clone()
+                .context("Не удалось подготовить запрос Google Drive")?
+                .send()
+                .context("Нет связи с Google Drive")
+        },
+        thread::sleep,
+    )?;
     let status = response.status().as_u16();
     let mut body = Vec::new();
     response
@@ -651,6 +708,45 @@ fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_failure_is_retried_before_sending() {
+        let mut attempts = 0;
+        let result = retry_dns(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    return Err(
+                        anyhow::anyhow!("dns error: failed to lookup address information")
+                            .context("connect"),
+                    );
+                }
+                Ok(42)
+            },
+            |_| {},
+        );
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn persistent_dns_failure_stops_and_other_errors_are_not_replayed() {
+        let mut attempts = 0;
+        let result = retry_dns::<()>(
+            || {
+                attempts += 1;
+                bail!("dns error: no address")
+            },
+            |_| {},
+        );
+        assert!(result.unwrap_err().to_string().contains("DNS"));
+        assert_eq!(attempts, 5);
+        for reason in ["invalid_grant", "timeout", "connection reset"] {
+            let err =
+                retry_dns::<()>(|| bail!(reason), |_| panic!("unexpected retry")).unwrap_err();
+            assert_eq!(err.to_string(), reason);
+        }
+    }
 
     #[test]
     fn bundled_desktop_client_is_available_without_json_file() {

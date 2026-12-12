@@ -76,18 +76,18 @@ pub fn reinit_notes(services: &AppServices) -> bool {
     enabled
 }
 
+// Settings and reading-plan tests override the same process-wide data path.
+#[cfg(test)]
+pub(crate) static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::Arc;
 
     use mybible::{ModuleRegistry, SharedRegistry};
     use parking_lot::Mutex;
-
-    /// Тесты правят глобальный override каталога данных (settings.json
-    /// пишется в него) — сериализуем их общим мьютексом.
-    static DATA_DIR_LOCK: StdMutex<()> = StdMutex::new(());
 
     /// Модуль-фикстура: verses + books — классифицируется как перевод.
     fn write_module(dir: &Path, name: &str) {

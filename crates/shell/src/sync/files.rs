@@ -91,6 +91,25 @@ fn note_path(root: &Path, relpath: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) fn note_modified_ms(root: &Path, key: &Key) -> Option<u64> {
+    if key.kind != Kind::Note {
+        return None;
+    }
+    let modified = note_path(root, &key.id)
+        .ok()?
+        .metadata()
+        .ok()?
+        .modified()
+        .ok()?;
+    u64::try_from(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+    .ok()
+}
+
 fn read_note(path: &Path) -> Result<Option<Value>> {
     match fs::read_to_string(path) {
         Ok(body) => Ok(Some(body.into())),
@@ -322,16 +341,6 @@ impl SyncService {
             "Выберите папку за пределами хранилища заметок"
         );
         let mut records = self.snapshot(root.as_deref())?;
-        let conflicts = match self
-            .read_journal()
-            .and_then(|journal| Self::conflicts(&journal))
-        {
-            Ok(conflicts) => conflicts,
-            Err(error) => {
-                log::warn!("Could not include sync conflict variants in export: {error:#}");
-                Vec::new()
-            }
-        };
 
         let temp = Builder::new()
             .prefix(".bibleown-export-")
@@ -354,7 +363,7 @@ impl SyncService {
                 format: "bibleown-user-data".into(),
                 version: FORMAT_VERSION,
                 records: self::records(records),
-                conflicts,
+                conflicts: Vec::new(),
             },
             true,
         )?;
@@ -379,7 +388,7 @@ impl SyncService {
             .collect();
         if notes.exists() {
             incoming.extend(note_records(
-                &vault_root(Some(notes))?.context("Нет заметок")?,
+                &vault_root(Some(notes.clone()))?.context("Нет заметок")?,
             )?);
         }
         let root = vault_root(vault)?;
@@ -391,25 +400,29 @@ impl SyncService {
         self.bind_vault(&mut journal, root.as_deref())?;
         self.finish_apply(&mut journal, root.as_deref())?;
         let current = self.snapshot(root.as_deref())?;
-        journal.capture(&current, root.is_some())?;
-        for (key, value) in incoming {
-            if current.get(&key) != Some(&value) {
-                journal.commit(super::journal::Revision::new(key, Vec::new(), Some(value)))?;
+        journal.capture(&current, root.as_deref())?;
+        // Legacy exports contain all competing versions in addition to the
+        // displayed snapshot. Preserve their original chronology on import.
+        for conflict in exported.conflicts {
+            if !conflict.variants.is_empty() {
+                incoming.remove(&conflict.key);
+            }
+            for variant in conflict.variants {
+                let revision = super::journal::Revision {
+                    id: variant.id,
+                    key: conflict.key.clone(),
+                    parents: Vec::new(),
+                    value: variant.value,
+                    edited_ms: None,
+                };
+                journal.import_variant(revision)?;
             }
         }
-        for conflict in exported.conflicts {
-            let mut values: Vec<Option<Value>> = Vec::new();
-            for variant in conflict.variants {
-                if !values.contains(&variant.value)
-                    && variant.value.as_ref() != current.get(&conflict.key)
-                {
-                    values.push(variant.value.clone());
-                    journal.commit(super::journal::Revision::new(
-                        conflict.key.clone(),
-                        Vec::new(),
-                        variant.value,
-                    ))?;
-                }
+        for (key, value) in incoming {
+            if current.get(&key) != Some(&value) {
+                let mut revision = super::journal::Revision::new(key, Vec::new(), Some(value));
+                revision.edited_ms = note_modified_ms(&notes, &revision.key);
+                journal.commit(revision)?;
             }
         }
         self.save_journal(&journal)?;
@@ -432,6 +445,7 @@ mod reading_plan_tests {
 
     #[test]
     fn plan_settings_and_completed_days_are_independent_sync_records() {
+        let _lock = crate::settings::DATA_DIR_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         app_state::paths::set_data_dir_override(Some(directory.path().to_path_buf()));
         let _guard = DataDirGuard;

@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use self::drive::{Client, Drive, Login};
 use self::files::{read_json, vault_root, write_json};
-use self::journal::{Apply, Batch, Journal, Materialized, Revision, Upload};
+use self::journal::{Apply, Batch, Journal, Materialized, Upload};
 
 pub use app_state::sync_data::Kind;
 
@@ -51,7 +51,6 @@ pub struct Status {
     pub busy: bool,
     pub last_success: Option<u64>,
     pub error: Option<String>,
-    pub conflicts: Vec<Conflict>,
 }
 
 pub struct SyncService {
@@ -252,7 +251,7 @@ impl SyncService {
         self.bind_vault(&mut journal, root.as_deref())?;
         let recovered = self.finish_apply(&mut journal, root.as_deref())?;
         let pending = journal.outgoing.len();
-        journal.capture(&self.snapshot(root.as_deref())?, root.is_some())?;
+        journal.capture(&self.snapshot(root.as_deref())?, root.as_deref())?;
         if new_vault || journal.outgoing.len() != pending {
             self.save_journal(&journal)?;
         }
@@ -311,7 +310,7 @@ impl SyncService {
         // A save from an open editor can arrive while we wait for the network.
         // Recording it here gives it the base the editor actually saw.
         let current = self.snapshot(root.as_deref())?;
-        journal.capture(&current, root.is_some())?;
+        journal.capture(&current, root.as_deref())?;
         changed |= self.materialize(&mut journal, root.as_deref())?;
         journal.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
         self.save_journal(&journal)?;
@@ -378,7 +377,7 @@ impl SyncService {
             }
         }
         if concurrent_edit {
-            journal.capture(&self.snapshot(root)?, root.is_some())?;
+            journal.capture(&self.snapshot(root)?, root)?;
         }
         self.save_journal(journal)?;
         if let Some(error) = first_error {
@@ -394,13 +393,11 @@ impl SyncService {
             .map(|apply| apply.next.key.clone())
             .collect();
         let mut queued = false;
-        for (key, parents) in journal.history.heads()? {
+        for (key, mut parents) in journal.history.heads()? {
             if (key.kind == Kind::Note && root.is_none()) || deferred.contains(&key) {
                 continue;
             }
-            let Some(value) = journal.history.merge(&parents) else {
-                continue;
-            };
+            let value = journal.resolve_heads(&mut parents)?;
             let previous = journal.materialized(&key);
             if previous.is_some_and(|record| record.parents == parents) {
                 continue;
@@ -424,72 +421,13 @@ impl SyncService {
         Ok(changed)
     }
 
-    pub fn resolve(&self, key: &Key, variant: Uuid, vault: Option<PathBuf>) -> Result<()> {
-        let _operation = self.lock_journal()?;
-        let root = vault_root(vault)?;
-        let mut journal = self.read_journal()?;
-        self.bind_vault(&mut journal, root.as_deref())?;
-        self.finish_apply(&mut journal, root.as_deref())?;
-        let current = self.snapshot(root.as_deref())?;
-        let before = journal
-            .materialized(key)
-            .map(|record| record.parents.clone());
-        journal.capture(&current, root.is_some())?;
-        self.save_journal(&journal)?;
-        self.publish(&journal)?;
-        ensure!(
-            before
-                == journal
-                    .materialized(key)
-                    .map(|record| record.parents.clone()),
-            "Запись изменилась. Откройте конфликт заново"
-        );
-        let parents = journal
-            .history
-            .heads()?
-            .remove(key)
-            .context("Запись не найдена")?;
-        ensure!(
-            parents.contains(&variant) && journal.history.merge(&parents).is_none(),
-            "Конфликт уже изменился"
-        );
-        let revision = Revision::new(
-            key.clone(),
-            parents,
-            journal.history.value(variant).cloned(),
-        );
-        journal.commit(revision)?;
-        self.save_journal(&journal)?;
-        self.materialize(&mut journal, root.as_deref())?;
-        Ok(())
-    }
-
-    fn conflicts(journal: &Journal) -> Result<Vec<Conflict>> {
-        let mut conflicts = Vec::new();
-        for (key, heads) in journal.history.heads()? {
-            if journal.history.merge(&heads).is_some() {
-                continue;
-            }
-            let variants = heads
-                .into_iter()
-                .map(|id| Variant {
-                    id,
-                    value: journal.history.value(id).cloned(),
-                })
-                .collect();
-            conflicts.push(Conflict { key, variants });
-        }
-        Ok(conflicts)
-    }
 
     fn publish(&self, journal: &Journal) -> Result<()> {
-        let conflicts = Self::conflicts(journal)?;
         let mut status = self.status.write();
         status.configured = self.client.read().is_some();
         status.connected = journal.enabled;
         status.last_success = journal.last_success;
         status.error = None;
-        status.conflicts = conflicts;
         Ok(())
     }
 }
