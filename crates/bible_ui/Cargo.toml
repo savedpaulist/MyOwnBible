@@ -7,8 +7,10 @@ license.workspace = true
 [features]
 default = []
 mobile-layout-preview = []
+eink = []
 
 [dependencies]
+async-channel = "2.5"
 gpui-kit = "0.10.0"
 shell.workspace = true
 bible_domain.workspace = true

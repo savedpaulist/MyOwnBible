@@ -67,6 +67,7 @@ struct StateInner {
     alignment: ListAlignment,
     overdraw: Pixels,
     last_line_at_top: Option<Pixels>,
+    uniform_size_hint: Option<Size<Pixels>>,
     reset: bool,
     #[allow(clippy::type_complexity)]
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
@@ -321,6 +322,7 @@ impl ListState {
             alignment,
             overdraw,
             last_line_at_top: None,
+            uniform_size_hint: None,
             scroll_handler: None,
             reset: false,
             scrollbar_drag_start_height: None,
@@ -364,6 +366,7 @@ impl ListState {
         let old_count = {
             let state = &mut *self.0.borrow_mut();
             state.reset = true;
+            state.uniform_size_hint = None;
             state.measuring_behavior.reset();
             state.set_scroll_anchor(None);
             state.scrollbar_drag_start_height = None;
@@ -387,6 +390,7 @@ impl ListState {
             height,
         };
         let mut state = self.0.borrow_mut();
+        state.uniform_size_hint = Some(size_hint);
         let new_items = state
             .items
             .iter()
@@ -1585,7 +1589,9 @@ impl Element for List {
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    // The initial layout and rotations invalidate measurements,
+                    // but the caller’s estimate still applies to unseen rows.
+                    size_hint: state.uniform_size_hint,
                     focus_handle: item.focus_handle(),
                 }),
                 (),

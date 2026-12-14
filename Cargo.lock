@@ -716,6 +716,7 @@ name = "bible_ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "bible_domain",
  "chrono",
  "env_logger",

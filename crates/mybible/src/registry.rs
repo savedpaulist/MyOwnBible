@@ -647,6 +647,10 @@ impl ModuleRegistry {
         let db = self
             .db_for(module_id)
             .ok_or_else(|| anyhow::anyhow!("module {module_id} is not available"))?;
+        Self::read_chapter(&db, book, chapter)
+    }
+
+    fn read_chapter(db: &ReadOnlyDb, book: BookNumber, chapter: u16) -> Result<Vec<RawVerse>> {
         db.with(|conn| {
             let mut stmt = conn.select_bound::<(i64, i64), (i64, String)>(
                 "SELECT verse, text FROM verses \
@@ -705,6 +709,23 @@ impl ModuleRegistry {
 pub struct SharedRegistry(pub Arc<Mutex<ModuleRegistry>>);
 
 impl SharedRegistry {
+    /// Ordered coordinates, without loading the verse bodies.
+    pub fn verse_index(&self, module: &ModuleId, book: BookNumber) -> Result<Vec<(u16, u16)>> {
+        let db = self
+            .lock()
+            .db_for(module)
+            .ok_or_else(|| anyhow::anyhow!("module {module} is not available"))?;
+        db.with(|conn| {
+            let rows: Vec<(i64, i64)> = conn.select_bound(
+                "SELECT chapter, verse FROM verses WHERE book_number = ? ORDER BY chapter, verse",
+            )?(book.0)?;
+            Ok(rows
+                .into_iter()
+                .map(|(chapter, verse)| (chapter as u16, verse as u16))
+                .collect())
+        })
+    }
+
     pub fn new(registry: ModuleRegistry) -> Self {
         Self(Arc::new(Mutex::new(registry)))
     }
@@ -803,7 +824,11 @@ impl ModuleCatalog for SharedRegistry {
 
 impl VerseSource for SharedRegistry {
     fn chapter(&self, module: &ModuleId, book: BookNumber, chapter: u16) -> Result<Vec<RawVerse>> {
-        self.lock().chapter_of(module, book, chapter)
+        let db = self
+            .lock()
+            .db_for(module)
+            .ok_or_else(|| anyhow::anyhow!("module {module} is not available"))?;
+        ModuleRegistry::read_chapter(&db, book, chapter)
     }
 
     fn verse_range(&self, module: &ModuleId, reference: &VerseRef) -> Result<String> {

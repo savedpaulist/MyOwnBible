@@ -142,6 +142,18 @@ pub struct OpenMobileSettings;
 #[derive(Debug, Clone, Copy)]
 pub struct CloseMobileSettings;
 
+pub(crate) struct VerseActionDone;
+impl EventEmitter<VerseActionDone> for Navigation {}
+pub(crate) fn verse_action_done(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(VerseActionDone));
+}
+
+pub(crate) struct SidebarClosed;
+impl EventEmitter<SidebarClosed> for Navigation {}
+pub(crate) fn sidebar_closed(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(SidebarClosed));
+}
+
 /// Android word-usage surface. Like settings, it is rendered inside the
 /// existing native window because closing a secondary GPUI window can close
 /// or stall the whole activity.

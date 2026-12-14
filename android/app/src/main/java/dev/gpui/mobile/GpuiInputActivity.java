@@ -49,6 +49,12 @@ public class GpuiInputActivity extends NativeActivity {
             throw new IllegalStateException(error);
         }
         super.onCreate(state);
+        // Default priority lets the IME handle Back before the application.
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    GpuiInputActivity::nativeBack);
+        }
     }
 
     /** Whether BibleOWN can open SQLite modules and Markdown files by real path. */
@@ -485,5 +491,6 @@ public class GpuiInputActivity extends NativeActivity {
         }
     }
 
+    private static native void nativeBack();
     private static native void nativeIme(long session, int kind, String text, int start, int end);
 }

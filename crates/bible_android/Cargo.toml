@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 default = []
 # Compatibility mode for E-ink readers whose Vulkan driver crashes before
 # wgpu can fall back to OpenGL ES.
-eink = []
+eink = ["bible_ui/eink"]
 
 [dependencies]
 bible_ui.workspace = true

@@ -81,6 +81,25 @@ pub static NATIVE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Instead, the handlers set these flags and the main loop body
 /// processes them AFTER `poll_events` returns.
 static PAUSE_PENDING: AtomicBool = AtomicBool::new(false);
+// Focus can change for a dialog without pausing the Activity.
+static BACK_PENDING: AtomicBool = AtomicBool::new(false);
+
+// Android 13+ delivers system Back on Java's UI thread. Dispatch on the
+// native event loop, exactly like the legacy KEYCODE_BACK input path.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeBack(
+    _env: *mut c_void, _class: *mut c_void,
+) {
+    BACK_PENDING.store(true, Ordering::Release);
+    super::frame_source::wake();
+}
+
+static ACTIVITY_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// True from Android's pause event until the next resume.
+pub fn activity_paused() -> bool {
+    ACTIVITY_PAUSED.load(Ordering::Acquire)
+}
 static RESUME_PENDING: AtomicBool = AtomicBool::new(false);
 static TERM_WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
 static INIT_WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1141,6 +1160,9 @@ fn process_input_events(app: &AndroidApp) {
                             };
 
                             let key_code: u32 = key_event.key_code().into();
+                            if key_code == super::keyboard::AKEYCODE_BACK as u32 && key_event.repeat_count() > 0 {
+                                return android_activity::InputStatus::Handled;
+                            }
                             let meta_state: u32 = key_event.meta_state().0;
 
                             let unicode_char = unicode_char_for_key_event(
@@ -1208,23 +1230,21 @@ pub fn run_event_loop(app: &AndroidApp) {
     // Vsync pacing lives on this thread's looper.
     super::frame_source::install();
     let mut iteration: u64 = 0;
-    let mut last_heartbeat = std::time::Instant::now();
+    let mut paused_since = None;
     let mut app_is_active = false;
 
     loop {
         iteration += 1;
 
-        // Log a heartbeat every 5 seconds so we can tell if the loop is alive.
-        let now = std::time::Instant::now();
-        if now.duration_since(last_heartbeat) >= Duration::from_secs(5) {
-            log::info!(
-                "run_event_loop: heartbeat — iteration={}, init_done={}, active={}",
-                iteration,
-                INIT_WINDOW_DONE.load(Ordering::Relaxed),
-                app_is_active,
-            );
-            last_heartbeat = now;
-        }
+        // Let pending editor and workspace saves finish before suspending
+        // delayed UI work. Lifecycle commands and main-queue FDs still wake us.
+        let suspended = if activity_paused() {
+            paused_since.get_or_insert_with(std::time::Instant::now).elapsed()
+                >= Duration::from_secs(2)
+        } else {
+            paused_since = None;
+            false
+        };
 
         // Check if quit was requested.
         if let Some(platform) = PLATFORM.get() {
@@ -1233,7 +1253,9 @@ pub fn run_event_loop(app: &AndroidApp) {
                 dispose_all_platform_views();
                 break;
             }
-            platform.tick();
+            if !suspended {
+                platform.tick();
+            }
         }
 
         // ── Poll for events ──
@@ -1243,13 +1265,20 @@ pub fn run_event_loop(app: &AndroidApp) {
         // `frame_source` posted for a wanted frame. The timeout only covers
         // the delayed dispatcher tasks `platform.tick()` has to release and
         // the clock fallback without a choreographer.
-        let timeout = super::frame_source::poll_timeout(
-            PLATFORM
-                .get()
-                .and_then(|platform| platform.next_delayed_due()),
-            INIT_WINDOW_DONE.load(Ordering::Relaxed) && app_is_active,
-        );
-        app.poll_events(Some(timeout), |event| match event {
+        let timeout = if suspended {
+            // A drain at the end of the last iteration may already have
+            // consumed the command that must be handled below.
+            [ &INIT_WINDOW_PENDING, &TERM_WINDOW_PENDING, &WINDOW_RESIZED_PENDING,
+              &CONFIG_CHANGED_PENDING, &PAUSE_PENDING, &RESUME_PENDING ]
+                .iter().any(|flag| flag.load(Ordering::Relaxed))
+                .then_some(Duration::ZERO)
+        } else {
+            Some(super::frame_source::poll_timeout(
+                PLATFORM.get().and_then(|platform| platform.next_delayed_due()),
+                INIT_WINDOW_DONE.load(Ordering::Relaxed) && app_is_active,
+            ))
+        };
+        app.poll_events(timeout, |event| match event {
             PollEvent::Main(main_event) => {
                 handle_main_event(app, main_event);
             }
@@ -1399,6 +1428,14 @@ pub fn run_event_loop(app: &AndroidApp) {
         if let Some(platform) = PLATFORM.get() {
             if let Some(win) = platform.primary_window() {
                 let is_active = win.is_active();
+                if BACK_PENDING.swap(false, Ordering::AcqRel) && is_active {
+                    for action in [0, 1] {
+                        win.handle_key_event(crate::android::AndroidKeyEvent {
+                            key_code: super::keyboard::AKEYCODE_BACK,
+                            action, meta_state: 0, unicode_char: 0,
+                        });
+                    }
+                }
                 if is_active != app_is_active {
                     log::info!(
                         "run_event_loop: active {} -> {} (iter={})",
@@ -1556,11 +1593,14 @@ fn handle_main_event(_app: &AndroidApp, event: MainEvent<'_>) {
 
         MainEvent::Resume { .. } => {
             log::info!("MainEvent::Resume");
+            ACTIVITY_PAUSED.store(false, Ordering::Release);
             RESUME_PENDING.store(true, Ordering::Relaxed);
         }
 
         MainEvent::Pause => {
             log::info!("MainEvent::Pause");
+            ACTIVITY_PAUSED.store(true, Ordering::Release);
+            RESUME_PENDING.store(false, Ordering::Relaxed);
             // set_active uses AtomicBool so it never blocks.
             PAUSE_PENDING.store(true, Ordering::Relaxed);
         }

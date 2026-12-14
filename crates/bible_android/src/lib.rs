@@ -52,6 +52,8 @@ fn android_main(app: android_activity::AndroidApp) {
     #[cfg(feature = "eink")]
     gpui_mobile::android::host::set_gpu_backend(gpui_mobile::android::host::GpuBackend::Gl);
     #[cfg(feature = "eink")]
+    gpui_mobile::android::window::set_high_refresh_enabled(false);
+    #[cfg(feature = "eink")]
     gpui_mobile::android::platform::set_bundled_fonts_only(true);
 
     if let Some(data_dir) = app.internal_data_path() {

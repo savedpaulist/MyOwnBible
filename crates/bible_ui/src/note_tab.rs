@@ -8,14 +8,12 @@
 //! перезагружается молча, «грязный» получает баннер конфликта
 //! «[перезагрузить] [оставить мои]» (решение №6 архдокумента).
 //!
-//! События индекса приходят с потока watcher'а — дескрипторы GPUI там
-//! трогать нельзя (!Send), поэтому callback складывает их в очередь
-//! (Arc<Mutex>), а вкладка разбирает очередь поллингом раз в 300 мс.
+//! События индекса передаются в UI через асинхронный канал.
 //!
 //! Персистентность (§7.2): payload `NoteTabPayload { relpath }` в
 //! layout.json, восстановление — `new_restored` через PanelRegistry.
 
-use std::sync::{Arc, Mutex};
+use crate::note_events::PendingNotes;
 use std::time::Duration;
 
 use gpui_kit::base::{TextView, TextViewState, h_flex, v_flex};
@@ -65,8 +63,8 @@ pub struct NoteTab {
     backlinks: Vec<LinkHit>,
     /// Хранилище заметок отключено (notes_dir не задан) или файла нет.
     error: Option<String>,
-    /// Очередь событий индекса с потока watcher'а; разбирается поллингом.
-    pending_events: Arc<Mutex<Vec<IndexEvent>>>,
+    /// События индекса с потока наблюдателя.
+    pending_events: PendingNotes,
     /// Индекс, на который оформлена подписка; по ptr_eq замечаем замену.
     subscribed_index: Option<NotesHandle>,
     _save_task: Option<Task<()>>,
@@ -106,23 +104,9 @@ impl NoteTab {
             },
         ));
 
-        // События индекса (внешние правки файлов) приходят с потока
-        // watcher'а или синхронно из save_now. Callback обязан быть
-        // Send + Sync, а дескрипторы GPUI таковыми не являются — поэтому
-        // callback лишь складывает события в очередь, а разбирает её
-        // поллинг на UI-потоке (spawn_in ниже).
-        let pending_events: Arc<Mutex<Vec<IndexEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let pending_for_loop = Arc::clone(&pending_events);
+        let (pending_events, listener) = PendingNotes::channel();
         cx.spawn_in(window, async move |this, window| {
-            loop {
-                window
-                    .background_executor()
-                    .timer(Duration::from_millis(300))
-                    .await;
-                let events: Vec<IndexEvent> = pending_for_loop.lock().unwrap().drain(..).collect();
-                if events.is_empty() {
-                    continue;
-                }
+            while let Some(events) = listener.next().await {
                 let alive = this
                     .update_in(window, |this, window, cx| {
                         for event in events {
@@ -192,9 +176,9 @@ impl NoteTab {
     fn subscribe_index(&mut self, cx: &mut Context<Self>) {
         let index = Self::notes_index(cx);
         self._index_token = index.as_ref().map(|index| {
-            let pending = Arc::clone(&self.pending_events);
+            let pending = self.pending_events.clone();
             index.subscribe(move |event| {
-                pending.lock().unwrap().push(event.clone());
+                pending.push(event.clone());
             })
         });
         self.subscribed_index = index;
@@ -211,7 +195,7 @@ impl NoteTab {
         };
         if changed {
             self.subscribe_index(cx);
-            self.pending_events.lock().unwrap().clear();
+            self.pending_events.clear();
             self.editor = None;
             self.error =
                 Some("Хранилище заметок сменилось — вкладка относится к прежнему.".to_string());

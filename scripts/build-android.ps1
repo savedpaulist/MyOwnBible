@@ -98,7 +98,7 @@ $sdkProperty = ($androidSdk -replace '\\', '/').Replace(":", "\:")
 $gradleTask = if ($Profile -eq "release") { ":app:assembleRelease" } else { ":app:assembleDebug" }
 Push-Location $androidRoot
 try {
-    & .\gradlew.bat --no-daemon $gradleTask
+    & .\gradlew.bat --no-daemon "-PbibleAbi=$Abi" $gradleTask
     if ($LASTEXITCODE -ne 0) { throw "Gradle build failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location

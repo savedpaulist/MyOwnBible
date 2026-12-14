@@ -11,17 +11,17 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::note_events::PendingNotes;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
 use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
 use bible_domain::tags::Tag;
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
-use shell::notes::{IndexEvent, NotesHandle, NotesSubscription};
+use shell::notes::{NotesHandle, NotesSubscription};
 
 use crate::annotations as palette;
 use crate::dictionary::DictionaryBrowser;
@@ -268,8 +268,8 @@ pub struct SidebarView {
     commentary_rows: Arc<Vec<SidebarCommentaryRow>>,
     commentary_tree: Entity<TreeState>,
     expanded_commentary_books: HashSet<String>,
-    /// Очередь событий индекса заметок с потока watcher'а; поллинг 300 мс.
-    pending_events: Arc<Mutex<Vec<IndexEvent>>>,
+    /// События индекса с потока наблюдателя.
+    pending_events: PendingNotes,
     subscribed_index: Option<NotesHandle>,
     _index_token: Option<NotesSubscription>,
     /// Теги (этап 21): список со счётчиками, drill-down в стихи тега.
@@ -451,22 +451,9 @@ impl SidebarView {
             ),
         ];
 
-        // События индекса заметок приходят с потока watcher'а — дескрипторы
-        // GPUI там трогать нельзя (!Send), поэтому callback складывает их в
-        // очередь, а менюшка разбирает её поллингом раз в 300 мс
-        // (та же схема, что у панели/вкладки заметок).
-        let pending_events: Arc<Mutex<Vec<IndexEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let pending_for_loop = Arc::clone(&pending_events);
+        let (pending_events, listener) = PendingNotes::channel();
         cx.spawn_in(window, async move |this, window| {
-            loop {
-                window
-                    .background_executor()
-                    .timer(Duration::from_millis(300))
-                    .await;
-                let events: Vec<IndexEvent> = pending_for_loop.lock().unwrap().drain(..).collect();
-                if events.is_empty() {
-                    continue;
-                }
+            while let Some(events) = listener.next().await {
                 let alive = this
                     .update_in(window, |this, _, cx| {
                         if !events.is_empty() {
@@ -533,6 +520,25 @@ impl SidebarView {
         self.show_section(Section::Search, cx);
     }
 
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.content_visible {
+            return false;
+        }
+        match self.section {
+            Section::Comments if self.commentary_module.is_some() => {
+                self.close_commentary_module(cx)
+            }
+            Section::Tags if self.open_tag.is_some() => self.close_tag(cx),
+            Section::Dictionaries => {
+                return self
+                    .dictionaries
+                    .update(cx, |this, cx| this.back(window, cx));
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section == section {
             // Повторный клик по той же иконке прячет только контент.
@@ -546,6 +552,9 @@ impl SidebarView {
         }
         let selected = self.section.as_settings().to_string();
         let visible = self.content_visible;
+        if !visible {
+            navigation::sidebar_closed(cx);
+        }
         if let Err(error) = shell::settings::update(app_services(cx), |settings| {
             settings.sidebar_section = selected;
             settings.sidebar_visible = visible;
@@ -589,6 +598,9 @@ impl SidebarView {
     pub fn toggle_content(&mut self, cx: &mut Context<Self>) {
         self.content_visible = !self.content_visible;
         let visible = self.content_visible;
+        if !visible {
+            navigation::sidebar_closed(cx);
+        }
         if let Err(error) = shell::settings::update(app_services(cx), |settings| {
             settings.sidebar_visible = visible
         }) {
@@ -618,9 +630,9 @@ impl SidebarView {
     fn subscribe_notes_index(&mut self, cx: &mut Context<Self>) {
         let index = Self::notes_index(cx);
         self._index_token = index.as_ref().map(|index| {
-            let pending = Arc::clone(&self.pending_events);
+            let pending = self.pending_events.clone();
             index.subscribe(move |event| {
-                pending.lock().unwrap().push(event.clone());
+                pending.push(event.clone());
             })
         });
         self.subscribed_index = index;
@@ -637,7 +649,7 @@ impl SidebarView {
         };
         if changed {
             self.subscribe_notes_index(cx);
-            self.pending_events.lock().unwrap().clear();
+            self.pending_events.clear();
             self.reload_notes(cx);
         }
         cx.notify();

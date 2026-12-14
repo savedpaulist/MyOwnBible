@@ -133,10 +133,16 @@ type SetFrameRateWithChangeStrategyFn =
 
 const DEFAULT_FRAME_RATE_COMPATIBILITY: i8 = 0;
 const ONLY_IF_SEAMLESS: i8 = 0;
-// BibleOWN's text-heavy scenes are more stable at the Android baseline. Asking
-// a 90/120 Hz panel for its maximum mode makes touch scrolling miss deadlines
-// on mid-range devices without producing additional useful frames.
+// The display scheduler picks a compatible mode. This is not a render timer.
 const HIGH_FRAME_RATE: f32 = 120.0;
+static HIGH_REFRESH_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Configure before creating a surface. E-paper readers should use the
+/// device's default display policy instead of voting for a 120 Hz mode.
+pub fn set_high_refresh_enabled(enabled: bool) {
+    HIGH_REFRESH_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 
 // Resolve an optional libandroid symbol at runtime.
 //
@@ -212,6 +218,9 @@ fn device_api_level() -> i32 {
 /// The NDK entry points are resolved with `dlsym` so this library still loads
 /// on pre-API-30/31 devices where the symbols do not exist.
 fn request_high_frame_rate(window: &NativeWindow) {
+    if !HIGH_REFRESH_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let api_level = device_api_level();
     let native_window = window.ptr().as_ptr();
 
@@ -325,7 +334,53 @@ impl SafeAreaInsets {
     }
 }
 
+// Measure completed draw calls, not vsync callbacks (which can be idle).
+// The draw duration includes swapchain waits, not GPU completion time.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct DrawStats {
+    last: Option<std::time::Instant>,
+    elapsed_ms: f64,
+    draw_ms: f64,
+    intervals: Vec<f64>,
+}
+
+#[cfg(debug_assertions)]
+impl DrawStats {
+    fn record(&mut self, start: std::time::Instant, end: std::time::Instant) {
+        let Some(last) = self.last.replace(end) else {
+            return;
+        };
+        let interval = (end - last).as_secs_f64() * 1000.;
+        if interval > 250. {
+            // Start a new burst after inactivity.
+            self.intervals.clear();
+            self.elapsed_ms = 0.;
+            self.draw_ms = 0.;
+            return;
+        }
+        self.intervals.push(interval);
+        self.elapsed_ms += interval;
+        self.draw_ms += (end - start).as_secs_f64() * 1000.;
+        if self.elapsed_ms >= 1000. {
+            self.intervals.sort_unstable_by(f64::total_cmp);
+            let count = self.intervals.len();
+            log::info!(
+                "GPUI frames: {:.1} draws/s, p95 interval {:.1} ms, mean renderer.draw {:.1} ms",
+                count as f64 * 1000. / self.elapsed_ms,
+                self.intervals[(95 * count).div_ceil(100) - 1],
+                self.draw_ms / count as f64,
+            );
+            self.intervals.clear();
+            self.elapsed_ms = 0.;
+            self.draw_ms = 0.;
+        }
+    }
+}
+
 struct WindowState {
+    #[cfg(debug_assertions)]
+    draw_stats: DrawStats,
     /// The `NativeWindow` handle.  Reference-counted via `ndk::NativeWindow`
     /// (Clone acquires, Drop releases).  `None` while the surface is
     /// unavailable (between `term_window` and the next `init_window`).
@@ -474,6 +529,8 @@ impl AndroidWindow {
         let surface_window_addr = native_window.ptr().as_ptr() as usize;
 
         let state = Arc::new(Mutex::new(WindowState {
+            #[cfg(debug_assertions)]
+            draw_stats: DrawStats::default(),
             native_window: Some(native_window),
             gpu_context,
             renderer: Some(renderer),
@@ -512,6 +569,8 @@ impl AndroidWindow {
     /// No wgpu surface is created.
     pub fn headless(width: i32, height: i32, scale_factor: f32) -> Arc<Self> {
         let state = Arc::new(Mutex::new(WindowState {
+            #[cfg(debug_assertions)]
+            draw_stats: DrawStats::default(),
             native_window: None,
             gpu_context: Rc::new(RefCell::new(None)),
             renderer: None,
@@ -854,11 +913,17 @@ impl AndroidWindow {
             }
         };
 
+        #[cfg(debug_assertions)]
+        let start = std::time::Instant::now();
         renderer.draw(scene);
+        #[cfg(debug_assertions)]
+        let end = std::time::Instant::now();
 
         // Put the renderer back.
         let mut state = self.state.lock();
         state.renderer = Some(renderer);
+        #[cfg(debug_assertions)]
+        state.draw_stats.record(start, end);
     }
 
     /// Invoke the `request_frame_callback` if one is registered.

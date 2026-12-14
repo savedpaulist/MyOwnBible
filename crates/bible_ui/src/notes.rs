@@ -8,13 +8,9 @@
 //! молча, «грязный» получает баннер конфликта «[перезагрузить] [оставить
 //! мои]» (решение №6 архдокумента: никаких слияний).
 //!
-//! События индекса приходят с потока watcher'а — дескрипторы GPUI там
-//! трогать нельзя (!Send), поэтому callback складывает их в очередь
-//! (Arc<Mutex>), а панель разбирает очередь поллингом раз в 300 мс через
-//! spawn_in. Собственная запись тоже генерирует событие Updated(relpath) —
-//! подавляется флагом ignore_next_update.
+//! События индекса передаются в UI через асинхронный канал.
 
-use std::sync::{Arc, Mutex};
+use crate::note_events::PendingNotes;
 use std::time::Duration;
 
 use gpui_kit::base::{h_flex, v_flex};
@@ -64,10 +60,10 @@ pub struct NotesPanel {
     new_note_input: Entity<InputState>,
     open: Option<OpenNote>,
     error: Option<String>,
-    /// Очередь событий индекса с потока watcher'а; разбирается поллингом.
+    /// События индекса с потока наблюдателя.
     /// Живёт весь срок панели: переподписка на другой индекс (смена
     /// notes_dir в настройках) использует ту же очередь.
-    pending_events: Arc<Mutex<Vec<IndexEvent>>>,
+    pending_events: PendingNotes,
     /// Индекс, на который оформлена подписка; по ptr_eq замечаем замену.
     subscribed_index: Option<NotesHandle>,
     _save_task: Option<Task<()>>,
@@ -105,27 +101,9 @@ impl NotesPanel {
             },
         ));
 
-        // События индекса (внешние правки файлов, переиндексация) приходят
-        // с потока watcher'а или синхронно из save_note. Callback обязан
-        // быть Send + Sync, а дескрипторы GPUI (WeakEntity, AsyncWindowContext)
-        // таковыми не являются — поэтому callback лишь складывает события
-        // в очередь, а разбирает её поллинг на UI-потоке (spawn_in ниже).
-        let pending_events: Arc<Mutex<Vec<IndexEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let pending_for_loop = Arc::clone(&pending_events);
-
-        // Поллинг очереди событий индекса: раз в 300 мс забираем пачку и
-        // обрабатываем на UI-потоке. Цикл завершается, когда панель умерла
-        // (update_in возвращает Err).
+        let (pending_events, listener) = PendingNotes::channel();
         cx.spawn_in(window, async move |this, window| {
-            loop {
-                window
-                    .background_executor()
-                    .timer(Duration::from_millis(300))
-                    .await;
-                let events: Vec<IndexEvent> = pending_for_loop.lock().unwrap().drain(..).collect();
-                if events.is_empty() {
-                    continue;
-                }
+            while let Some(events) = listener.next().await {
                 let alive = this
                     .update_in(window, |this, window, cx| {
                         for event in events {
@@ -165,9 +143,9 @@ impl NotesPanel {
     fn subscribe_index(&mut self, cx: &mut Context<Self>) {
         let index = Self::notes_index(cx);
         self._index_token = index.as_ref().map(|index| {
-            let pending = Arc::clone(&self.pending_events);
+            let pending = self.pending_events.clone();
             index.subscribe(move |event| {
-                pending.lock().unwrap().push(event.clone());
+                pending.push(event.clone());
             })
         });
         self.subscribed_index = index;
@@ -187,7 +165,7 @@ impl NotesPanel {
             self.subscribe_index(cx);
             self.open = None;
             // События прежнего индекса в очереди неактуальны.
-            self.pending_events.lock().unwrap().clear();
+            self.pending_events.clear();
         }
         self.reload_list(cx);
     }

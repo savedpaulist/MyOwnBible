@@ -24,6 +24,29 @@ struct SyncUi {
 
 impl Global for SyncUi {}
 
+fn foreground() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        !gpui_mobile::android::jni::activity_paused()
+            && gpui_mobile::android::jni::platform().is_some_and(|p| p.is_active())
+    }
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
+fn auto_sync_delay(failures: u32) -> Duration {
+    let seconds = if cfg!(feature = "eink") { 180 } else { 45 };
+    Duration::from_secs((seconds << failures.min(5)).min(900))
+}
+
+#[core::prelude::v1::test]
+fn background_retry_delay_is_bounded() {
+    let base = auto_sync_delay(0);
+    assert_eq!(base.as_secs(), if cfg!(feature = "eink") { 180 } else { 45 });
+    assert_eq!(auto_sync_delay(1), base * 2);
+    assert_eq!(auto_sync_delay(100), Duration::from_secs(900));
+}
+
 pub(crate) fn init(cx: &mut App) {
     let data = app_services(cx);
     let service = SyncService::for_services(data);
@@ -43,13 +66,27 @@ pub(crate) fn init(cx: &mut App) {
                 service.report_error(&error);
             }
             cx.global_mut::<SyncUi>().running = false;
-            sync_now(cx);
+            if foreground() && service.status().connected {
+                sync_now(cx);
+            } else {
+                cx.refresh_windows();
+            }
         });
+        let mut failures = 0;
         loop {
+            let status = service.status();
+            failures = if cfg!(target_os = "android") && status.connected && status.error.is_some()
+            {
+                failures + 1
+            } else {
+                0
+            };
             cx.background_executor()
-                .timer(Duration::from_secs(45))
+                .timer(auto_sync_delay(failures))
                 .await;
-            cx.update(sync_now);
+            if foreground() && service.status().connected {
+                cx.update(sync_now);
+            }
         }
     })
     .detach();
@@ -292,7 +329,7 @@ fn run(
                         navigation::notify_tags_changed(cx);
                         navigation::bus(cx).update(cx, |_, cx| cx.emit(navigation::UserDataSynced));
                     }
-                    if outcome.sync_after {
+                    if outcome.sync_after && foreground() {
                         sync_now(cx);
                     }
                 }
@@ -312,8 +349,6 @@ fn sync_now(cx: &mut App) {
                 ..Outcome::default()
             })
         });
-    } else {
-        cx.refresh_windows();
     }
 }
 
@@ -322,9 +357,7 @@ fn sign_in(cx: &mut App) {
     match service.start_login() {
         Ok(login) => {
             #[cfg(target_os = "android")]
-            let login = login.with_foreground_check(|| {
-                gpui_mobile::android::jni::platform().is_some_and(|platform| platform.is_active())
-            });
+            let login = login.with_foreground_check(foreground);
             cx.open_url(login.url());
             run(cx, |service, _| {
                 service.complete_login(login)?;

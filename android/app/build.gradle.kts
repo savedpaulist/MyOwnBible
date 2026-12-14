@@ -10,11 +10,14 @@ android {
         applicationId = "com.bibleown.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.1"
+        versionCode = 6
+        versionName = "0.1.3"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Only package the library built for this flavor, even if another
+            // architecture from a previous build is still in jniLibs.
+            abiFilters += providers.gradleProperty("bibleAbi").orNull?.let { listOf(it) }
+                ?: listOf("arm64-v8a", "x86_64")
         }
         manifestPlaceholders["nativeLibraryName"] = "bibleown_android"
     }

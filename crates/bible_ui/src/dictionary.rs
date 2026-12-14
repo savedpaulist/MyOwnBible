@@ -120,6 +120,14 @@ impl DictionaryBrowser {
             .collect()
     }
 
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.module.is_none() {
+            return false;
+        }
+        self.select_module(None, window, cx);
+        true
+    }
+
     pub(crate) fn select_module(
         &mut self,
         module: Option<ModuleId>,

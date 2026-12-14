@@ -158,9 +158,9 @@ pub enum HotkeyScrollMode {
 #[serde(rename_all = "snake_case")]
 pub enum LinkOpenMode {
     /// Активная вкладка чтения переходит по ссылке (поведение до вкладок).
-    #[default]
     ReuseCurrent,
     /// Каждая ссылка — новая вкладка чтения.
+    #[default]
     NewTab,
 }
 
@@ -713,11 +713,13 @@ mod tests {
     }
 
     #[test]
-    fn link_open_mode_defaults_to_reuse_current() {
-        // Старый settings.json без ключа — поведение как до вкладок.
+    fn link_open_mode_defaults_to_new_tab() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.link_open_mode, LinkOpenMode::ReuseCurrent);
-        assert_eq!(LinkOpenMode::default(), LinkOpenMode::ReuseCurrent);
+        assert_eq!(settings.link_open_mode, LinkOpenMode::NewTab);
+        assert_eq!(LinkOpenMode::default(), LinkOpenMode::NewTab);
+        let explicit: Settings =
+            serde_json::from_str(r#"{"link_open_mode":"reuse_current"}"#).unwrap();
+        assert_eq!(explicit.link_open_mode, LinkOpenMode::ReuseCurrent);
     }
 
     #[test]

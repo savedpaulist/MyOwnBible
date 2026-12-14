@@ -55,9 +55,9 @@ where
 {
     let (tx, rx) = mpsc::channel::<RawEvent>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
+        // Reading a note (including our own indexer) is not an edit.
         Ok(event) => {
-            let kind = classify(&event);
-            if kind.is_relevant() {
+            if let Some(kind) = classify(&event) {
                 let raw = RawEvent {
                     when: Instant::now(),
                     kind,
@@ -106,25 +106,18 @@ enum RawKind {
     RenameTo,
 }
 
-impl RawKind {
-    fn is_relevant(self) -> bool {
-        // Every variant is real; the helper exists so future filters stay
-        // local to the type.
-        let _ = self;
-        true
-    }
-}
-
-fn classify(event: &Event) -> RawKind {
-    use notify::event::{ModifyKind, RenameMode};
-    match &event.kind {
+fn classify(event: &Event) -> Option<RawKind> {
+    use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
+    Some(match &event.kind {
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => RawKind::Modify,
+        EventKind::Access(_) => return None,
         EventKind::Create(_) => RawKind::Create,
         EventKind::Modify(ModifyKind::Name(RenameMode::From)) => RawKind::RenameFrom,
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => RawKind::RenameTo,
         EventKind::Modify(_) => RawKind::Modify,
         EventKind::Remove(_) => RawKind::Remove,
         _ => RawKind::Modify,
-    }
+    })
 }
 
 #[derive(Debug, Default)]
@@ -140,7 +133,12 @@ where
 {
     let window = Duration::from_millis(DEBOUNCE_MS);
     loop {
-        let next = rx.recv_timeout(window);
+        // With no pending edits, block until a real event or watcher shutdown.
+        let next = if buffer.lock().last_event.is_none() {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(window)
+        };
         match next {
             Ok(raw) => {
                 let mut buf = buffer.lock();

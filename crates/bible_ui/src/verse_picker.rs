@@ -1,5 +1,10 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+    time::Duration,
+};
 
+use crate::chapter_cache::{ChapterCache, Lookup};
 use bible_domain::{
     ids::{BookNumber, ModuleId, VerseRef},
     ports::{ModuleCatalog as _, ModuleKind, VerseSource as _},
@@ -151,8 +156,26 @@ pub(crate) fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let picker = cx.new(|cx| VersePicker::new(preferred, Rc::new(confirm), window, cx));
-    let initial_focus = Cell::new(true);
+    open_picker(
+        title,
+        preferred,
+        Rc::new(confirm),
+        !crate::mobile::is_mobile_layout(),
+        window,
+        cx,
+    );
+}
+
+fn open_picker(
+    title: &'static str,
+    preferred: Option<ModuleId>,
+    confirm: Confirm,
+    focus_search: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let picker = cx.new(|cx| VersePicker::new(preferred, confirm, window, cx));
+    let initial_focus = Cell::new(focus_search);
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
             picker
@@ -162,7 +185,19 @@ pub(crate) fn open(
                 .focus_handle(cx)
                 .focus(window, cx);
         }
-        dialog.title(title).width(px(820.)).child(picker.clone())
+        let back = picker.clone();
+        dialog
+            .title(title)
+            .width(px(820.))
+            .when(crate::mobile::is_mobile_layout(), |dialog| {
+                dialog
+                    .margin_top(px(36.))
+                    .on_cancel(move |event, window, cx| {
+                        !matches!(event, ClickEvent::Keyboard(_))
+                            || !back.update(cx, |picker, cx| picker.back(window, cx))
+                    })
+            })
+            .child(picker.clone())
     });
 }
 
@@ -174,14 +209,16 @@ pub(crate) fn open_for_personal_cross_ref(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open(
+    open_picker(
         "Добавить параллельное место",
         preferred,
-        move |picked, _, cx| {
+        Rc::new(move |picked, _, cx| {
             shell::verse_context::add_user_cross_ref(app_services(cx), source, picked.reference)?;
+            crate::navigation::verse_action_done(cx);
             crate::navigation::notify_annotations_changed(cx);
             Ok(())
-        },
+        }),
+        false,
         window,
         cx,
     );
@@ -232,7 +269,51 @@ pub(crate) fn append_to_field(
 #[derive(Clone)]
 struct PreviewRow {
     picked: PickedVerse,
-    text: String,
+    text: PreviewText,
+}
+
+#[derive(Clone)]
+struct PreviewText {
+    raw: String,
+    display: OnceCell<(SharedString, bool)>,
+}
+
+impl PreviewText {
+    fn new(raw: String) -> Self {
+        Self {
+            raw,
+            display: OnceCell::new(),
+        }
+    }
+
+    fn display(&self) -> &(SharedString, bool) {
+        self.display.get_or_init(|| {
+            let text = crate::verse_preview::plain_text(&self.raw);
+            let rtl = crate::bidi::is_hebrew_paragraph(&text);
+            (text.into(), rtl)
+        })
+    }
+}
+
+struct PickerHit {
+    picked: PickedVerse,
+    label: SharedString,
+    text: PreviewText,
+}
+
+fn picker_hits(hits: Vec<shell::search::SearchHit>) -> Rc<Vec<PickerHit>> {
+    Rc::new(
+        hits.into_iter()
+            .map(|hit| PickerHit {
+                label: format!("{} · {}", hit.label, hit.module).into(),
+                picked: PickedVerse {
+                    module: hit.module,
+                    reference: VerseRef::single(hit.book, hit.chapter, hit.verse),
+                },
+                text: PreviewText::new(hit.text),
+            })
+            .collect(),
+    )
 }
 
 struct VersePicker {
@@ -247,13 +328,14 @@ struct VersePicker {
     verses: Vec<u16>,
     list: ListState,
     preview_list: ListState,
-    preview_rows: Rc<Vec<PreviewRow>>,
+    preview_rows: Rc<Vec<(u16, u16)>>,
+    preview_cache: Option<Rc<ChapterCache<PreviewText>>>,
     preview_task: Option<Task<()>>,
     pending: Option<PreviewRow>,
     range_end: Entity<InputState>,
     selected: Option<PickedVerse>,
-    hits: Rc<Vec<shell::search::SearchHit>>,
-    reference_hits: Rc<Vec<shell::search::SearchHit>>,
+    hits: Rc<Vec<PickerHit>>,
+    reference_hits: Rc<Vec<PickerHit>>,
     reference_list: ListState,
     reference_searching: bool,
     reference_error: Option<String>,
@@ -278,10 +360,8 @@ impl VersePicker {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::tr_static("Поиск по всем переводам Библии"))
         });
-        let reference_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(crate::i18n::tr_static("Ссылка: Рим 6 14 или Суд 7:2"))
-        });
+        let reference_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr_static("Рим 6:14")));
         let search_subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search(window, cx);
@@ -321,9 +401,26 @@ impl VersePicker {
             chapters: Vec::new(),
             chapter: None,
             verses: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(350.)),
-            preview_list: ListState::new(0, ListAlignment::Top, px(340.)),
+            list: ListState::new(
+                0,
+                ListAlignment::Top,
+                px(if crate::mobile::is_mobile_layout() {
+                    96.
+                } else {
+                    350.
+                }),
+            ),
+            preview_list: ListState::new(
+                0,
+                ListAlignment::Top,
+                px(if crate::mobile::is_mobile_layout() {
+                    96.
+                } else {
+                    340.
+                }),
+            ),
             preview_rows: Rc::default(),
+            preview_cache: None,
             preview_task: None,
             pending: None,
             range_end: cx.new(|cx| {
@@ -332,7 +429,15 @@ impl VersePicker {
             selected: None,
             hits: Rc::default(),
             reference_hits: Rc::default(),
-            reference_list: ListState::new(0, ListAlignment::Top, px(340.)),
+            reference_list: ListState::new(
+                0,
+                ListAlignment::Top,
+                px(if crate::mobile::is_mobile_layout() {
+                    96.
+                } else {
+                    340.
+                }),
+            ),
             reference_searching: false,
             reference_error: None,
             searching: false,
@@ -385,7 +490,7 @@ impl VersePicker {
                         match result {
                             Ok(results) => {
                                 this.list.reset(results.hits.len());
-                                this.hits = Rc::new(results.hits);
+                                this.hits = picker_hits(results.hits);
                             }
                             Err(error) => this.search_error = Some(error.to_string()),
                         }
@@ -439,7 +544,7 @@ impl VersePicker {
                             hits.sort_by_key(|hit| hit.module != *preferred);
                         }
                         this.reference_list.reset(hits.len());
-                        this.reference_hits = Rc::new(hits);
+                        this.reference_hits = picker_hits(hits);
                     }
                     Err(error) => this.reference_error = Some(error.to_string()),
                 }
@@ -476,11 +581,30 @@ impl VersePicker {
         cx.notify();
     }
 
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.pending.take().is_some() {
+            self.save_error = None;
+        } else if !self.input.read(cx).value().is_empty() {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        } else if !self.reference_input.read(cx).value().is_empty() {
+            self.reference_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        } else if self.book.is_some() {
+            self.reset_book();
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     fn reset_book(&mut self) {
         self.book = None;
         self.chapter = None;
         self.selected = None;
         self.preview_task = None;
+        self.preview_cache = None;
         self.preview_rows = Rc::default();
         self.preview_list.reset(0);
     }
@@ -501,30 +625,36 @@ impl VersePicker {
             self.pick_chapter(1, cx);
         }
         let services = app_services_arc(cx);
-        let job = cx.background_executor().spawn(async move {
-            let raw = services
-                .registry
-                .lock()
-                .verses_of_book(&module, number)
-                .unwrap_or_default();
-            raw.into_iter()
-                .map(|(chapter, verse, text)| PreviewRow {
-                    picked: PickedVerse {
-                        module: module.clone(),
-                        reference: VerseRef::single(number, chapter, verse),
-                    },
-                    text: crate::verse_preview::plain_text(&text),
-                })
-                .collect::<Vec<_>>()
-        });
+        let source = module.clone();
+        let job = cx
+            .background_executor()
+            .spawn_with_priority(Priority::High, async move {
+                services.registry.verse_index(&source, number)
+            });
         self.preview_task = Some(cx.spawn(async move |this, cx| {
-            let rows = job.await;
+            let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.preview_list.reset(rows.len());
+                let rows = result.unwrap_or_else(|error| {
+                    this.save_error = Some(error.to_string());
+                    Vec::new()
+                });
+                this.preview_cache = Some(ChapterCache::new(
+                    module,
+                    cx.entity_id(),
+                    &this.preview_list,
+                    rows.iter().map(|(chapter, _)| Some((number, *chapter))),
+                    |_, _, raw| {
+                        let text = PreviewText::new(raw);
+                        text.display();
+                        text
+                    },
+                ));
+                this.preview_list
+                    .reset_with_uniform_height(rows.len(), px(84.));
                 this.preview_rows = Rc::new(rows);
                 this.preview_task = None;
                 let verse = this.selected.as_ref().map(|picked| picked.reference.verse);
-                this.scroll_to(this.chapter.unwrap_or(1), verse);
+                this.scroll_to(this.chapter.unwrap_or(1), verse, cx);
                 cx.notify();
             });
         }));
@@ -535,14 +665,23 @@ impl VersePicker {
         let (Some(book), Some(module)) = (&self.book, &self.module) else {
             return;
         };
-        self.verses = app_services(cx).registry.lock().verse_numbers_of(
-            module,
-            BookNumber(book.book_number),
-            chapter,
-        );
+        self.verses = if self.preview_rows.is_empty() {
+            app_services(cx).registry.lock().verse_numbers_of(
+                module,
+                BookNumber(book.book_number),
+                chapter,
+            )
+        } else {
+            let start = self.preview_rows.partition_point(|&(ch, _)| ch < chapter);
+            self.preview_rows[start..]
+                .iter()
+                .take_while(|(ch, _)| *ch == chapter)
+                .map(|&(_, v)| v)
+                .collect()
+        };
         self.chapter = Some(chapter);
         self.selected = None;
-        self.scroll_to(chapter, None);
+        self.scroll_to(chapter, None, cx);
         cx.notify();
     }
 
@@ -560,11 +699,18 @@ impl VersePicker {
         );
     }
 
-    fn scroll_to(&self, chapter: u16, verse: Option<u16>) {
-        if let Some(index) = self.preview_rows.iter().position(|row| {
-            let reference = row.picked.reference;
-            reference.chapter == chapter && verse.is_none_or(|verse| reference.verse == verse)
-        }) {
+    fn scroll_to(&self, chapter: u16, verse: Option<u16>, cx: &mut App) {
+        let index = self
+            .preview_rows
+            .partition_point(|&(ch, v)| (ch, v) < (chapter, verse.unwrap_or_default()));
+        if self
+            .preview_rows
+            .get(index)
+            .is_some_and(|&(ch, v)| ch == chapter && verse.is_none_or(|n| n == v))
+        {
+            if let Some(cache) = &self.preview_cache {
+                cache.prioritize(index, cx);
+            }
             self.preview_list.scroll_to(ListOffset {
                 item_ix: index,
                 offset_in_item: px(0.),
@@ -577,28 +723,40 @@ impl VersePicker {
         if self.chapter != Some(reference.chapter) {
             self.pick_chapter(reference.chapter, cx);
         }
-        self.scroll_to(reference.chapter, Some(reference.verse));
+        self.scroll_to(reference.chapter, Some(reference.verse), cx);
         self.selected = Some(picked);
         cx.notify();
     }
 
     fn choose(&mut self, picked: PickedVerse, cx: &mut Context<Self>) {
-        self.scroll_to(picked.reference.chapter, Some(picked.reference.verse));
+        self.scroll_to(picked.reference.chapter, Some(picked.reference.verse), cx);
         let text = self
-            .preview_rows
-            .iter()
-            .find(|row| {
-                row.picked.module == picked.module && row.picked.reference == picked.reference
+            .preview_cache
+            .as_ref()
+            .filter(|_| {
+                self.module.as_ref() == Some(&picked.module)
+                    && self
+                        .book
+                        .as_ref()
+                        .is_some_and(|b| b.book_number == picked.reference.book.0)
             })
-            .map(|row| row.text.clone())
+            .and_then(|cache| {
+                let index = self
+                    .preview_rows
+                    .binary_search(&(picked.reference.chapter, picked.reference.verse))
+                    .ok()?;
+                cache
+                    .cached(index, picked.reference.verse)
+                    .map(|t| (*t).clone())
+            })
             .or_else(|| {
                 app_services(cx)
                     .registry
                     .verse_range(&picked.module, &picked.reference)
                     .ok()
-                    .map(|raw| crate::verse_preview::plain_text(&raw))
+                    .map(PreviewText::new)
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| PreviewText::new(String::new()));
         self.pending = Some(PreviewRow { picked, text });
         self.save_error = None;
         cx.notify();
@@ -659,18 +817,40 @@ impl VersePicker {
                 })
                 .into_any_element();
         }
+        let cache = self.preview_cache.as_ref().expect("installed preview rows");
+        let frame = cache.frame(cx);
+        let module = self.module.clone().expect("preview module");
+        let book = BookNumber(self.book.as_ref().expect("preview book").book_number);
         div()
             .relative()
             .size_full()
             .child(
                 list(self.preview_list.clone(), move |index, _, cx| {
-                    let row = &rows[index];
-                    let chapter = row.picked.reference.chapter;
-                    let new_chapter =
-                        index == 0 || rows[index - 1].picked.reference.chapter != chapter;
-                    let picked = row.picked.clone();
+                    let (chapter, verse) = rows[index];
+                    let new_chapter = index == 0 || rows[index - 1].0 != chapter;
+                    let picked = PickedVerse {
+                        module: module.clone(),
+                        reference: VerseRef::single(book, chapter, verse),
+                    };
                     let weak = weak.clone();
-                    let rtl = crate::bidi::is_hebrew_paragraph(&row.text);
+                    let preview = match frame.verse(index, verse) {
+                        Lookup::Ready(text) => text,
+                        Lookup::Pending => {
+                            return div()
+                                .w_full()
+                                .h(px(84.))
+                                .p_2()
+                                .child(format!("{chapter}:{verse} …"))
+                                .into_any_element();
+                        }
+                        Lookup::Missing => {
+                            return div()
+                                .p_2()
+                                .child(format!("{chapter}:{verse} — текст недоступен"))
+                                .into_any_element();
+                        }
+                    };
+                    let (text, rtl) = preview.display();
                     v_flex()
                         .id(("browse-verse-row", index))
                         .p_2()
@@ -678,7 +858,7 @@ impl VersePicker {
                         .bg(if selected == Some(picked.reference) {
                             cx.theme().accent.opacity(0.22)
                         } else {
-                            crate::ui_scale::row_background(index, cx)
+                            transparent_black()
                         })
                         .cursor_pointer()
                         .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
@@ -698,8 +878,8 @@ impl VersePicker {
                         )
                         .child(
                             div()
-                                .when(rtl, |text| text.text_right())
-                                .child(row.text.clone()),
+                                .when(*rtl, |text| text.text_right())
+                                .child(text.clone()),
                         )
                         .on_click(move |_, _, cx| {
                             let _ =
@@ -714,6 +894,7 @@ impl VersePicker {
     }
 
     fn render_confirmation(&self, row: &PreviewRow, cx: &mut Context<Self>) -> AnyElement {
+        let (text, rtl) = row.text.display();
         let label = row.picked.label(cx);
         v_flex()
             .size_full()
@@ -730,10 +911,8 @@ impl VersePicker {
                     .flex_1()
                     .min_h_0()
                     .p_2()
-                    .when(crate::bidi::is_hebrew_paragraph(&row.text), |text| {
-                        text.text_right()
-                    })
-                    .child(row.text.clone())
+                    .when(*rtl, |text| text.text_right())
+                    .child(text.clone())
                     .overflow_y_scrollbar(),
             )
             .child(
@@ -773,19 +952,26 @@ impl VersePicker {
             .map_or_else(|| label.to_owned(), |item| item.to_string());
         let weak = cx.weak_entity();
         v_flex()
-            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .child(
                 div()
+                    .w_full()
+                    .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(label),
+                    .child(crate::i18n::tr_static(label)),
             )
             .child(
                 Button::new(id)
                     .small()
                     .outline()
                     .w_full()
-                    .label(caption)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .accessibility_label(format!("{label}: {caption}"))
+                    .child(div().min_w_0().truncate().child(caption))
                     .disabled(options.is_empty())
                     .dropdown_menu(move |mut menu, _, _| {
                         menu = menu.scrollable(true);
@@ -819,39 +1005,37 @@ impl VersePicker {
             cx,
             Self::pick_module,
         );
+        let mut fields = h_flex()
+            .w_full()
+            .gap_1()
+            .items_center()
+            .child(modules)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(crate::i18n::tr_static("Ссылка")),
+                    )
+                    .child(Input::new(&self.reference_input).small()),
+            );
         if !reference_query.trim().is_empty() {
             return v_flex()
                 .size_full()
                 .min_h_0()
-                .gap_2()
-                .child(Input::new(&self.reference_input).small())
-                .child(modules)
+                .gap_1()
+                .child(fields)
                 .child(self.render_reference_results(cx))
                 .into_any_element();
         }
-        let mut body = v_flex()
-            .gap_2()
-            .p_1()
-            .child(Input::new(&self.reference_input).small())
-            .child(modules);
-        if let Some(book) = &self.book {
-            body = body.child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("verse-picker-back")
-                            .xsmall()
-                            .ghost()
-                            .icon(gpui_kit::assets::IconName::ArrowLeft)
-                            .label(crate::i18n::tr_static("← Книги").trim_start_matches("← "))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reset_book();
-                                cx.notify();
-                            })),
-                    )
-                    .child(book.long_name.clone()),
-            );
-            body = body
+        if self.book.is_some() {
+            fields = fields
                 .child(Self::render_dropdown(
                     "verse-picker-chapter",
                     "Глава",
@@ -868,6 +1052,25 @@ impl VersePicker {
                     cx,
                     Self::select_numbered_verse,
                 ));
+        }
+        let mut body = v_flex().w_full().gap_1().child(fields);
+        if let Some(book) = &self.book {
+            body = body.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("verse-picker-back")
+                            .xsmall()
+                            .ghost()
+                            .icon(gpui_kit::assets::IconName::ArrowLeft)
+                            .label(crate::i18n::tr_static("← Книги").trim_start_matches("← "))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_book();
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().min_w_0().truncate().child(book.long_name.clone())),
+            );
         } else {
             for (title, new_testament) in [("Ветхий Завет", false), ("Новый Завет", true)]
             {
@@ -903,18 +1106,12 @@ impl VersePicker {
                 ));
             }
         }
-        let controls = div()
-            .id("verse-picker-books")
-            .h_full()
-            .min_h_0()
-            .child(body)
-            .overflow_y_scrollbar();
-        if self.book.is_some() && crate::mobile::is_mobile_layout() {
+        if self.book.is_some() {
             v_flex()
                 .size_full()
                 .min_h_0()
-                .gap_2()
-                .child(div().h(px(216.)).min_h_0().flex_shrink_0().child(controls))
+                .gap_1()
+                .child(body.flex_shrink_0())
                 .child(
                     div()
                         .flex_1()
@@ -922,27 +1119,17 @@ impl VersePicker {
                         .w_full()
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .pt_2()
-                        .child(self.render_preview(cx)),
-                )
-                .into_any_element()
-        } else if self.book.is_some() {
-            h_flex()
-                .size_full()
-                .gap_2()
-                .child(div().w(px(285.)).h_full().flex_shrink_0().child(controls))
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .border_l_1()
-                        .border_color(cx.theme().border)
                         .child(self.render_preview(cx)),
                 )
                 .into_any_element()
         } else {
-            controls.into_any_element()
+            div()
+                .id("verse-picker-books")
+                .h_full()
+                .min_h_0()
+                .child(body)
+                .overflow_y_scrollbar()
+                .into_any_element()
         }
     }
 
@@ -978,14 +1165,11 @@ impl VersePicker {
                             let Some(hit) = hits.get(index) else {
                                 return div().into_any_element();
                             };
-                            let picked = PickedVerse {
-                                module: hit.module.clone(),
-                                reference: VerseRef::single(hit.book, hit.chapter, hit.verse),
-                            };
+                            let picked = hit.picked.clone();
                             let weak = weak.clone();
                             // Reference search is deliberately a normal Bible
                             // rendering: no Strong's numbers or morphology.
-                            let text = crate::verse_preview::plain_text(&hit.text);
+                            let (text, rtl) = hit.text.display();
                             v_flex()
                                 .id(("verse-picker-reference-hit", index))
                                 .p_2()
@@ -993,19 +1177,12 @@ impl VersePicker {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(hover))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(format!("{} · {}", hit.label, hit.module)),
-                                )
+                                .child(div().text_xs().text_color(muted).child(hit.label.clone()))
                                 .child(
                                     div()
                                         .text_sm()
-                                        .when(crate::bidi::is_hebrew_paragraph(&text), |el| {
-                                            el.text_right()
-                                        })
-                                        .child(text),
+                                        .when(*rtl, |el| el.text_right())
+                                        .child(text.clone()),
                                 )
                                 .on_click(move |_, _window, cx| {
                                     let _ = weak
@@ -1054,12 +1231,9 @@ impl VersePicker {
                             let Some(hit) = hits.get(index) else {
                                 return div().into_any_element();
                             };
-                            let picked = PickedVerse {
-                                module: hit.module.clone(),
-                                reference: VerseRef::single(hit.book, hit.chapter, hit.verse),
-                            };
+                            let picked = hit.picked.clone();
                             let weak = weak.clone();
-                            let text = crate::verse_preview::plain_text(&hit.text);
+                            let (text, rtl) = hit.text.display();
                             v_flex()
                                 .id(("verse-picker-hit", index))
                                 .p_2()
@@ -1067,19 +1241,12 @@ impl VersePicker {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(hover))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(format!("{} · {}", hit.label, hit.module)),
-                                )
+                                .child(div().text_xs().text_color(muted).child(hit.label.clone()))
                                 .child(
                                     div()
                                         .text_sm()
-                                        .when(crate::bidi::is_hebrew_paragraph(&text), |el| {
-                                            el.text_right()
-                                        })
-                                        .child(text),
+                                        .when(*rtl, |el| el.text_right())
+                                        .child(text.clone()),
                                 )
                                 .on_click(move |_, _window, cx| {
                                     let _ = weak
@@ -1100,7 +1267,11 @@ impl Render for VersePicker {
         let browse = self.input.read(cx).value().trim().is_empty();
         v_flex()
             .gap_2()
-            .children(self.pending.is_none().then(|| Input::new(&self.input)))
+            .children(
+                self.pending
+                    .is_none()
+                    .then(|| Input::new(&self.input).small()),
+            )
             .children(
                 self.save_error
                     .clone()
@@ -1210,5 +1381,27 @@ pub(crate) fn book_tint(book: BookNumber, cx: &App) -> Hsla {
         520..=650 => cx.theme().warning,
         660..=730 => cx.theme().info,
         _ => cx.theme().muted_foreground,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreviewText;
+
+    #[test]
+    fn preview_only_formats_requested_rows_and_reuses_text() {
+        let rows: Vec<_> = (0..3000)
+            .map(|_| PreviewText::new("בְּרֵאשִׁית<S>7225</S>".into()))
+            .collect();
+        let (text, rtl) = rows[2900].display();
+        assert!(rtl);
+        assert!(!text.contains("<S>"));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.display.get().is_some())
+                .count(),
+            1
+        );
+        assert!(std::ptr::eq(text, &rows[2900].display().0));
     }
 }

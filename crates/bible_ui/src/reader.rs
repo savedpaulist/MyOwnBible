@@ -48,9 +48,10 @@ use bible_domain::ports::ModuleCatalog as _;
 use bible_domain::tags::Tag;
 use bible_domain::verse::CleanVerse;
 use shell::BookEntry;
-use shell::services::BookViewModel;
+use shell::services::{BookViewModel, RawVerseItem};
 
 use crate::annotations as palette;
+use crate::chapter_cache::{ChapterCache, Frame, Lookup};
 use crate::navigation::{self, OpenBook, WordPanelVisibilityChanged};
 use crate::services::app_services;
 use crate::text::strip_markup;
@@ -237,8 +238,55 @@ fn copy_numbered_verses(
     (!rows.is_empty()).then(|| format_numbered_verses(&rows))
 }
 
-/// Строка списка: заголовок главы или один стих.
+/// Only text and byte offsets survive across frames. GPUI still measures
+/// against the current width, typeface, font size and theme.
 #[derive(Debug, Clone)]
+struct PreparedVerse {
+    has_critical: bool,
+    text: SharedString,
+    prefix: usize,
+    tokens: Vec<bible_domain::verse::VerseToken>,
+    rtl: bool,
+}
+
+impl PreparedVerse {
+    fn new(verse: u16, clean: CleanVerse) -> Self {
+        let display = format_verse(&clean);
+        let rtl = crate::bidi::is_hebrew_paragraph(&display.text);
+        let mut tokens = clean.tokens;
+        for (token, range) in tokens.iter_mut().zip(display.token_ranges) {
+            token.range = range;
+            let word = &display.text[token.range.clone()];
+            if token.text != word {
+                token.text = word.to_owned();
+            }
+        }
+        let mut text = format!("{verse} ");
+        let prefix = text.len();
+        text.push_str(&display.text);
+        Self {
+            has_critical: clean.had_hidden_critical,
+            text: text.into(),
+            prefix,
+            tokens,
+            rtl,
+        }
+    }
+
+    fn body(&self) -> &str {
+        &self.text[self.prefix..]
+    }
+
+    fn token_at(&self, byte: usize) -> Option<&bible_domain::verse::VerseToken> {
+        let byte = byte.checked_sub(self.prefix)?;
+        let ix = self.tokens.partition_point(|token| token.range.end <= byte);
+        self.tokens
+            .get(ix)
+            .filter(|token| token.range.contains(&byte))
+    }
+}
+
+/// Строка списка: заголовок главы или один стих.
 enum Row {
     ChapterHeading {
         book: BookNumber,
@@ -253,9 +301,6 @@ enum Row {
         book_short: String,
         chapter: u16,
         verse: u16,
-        clean: CleanVerse,
-        /// К стиху есть комментарий — надстрочный маркер в конце строки.
-        has_critical: bool,
     },
     PlanCompletion,
 }
@@ -445,6 +490,7 @@ pub struct ReaderPanel {
     translation_options: Vec<TranslationOption>,
     list_state: ListState,
     rows: Rc<Vec<Row>>,
+    chapters_cache: Option<Rc<ChapterCache<PreparedVerse>>>,
     chapter_rows: Vec<(u16, usize)>,
     module: Option<ModuleId>,
     book: Option<BookNumber>,
@@ -751,6 +797,17 @@ impl ReaderPanel {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &navigation::bus(cx),
+            window,
+            |this, _, _: &navigation::VerseActionDone, window, cx| {
+                if this.active {
+                    TextSelection::clear(window, cx);
+                    this.clear_mobile_verse_selection(cx);
+                }
+            },
+        ));
+
         // Аннотации изменились (контекстное меню стиха, панель «Контекст») —
         // перечитываем оформление открытой книги.
         subscriptions.push(cx.subscribe_in(
@@ -909,6 +966,7 @@ impl ReaderPanel {
             translation_options: translations,
             list_state,
             rows: Rc::new(Vec::new()),
+            chapters_cache: None,
             chapter_rows: Vec::new(),
             module,
             book: None,
@@ -986,6 +1044,8 @@ impl ReaderPanel {
             self.load_reading_plan(date, window, cx);
         } else if let (Some(module), Some(book)) = (self.module.clone(), self.book) {
             let (chapter, verse) = self.current_position();
+            // Settings or the module catalog changed. Rebuild the index and parse snapshot.
+            self.chapters_cache = None;
             self.open_book(
                 &OpenBook {
                     module,
@@ -1153,47 +1213,128 @@ impl ReaderPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = shell::open_book(app_services(cx), &request.module, request.book);
-        match result {
-            Ok(model) => {
-                self.apply_model(model, request.chapter, request.verse, window, cx);
-                if record {
-                    navigation::history_push(
-                        cx,
-                        self.tab_id,
-                        shell::navigation::NavEntry {
-                            module: request.module.clone(),
-                            book: request.book,
-                            chapter: request.chapter.unwrap_or(1),
-                            verse: request.verse,
-                        },
-                    );
+        self._position_publish_task = None;
+        let reuse = self.error.is_none()
+            && self.book == Some(request.book)
+            && !matches!(self.rows.last(), Some(Row::PlanCompletion))
+            && self
+                .chapters_cache
+                .as_ref()
+                .is_some_and(|cache| cache.module() == &request.module);
+        if reuse {
+            self.jump_to(request, cx);
+        } else {
+            self.chapters_cache = None;
+            match shell::services::book_index(app_services(cx), &request.module, request.book) {
+                Ok(model) => self.apply_model(model, request, window, cx),
+                Err(error) => {
+                    log::error!("open_book failed: {error:#}");
+                    self.error = Some(format!("{error:#}"));
+                    cx.notify();
+                    return;
                 }
             }
-            Err(error) => {
-                log::error!("open_book failed: {error:#}");
-                self.error = Some(format!("{error:#}"));
-                cx.notify();
-            }
         }
+        if record {
+            navigation::history_push(
+                cx,
+                self.tab_id,
+                shell::navigation::NavEntry {
+                    module: request.module.clone(),
+                    book: request.book,
+                    chapter: request.chapter.unwrap_or(1),
+                    verse: request.verse,
+                },
+            );
+        }
+    }
+
+    fn jump_to(&mut self, request: &OpenBook, cx: &mut Context<Self>) {
+        let start = request
+            .chapter
+            .and_then(|chapter| {
+                let ix = self
+                    .chapter_rows
+                    .binary_search_by_key(&chapter, |&(ch, _)| ch)
+                    .ok()?;
+                Some(self.chapter_rows[ix].1)
+            })
+            .unwrap_or(0);
+        let target = self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find_map(|(ix, row)| match row {
+                Row::Verse { chapter, verse, .. }
+                    if request.chapter.is_none_or(|ch| ch == *chapter)
+                        && request.verse.is_none_or(|v| v == *verse) =>
+                {
+                    Some((ix, *chapter, *verse))
+                }
+                _ => None,
+            });
+        let (item_ix, chapter, verse) = target.unwrap_or((
+            start,
+            request.chapter.unwrap_or(1),
+            request.verse.unwrap_or(1),
+        ));
+        self.position = (chapter, verse);
+        self.word_preview = None;
+        self.reading_cursor = target.map(|_| ReadingCursor {
+            module: request.module.clone(),
+            book: request.book,
+            chapter,
+            verse,
+            word_index: 0,
+        });
+        self.list_state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
+        if self.active
+            && let Some(cache) = &self.chapters_cache
+        {
+            cache.prioritize(item_ix, cx);
+        }
+        self.publish_location(cx);
+        cx.notify();
+    }
+
+    fn install_rows(&mut self, module: &ModuleId, rows: Vec<Row>, cx: &mut Context<Self>) {
+        let options = app_services(cx).parse_options();
+        self.chapters_cache = Some(ChapterCache::new(
+            module.clone(),
+            cx.entity_id(),
+            &self.list_state,
+            rows.iter().map(|row| match row {
+                Row::Verse { book, chapter, .. } => Some((*book, *chapter)),
+                _ => None,
+            }),
+            move |chapter, verse, raw| {
+                let item = RawVerseItem::new(chapter, verse, raw, options).parse();
+                let mut prepared = PreparedVerse::new(verse, item.clean);
+                prepared.has_critical = item.has_critical;
+                prepared
+            },
+        ));
+        self.rows = Rc::new(rows);
     }
 
     fn apply_model(
         &mut self,
-        model: BookViewModel,
-        chapter: Option<u16>,
-        verse: Option<u16>,
+        model: BookViewModel<(u16, u16)>,
+        request: &OpenBook,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut rows = Vec::with_capacity(model.items.len() + 80);
         let mut current_chapter = 0u16;
-        let mut target: Option<usize> = None;
         let mut chapter_rows = Vec::new();
 
-        for item in &model.items {
-            if item.chapter != current_chapter {
-                current_chapter = item.chapter;
+        for (item_chapter, item_verse) in model.items {
+            if item_chapter != current_chapter {
+                current_chapter = item_chapter;
                 chapter_rows.push((current_chapter, rows.len()));
                 rows.push(Row::ChapterHeading {
                     book: model.book,
@@ -1203,20 +1344,12 @@ impl ReaderPanel {
                     section_name: None,
                 });
             }
-            if target.is_none()
-                && chapter.is_none_or(|c| c == item.chapter)
-                && verse.is_none_or(|v| v == item.verse)
-            {
-                target = Some(rows.len());
-            }
             rows.push(Row::Verse {
                 book: model.book,
                 book_title: model.title.clone(),
                 book_short: model.book_short.clone(),
-                chapter: item.chapter,
-                verse: item.verse,
-                clean: item.clean.clone(),
-                has_critical: item.has_critical,
+                chapter: item_chapter,
+                verse: item_verse,
             });
         }
 
@@ -1224,30 +1357,10 @@ impl ReaderPanel {
         self.book = Some(model.book);
         self.book_title = model.title.clone();
         self.book_short = model.book_short.clone();
-        self.position = (chapter.unwrap_or(1), verse.unwrap_or(1));
         self.error = None;
-        self.word_preview = None;
-        // A cursor should be visible as soon as a passage is opened, before
-        // the user has clicked a word. Prefer the requested verse and fall
-        // back to the first verse with a word.
-        self.reading_cursor = model
-            .items
-            .iter()
-            .find(|item| item.chapter == self.position.0 && item.verse == self.position.1)
-            .into_iter()
-            .chain(model.items.iter())
-            .find_map(|item| {
-                item.clean.tokens.first().map(|token| ReadingCursor {
-                    module: model.module.clone(),
-                    book: model.book,
-                    chapter: item.chapter,
-                    verse: item.verse,
-                    word_index: token.word_index_in_verse,
-                })
-            });
         let chapters = chapter_rows.iter().map(|(chapter, _)| *chapter).collect();
         self.chapter_rows = chapter_rows;
-        self.rows = Rc::new(rows);
+        self.install_rows(&model.module, rows, cx);
         self.annotations = Rc::new(shell::book_annotations(
             app_services(cx),
             &model.module,
@@ -1267,16 +1380,9 @@ impl ReaderPanel {
         self.plan_cross_ref_marks = Rc::new(HashMap::new());
         self.plan_question_marks = Rc::new(HashMap::new());
         self.sync_module_select(window, cx);
-        self.publish_location(cx);
-
-        // Порядок важен: reset сбрасывает измерения, scroll_to ставит якорь
-        // на точный индекс — применится при ближайшем layout.
-        self.list_state.reset(self.rows.len());
-        self.list_state.scroll_to(ListOffset {
-            item_ix: target.unwrap_or(0),
-            offset_in_item: px(0.),
-        });
-        cx.notify();
+        self.list_state
+            .reset_with_uniform_height(self.rows.len(), px(56.));
+        self.jump_to(request, cx);
     }
 
     fn load_reading_plan(
@@ -1290,6 +1396,7 @@ impl ReaderPanel {
         let plan = shell::reading_plan::load();
         let Some(module) = shell::reading_plan::resolve_module(app_services(cx), &plan) else {
             self.error = Some("Для плана чтения не найден модуль Библии".to_string());
+            self.chapters_cache = None;
             self.rows = Rc::new(Vec::new());
             cx.notify();
             return;
@@ -1299,6 +1406,7 @@ impl ReaderPanel {
                 Ok(readings) => readings,
                 Err(error) => {
                     self.error = Some(format!("Не удалось сформировать план: {error:#}"));
+                    self.chapters_cache = None;
                     self.rows = Rc::new(Vec::new());
                     cx.notify();
                     return;
@@ -1319,13 +1427,14 @@ impl ReaderPanel {
 
         for reading in &readings {
             let book = BookNumber(reading.book);
-            let model = match shell::open_book(app_services(cx), &module, book) {
+            let model = match shell::services::book_index(app_services(cx), &module, book) {
                 Ok(model) => model,
                 Err(error) => {
                     self.error = Some(format!(
                         "Не удалось открыть секцию «{}»: {error:#}",
                         reading.section_name
                     ));
+                    self.chapters_cache = None;
                     self.rows = Rc::new(Vec::new());
                     cx.notify();
                     return;
@@ -1344,28 +1453,24 @@ impl ReaderPanel {
                 chapter: reading.chapter,
                 section_name: Some(reading.section_name.clone()),
             });
-            for item in model
+            for (chapter, verse) in model
                 .items
-                .iter()
-                .filter(|item| item.chapter == reading.chapter)
+                .into_iter()
+                .filter(|(ch, _)| *ch == reading.chapter)
             {
-                if first_cursor.is_none() {
-                    first_cursor = item.clean.tokens.first().map(|token| ReadingCursor {
-                        module: module.clone(),
-                        book,
-                        chapter: item.chapter,
-                        verse: item.verse,
-                        word_index: token.word_index_in_verse,
-                    });
-                }
+                first_cursor.get_or_insert_with(|| ReadingCursor {
+                    module: module.clone(),
+                    book,
+                    chapter,
+                    verse,
+                    word_index: 0,
+                });
                 rows.push(Row::Verse {
                     book,
                     book_title: model.title.clone(),
                     book_short: model.book_short.clone(),
-                    chapter: item.chapter,
-                    verse: item.verse,
-                    clean: item.clean.clone(),
-                    has_critical: item.has_critical,
+                    chapter,
+                    verse,
                 });
             }
             let chapters = HashSet::from([reading.chapter]);
@@ -1382,6 +1487,7 @@ impl ReaderPanel {
             question_marks.insert(book, shell::questions::marks(app_services(cx), book));
         }
         rows.push(Row::PlanCompletion);
+        self.install_rows(&module, rows, cx);
 
         self.module = Some(module);
         self.book = first_book;
@@ -1394,7 +1500,6 @@ impl ReaderPanel {
         self.word_preview = None;
         self.reading_cursor = first_cursor;
         self.chapter_rows = chapter_rows;
-        self.rows = Rc::new(rows);
         self.plan_annotations = Rc::new(annotations);
         self.plan_chain_marks = Rc::new(chain_marks);
         self.plan_tag_marks = Rc::new(tag_marks);
@@ -1409,7 +1514,8 @@ impl ReaderPanel {
         self.cross_ref_marks = Rc::default();
         self.question_marks = Rc::default();
         self.sync_module_select(window, cx);
-        self.list_state.reset(self.rows.len());
+        self.list_state
+            .reset_with_uniform_height(self.rows.len(), px(56.));
         self.list_state
             .scroll_to(previous_offset.unwrap_or(ListOffset {
                 item_ix: 0,
@@ -1661,6 +1767,7 @@ impl ReaderPanel {
             now_selected,
         ) {
             Ok(()) => {
+                navigation::verse_action_done(cx);
                 if now_selected {
                     picker.selected.insert(tag_id);
                 } else {
@@ -1701,6 +1808,7 @@ impl ReaderPanel {
                     picker.selected.insert(tag.id);
                     picker.error = None;
                     picker.tags = shell::tags::list_tags(services);
+                    navigation::verse_action_done(cx);
                     picker.filter_input.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                     });
@@ -1829,6 +1937,7 @@ impl ReaderPanel {
         };
         match result {
             Ok(_) => {
+                navigation::verse_action_done(cx);
                 navigation::notify_chains_changed(cx);
                 self.close_chain_picker(cx);
             }
@@ -1986,6 +2095,7 @@ impl ReaderPanel {
         ) {
             Ok(()) => {
                 self.question_composer = None;
+                navigation::verse_action_done(cx);
                 navigation::notify_questions_changed(cx);
             }
             Err(error) => {
@@ -2093,11 +2203,16 @@ impl ReaderPanel {
         self.book_title = book_title;
         self.book_short = book_short;
         self.position = position;
-        // Avoid rebuilding the reader, title bar, context panel and layout
-        // serializer on every 8.3 ms frame of a 120 Hz fling. The list keeps
-        // scrolling independently; the location label is published at a
-        // still-immediate 20 Hz cadence.
-        if self.last_position_publish.elapsed() >= Duration::from_millis(50) {
+        // Publish the newest position once per interval, including a final
+        // update after a fling. Never leave a second timer queued.
+        let interval = Duration::from_millis(if crate::mobile::is_mobile_layout() {
+            120
+        } else {
+            50
+        });
+        let remaining = interval.saturating_sub(self.last_position_publish.elapsed());
+        if remaining.is_zero() {
+            self._position_publish_task = None;
             self.last_position_publish = Instant::now();
             self.publish_location(cx);
             cx.notify();
@@ -2107,9 +2222,7 @@ impl ReaderPanel {
             return;
         }
         self._position_publish_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
+            cx.background_executor().timer(remaining).await;
             let _ = this.update(cx, |this, cx| {
                 this._position_publish_task = None;
                 this.last_position_publish = Instant::now();
@@ -2337,6 +2450,53 @@ impl ReaderPanel {
         true
     }
 
+    pub(crate) fn is_active_reader(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn focus_reading(&self, window: &mut Window, cx: &mut App) {
+        if self.active {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub(crate) fn back_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.question_composer.is_some() {
+            self.close_question_composer(cx);
+        } else if let Some(picker) = &mut self.chain_picker {
+            if picker.chosen.take().is_some() {
+                picker.insertion = None;
+                picker.error = None;
+                cx.notify();
+            } else {
+                self.close_chain_picker(cx);
+            }
+        } else if self.tag_picker.is_some() {
+            self.close_tag_picker(cx);
+        } else if self.navigator.is_some() {
+            self.navigator_back(cx);
+        } else if self.word_preview.take().is_some() {
+            navigation::clear_selected_word(cx);
+            cx.notify();
+        } else if self.usage.is_some() {
+            self.close_usage(window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn back_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.active || self.mobile_selected_verses.is_empty() {
+            return false;
+        }
+        self.clear_mobile_verse_selection(cx);
+        true
+    }
+
     fn clear_mobile_verse_selection(&mut self, cx: &mut Context<Self>) {
         self.mobile_selection_anchor = None;
         self.mobile_selected_verses.clear();
@@ -2434,6 +2594,7 @@ impl ReaderPanel {
         ix: usize,
         tab_id: u64,
         row: &Row,
+        frame: &Frame<PreparedVerse>,
         module: &Option<ModuleId>,
         _current_book: Option<BookNumber>,
         _current_book_title: &str,
@@ -2441,6 +2602,7 @@ impl ReaderPanel {
         reading_font: &str,
         reading_size: f32,
         verse_number_offset: Pixels,
+        number_layout: Option<(Pixels, Pixels)>,
         reading_line_spacing: f32,
         reading_column_width: f32,
         module_is_hebrew: bool,
@@ -2500,9 +2662,26 @@ impl ReaderPanel {
                 book_short,
                 chapter,
                 verse,
-                clean,
-                has_critical,
             } => {
+                let clean = match frame.verse(ix, *verse) {
+                    Lookup::Ready(text) => text,
+                    Lookup::Pending => {
+                        return div()
+                            .w_full()
+                            .h(px(56.))
+                            .px_2()
+                            .child(format!("{verse} …"))
+                            .into_any_element();
+                    }
+                    Lookup::Missing => {
+                        return div()
+                            .w_full()
+                            .p_2()
+                            .child(format!("{verse} — текст недоступен"))
+                            .into_any_element();
+                    }
+                };
+                let has_critical = clean.has_critical;
                 let book_number = *book;
                 let book = Some(book_number);
                 let marks = annotations.marks_of(*chapter, *verse);
@@ -2652,33 +2831,71 @@ impl ReaderPanel {
                 if let Some(color) = marks.and_then(|marks| marks.text_color.as_deref()) {
                     text_cell = text_cell.text_color(palette::word_fg(color, cx));
                 }
-                text_cell = text_cell.child(Self::render_verse_text(
-                    ix,
-                    tab_id,
-                    chapter,
-                    verse,
-                    clean,
-                    module,
-                    book,
-                    book_title,
-                    book_short,
-                    reader_target,
-                    word_preview_enabled,
-                    reading_cursor,
-                    show_reading_cursor,
-                    *has_critical,
-                    chain_marks
-                        .get(&chapter)
-                        .is_some_and(|verses| verses.contains(&verse)),
-                    cross_ref_marks.contains(&(chapter, verse)),
-                    verse_number_offset,
-                    tag_marks
-                        .get(&(chapter, verse))
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                    marks,
-                    cx,
-                ));
+                let has_chain = chain_marks
+                    .get(&chapter)
+                    .is_some_and(|verses| verses.contains(&verse));
+                let has_parallel = cross_ref_marks.contains(&(chapter, verse));
+                let tags = tag_marks
+                    .get(&(chapter, verse))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let cursor_here = show_reading_cursor
+                    && reading_cursor
+                        .is_some_and(|c| c.matches(module, book, chapter, verse, c.word_index));
+                let content = if let Some((number_size, number_top)) = number_layout
+                    && !module_is_hebrew
+                    && !has_chain
+                    && !has_parallel
+                    && !has_critical
+                    && tags.is_empty()
+                    && marks.is_none_or(|m| m.words.is_empty())
+                    && !clean.rtl
+                {
+                    Self::mobile_paragraph(
+                        ix,
+                        tab_id,
+                        chapter,
+                        verse,
+                        &clean,
+                        module,
+                        book,
+                        book_title,
+                        book_short,
+                        reader_target,
+                        word_preview_enabled,
+                        number_size,
+                        number_top,
+                        reading_cursor
+                            .filter(|_| cursor_here)
+                            .map(|cursor| cursor.word_index),
+                        marks,
+                        cx,
+                    )
+                } else {
+                    Self::render_verse_text(
+                        ix,
+                        tab_id,
+                        chapter,
+                        verse,
+                        &clean,
+                        module,
+                        book,
+                        book_title,
+                        book_short,
+                        reader_target,
+                        word_preview_enabled,
+                        reading_cursor,
+                        show_reading_cursor,
+                        has_critical,
+                        has_chain,
+                        has_parallel,
+                        verse_number_offset,
+                        tags,
+                        marks,
+                        cx,
+                    )
+                };
+                text_cell = text_cell.child(content);
 
                 // Маркеры справа: ✎ — мой комментарий, • — аннотации или
                 // комментарии в других модулях (только индикатор, §3.6),
@@ -2826,6 +3043,8 @@ impl ReaderPanel {
                                             palette_name.clone(),
                                         ) {
                                             log::error!("set local annotation: {error:#}");
+                                        } else {
+                                            navigation::verse_action_done(cx);
                                         }
                                         navigation::notify_annotations_changed(cx);
                                         cx.stop_propagation();
@@ -2865,6 +3084,8 @@ impl ReaderPanel {
                                                 kind,
                                             ) {
                                                 log::error!("clear local annotation: {error:#}");
+                                            } else {
+                                                navigation::verse_action_done(cx);
                                             }
                                             navigation::notify_annotations_changed(cx);
                                             cx.stop_propagation();
@@ -2908,6 +3129,7 @@ impl ReaderPanel {
             PopupMenuItem::new(crate::i18n::tr_static("Копировать")).on_click(move |_, _, cx| {
                 if let Some(text) = copy_numbered_verses(cx, &copy_module, book, &copy_references) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    navigation::verse_action_done(cx);
                 }
             }),
         );
@@ -2918,6 +3140,7 @@ impl ReaderPanel {
         menu = menu.item(
             PopupMenuItem::new(crate::i18n::tr_static("Искать по тегам…")).on_click(
                 move |_, _, cx| {
+                    navigation::verse_action_done(cx);
                     navigation::request_open_tag_search(cx, tag_query.clone());
                 },
             ),
@@ -3034,6 +3257,7 @@ impl ReaderPanel {
                     book_short.to_string(),
                 );
                 move |_, _, cx| {
+                    navigation::verse_action_done(cx);
                     navigation::history_set_active(cx, target_tab);
                     navigation::request_activate_verse(
                         cx,
@@ -3072,6 +3296,244 @@ impl ReaderPanel {
         })
     }
 
+    fn activate_word(
+        event: &ClickEvent,
+        token: &bible_domain::verse::VerseToken,
+        module: &Option<ModuleId>,
+        book: Option<BookNumber>,
+        book_title: &str,
+        book_short: &str,
+        chapter: u16,
+        verse: u16,
+        tap_target: Option<&WeakEntity<Self>>,
+        word_preview_enabled: bool,
+        cx: &mut App,
+    ) {
+        let preview = tap_target
+            .filter(|_| word_preview_enabled && (token.strong.is_some() || token.morph.is_some()));
+        // An open word card is modal for the next word tap:
+        // that tap only dismisses the existing card. Check it
+        // before every other word action, including mobile
+        // verse selection, so "any word" behaves identically.
+        if let Some(target) = tap_target
+            && target
+                .update(cx, |reader, cx| {
+                    let closed = reader.word_preview.take().is_some();
+                    if closed {
+                        cx.notify();
+                    }
+                    closed
+                })
+                .unwrap_or(false)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(target) = tap_target
+            && let Some(book) = book
+            && target
+                .update(cx, |reader, cx| {
+                    reader.extend_mobile_verse_selection(book, chapter, verse, cx)
+                })
+                .unwrap_or(false)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        // ClickEvent is emitted only for a completed tap, not
+        // for a drag selection.  Do not reject it merely
+        // because a previous text selection still exists:
+        // that made the first click after selecting text look
+        // like it had been lost.
+        let (Some(module), Some(book)) = (module, book) else {
+            return;
+        };
+        let description = shell::describe_word(
+            app_services(cx),
+            module,
+            book,
+            book_title,
+            chapter,
+            verse,
+            token,
+        );
+        if let (Some(reader), ClickEvent::Mouse(click)) = (preview, event) {
+            let position = click.up.position + point(px(4.), px(8.));
+            let _ = reader.update(cx, |this, cx| {
+                this.word_preview = Some((position, description.clone()));
+                cx.notify();
+            });
+        }
+        // Клик по слову — тоже активация стиха (этап 14):
+        // SelectableText внутри перехватывает mouse down,
+        // поэтому событие строки может не дойти — шлём
+        // явно, чтобы секции панели «Verse» перечитали стих.
+        navigation::request_activate_verse(
+            cx,
+            navigation::VerseActivated {
+                module: module.clone(),
+                book,
+                book_title: book_title.to_owned(),
+                book_short: book_short.to_owned(),
+                chapter,
+                verse,
+            },
+        );
+        navigation::request_select_word(cx, description);
+        cx.stop_propagation();
+    }
+
+    // One shaped paragraph and one tap handler for the common mobile path.
+    // The row already handles long presses. Inline controls, RTL and custom
+    // word decorations continue to use the full element layout.
+    fn mobile_paragraph(
+        row_ix: usize,
+        tab_id: u64,
+        chapter: u16,
+        verse: u16,
+        paragraph: &Rc<PreparedVerse>,
+        module: &Option<ModuleId>,
+        book: Option<BookNumber>,
+        book_title: &str,
+        book_short: &str,
+        reader_target: Option<&WeakEntity<Self>>,
+        word_preview_enabled: bool,
+        number_size: Pixels,
+        number_top: Pixels,
+        cursor_word: Option<u32>,
+        marks: Option<&shell::VerseMarks>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let mut highlights = vec![(
+            0..paragraph.prefix,
+            HighlightStyle {
+                // Highlight colors blend over the foreground, so a clear
+                // color alone would leave the full-size number visible.
+                fade_out: Some(1.0),
+                ..Default::default()
+            },
+        )];
+        {
+            let settings = app_services(cx).settings.read();
+            if settings.morphology_color_scheme
+                == shell::settings::MorphologyColorScheme::PartsOfSpeech
+                && marks.is_none_or(|marks| marks.text_color.is_none())
+            {
+                let bg = marks
+                    .and_then(|m| m.highlight.as_deref())
+                    .map(|color| theme.background.blend(palette::highlight_bg(color, cx)))
+                    .unwrap_or(theme.background);
+                for token in &paragraph.tokens {
+                    let range =
+                        token.range.start + paragraph.prefix..token.range.end + paragraph.prefix;
+                    if !range.is_empty()
+                        && let Some(morph) = token.morph.as_deref()
+                        && let Some(color) = crate::morphology_colors::color(
+                            morph,
+                            &settings.morphology_colors,
+                            bg,
+                            settings.morphology_color_contrast.clamp(0.6, 1.4),
+                        )
+                    {
+                        highlights.push((
+                            range.clone(),
+                            HighlightStyle {
+                                color: Some(color),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        let text = StyledText::new(paragraph.text.clone()).with_highlights(highlights);
+        let layout = text.layout().clone();
+        let lines = layout.clone();
+        let caret = cursor_word.and_then(|word| {
+            let token = paragraph
+                .tokens
+                .iter()
+                .find(|t| t.word_index_in_verse == word)?;
+            let index = paragraph.prefix + token.range.start;
+            let caret_layout = layout.clone();
+            let color = theme.accent;
+            Some(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        if let Some(origin) = caret_layout.position_for_index(index) {
+                            window.paint_quad(fill(
+                                Bounds::new(origin, size(px(2.), caret_layout.line_height())),
+                                color,
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+        });
+        let paragraph = paragraph.clone();
+        let target = reader_target.cloned();
+        let module = module.clone();
+        let book_title = book_title.to_owned();
+        let book_short = book_short.to_owned();
+        div()
+            .id(("verse-paragraph", row_ix))
+            .relative()
+            .w_full()
+            .child(text)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(number_top)
+                    .text_size(number_size)
+                    .text_color(theme.muted_foreground)
+                    .child(verse.to_string()),
+            )
+            .children(caret)
+            .on_prepaint(move |bounds, _, cx| {
+                let height = lines.line_height();
+                if height <= px(0.) {
+                    return;
+                }
+                let mut all = cx.global::<ReaderLineBounds>().0.borrow_mut();
+                let rows = all.entry(tab_id).or_default();
+                let count = (bounds.size.height / height).round() as usize;
+                for line in 0..count {
+                    rows.insert(
+                        (row_ix, line),
+                        Bounds::new(
+                            point(bounds.left(), bounds.top() + height * line as f32),
+                            size(bounds.size.width, height),
+                        ),
+                    );
+                }
+            })
+            .on_click(move |event, _, cx| {
+                if let Ok(index) = layout.index_for_position(event.position())
+                    && let Some(token) = paragraph.token_at(index)
+                {
+                    Self::activate_word(
+                        event,
+                        token,
+                        &module,
+                        book,
+                        &book_title,
+                        &book_short,
+                        chapter,
+                        verse,
+                        target.as_ref(),
+                        word_preview_enabled,
+                        cx,
+                    );
+                }
+            })
+            .into_any_element()
+    }
+
     /// Текст стиха: самостоятельный SelectableText для слова и отдельный
     /// участок для пробелов/пунктуации. Подчёркивание не захватывает пробел.
     /// Слова — кликабельные
@@ -3085,7 +3547,7 @@ impl ReaderPanel {
         tab_id: u64,
         chapter: u16,
         verse: u16,
-        clean: &CleanVerse,
+        clean: &PreparedVerse,
         module: &Option<ModuleId>,
         book: Option<BookNumber>,
         book_title: &str,
@@ -3105,22 +3567,7 @@ impl ReaderPanel {
         // Бюджет участков на стих — для уникальных id и document_order.
         const CHUNK_BUDGET: usize = 4096;
 
-        // This formatting is display-only. Keep the model itself unchanged so
-        // copying, search and user annotations retain their source offsets.
-        let display = format_verse(clean);
-        let mut display_clean = clean.clone();
-        display_clean.clean_text = display.text;
-        for (token, range) in display_clean.tokens.iter_mut().zip(display.token_ranges) {
-            token.range = range;
-            token.text = display_clean.clean_text[token.range.clone()].to_owned();
-        }
-        let clean = &display_clean;
-
-        // MyBible stores Hebrew in logical Unicode order. Verse words are
-        // separate GPUI children, so only Hebrew-only text gets RTL child flow.
-        // Greek/Russian/Latin and mixed-script text remain in normal LTR flow;
-        // the Windows DirectWrite renderer handles the glyph order inside each RTL run.
-        let is_hebrew = crate::bidi::is_hebrew_paragraph(&clean.clean_text);
+        let is_hebrew = clean.rtl;
 
         let (morphology_colors, morphology_contrast) = {
             let settings = app_services(cx).settings.read();
@@ -3172,7 +3619,7 @@ impl ReaderPanel {
             // отдельным некликабельным участком.
             if token.range.start > cursor {
                 let id = row_ix * CHUNK_BUDGET + spans.len();
-                let text = clean.clean_text[cursor..token.range.start].to_string();
+                let text = clean.body()[cursor..token.range.start].to_string();
                 let chunk = if crate::mobile::is_mobile_layout() {
                     div().child(text).into_any_element()
                 } else {
@@ -3189,13 +3636,12 @@ impl ReaderPanel {
             let span_end = token_iter
                 .peek()
                 .map(|next| next.range.start)
-                .unwrap_or(clean.clean_text.len());
-            let span_text = clean.clean_text[token.range.clone()].to_string();
-            let trailing_text = clean.clean_text[token.range.end..span_end].to_string();
+                .unwrap_or(clean.body().len());
+            let span_text = clean.body()[token.range.clone()].to_string();
+            let trailing_text = clean.body()[token.range.end..span_end].to_string();
             cursor = span_end;
 
             let id = row_ix * CHUNK_BUDGET + spans.len();
-            let has_data = token.strong.is_some() || token.morph.is_some();
             let word_text = if crate::mobile::is_mobile_layout() {
                 div().child(span_text).into_any_element()
             } else {
@@ -3218,81 +3664,20 @@ impl ReaderPanel {
                         book_short.to_string(),
                         token.clone(),
                     );
-                    let preview = reader_target
-                        .cloned()
-                        .filter(|_| has_data && word_preview_enabled);
-                    let tap_target = tap_target.clone();
                     move |event: &ClickEvent, _window, cx| {
-                        // An open word card is modal for the next word tap:
-                        // that tap only dismisses the existing card. Check it
-                        // before every other word action, including mobile
-                        // verse selection, so "any word" behaves identically.
-                        if let Some(target) = &tap_target
-                            && target
-                                .update(cx, |reader, cx| {
-                                    let closed = reader.word_preview.take().is_some();
-                                    if closed {
-                                        cx.notify();
-                                    }
-                                    closed
-                                })
-                                .unwrap_or(false)
-                        {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if let Some(target) = &tap_target
-                            && let Some(book) = book
-                            && target
-                                .update(cx, |reader, cx| {
-                                    reader.extend_mobile_verse_selection(book, chapter, verse, cx)
-                                })
-                                .unwrap_or(false)
-                        {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        // ClickEvent is emitted only for a completed tap, not
-                        // for a drag selection.  Do not reject it merely
-                        // because a previous text selection still exists:
-                        // that made the first click after selecting text look
-                        // like it had been lost.
-                        let (Some(module), Some(book)) = (&module, book) else {
-                            return;
-                        };
-                        let description = shell::describe_word(
-                            app_services(cx),
-                            module,
+                        Self::activate_word(
+                            event,
+                            &token,
+                            &module,
                             book,
                             &book_title,
+                            &book_short,
                             chapter,
                             verse,
-                            &token,
-                        );
-                        if let (Some(reader), ClickEvent::Mouse(click)) = (&preview, event) {
-                            let position = click.up.position + point(px(4.), px(8.));
-                            let _ = reader.update(cx, |this, cx| {
-                                this.word_preview = Some((position, description.clone()));
-                                cx.notify();
-                            });
-                        }
-                        // Клик по слову — тоже активация стиха (этап 14):
-                        // SelectableText внутри перехватывает mouse down,
-                        // поэтому событие строки может не дойти — шлём
-                        // явно, чтобы секции панели «Verse» перечитали стих.
-                        navigation::request_activate_verse(
+                            tap_target.as_ref(),
+                            word_preview_enabled,
                             cx,
-                            navigation::VerseActivated {
-                                module: module.clone(),
-                                book,
-                                book_title: book_title.clone(),
-                                book_short: book_short.clone(),
-                                chapter,
-                                verse,
-                            },
                         );
-                        navigation::request_select_word(cx, description);
-                        cx.stop_propagation();
                     }
                 });
             // On Android the builder records a whole-verse long-press and
@@ -3304,7 +3689,7 @@ impl ReaderPanel {
                     module.clone(),
                     book_title.to_string(),
                     token.clone(),
-                    clean.clean_text.clone(),
+                    clean.body().to_owned(),
                 );
                 let book_short = book_short.to_string();
                 move |menu, window, cx| {
@@ -3340,6 +3725,7 @@ impl ReaderPanel {
                                     let module = module.clone();
                                     let book_short = book_short.clone();
                                     move |_, _, cx| {
+                                        navigation::verse_action_done(cx);
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             bible_copy_text(
                                                 cx,
@@ -3376,6 +3762,7 @@ impl ReaderPanel {
                                             selected_text.clone()
                                         };
                                         cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                                        navigation::verse_action_done(cx);
                                     }
                                 },
                             ),
@@ -3421,6 +3808,7 @@ impl ReaderPanel {
                                         verse,
                                         &token,
                                     );
+                                    navigation::verse_action_done(cx);
                                     navigation::request_activate_verse(
                                         cx,
                                         navigation::VerseActivated {
@@ -3455,6 +3843,7 @@ impl ReaderPanel {
                         menu = menu.item(
                             PopupMenuItem::new(crate::i18n::tr_static("График употребляемости"))
                                 .on_click(move |_, _, cx| {
+                                    navigation::verse_action_done(cx);
                                     crate::usage::open_word_usage(usage_description.clone(), cx);
                                 }),
                         );
@@ -3466,6 +3855,7 @@ impl ReaderPanel {
                                 let (dict, topic) = (dict.clone(), strong.clone());
                                 menu = menu.item(PopupMenuItem::new(label).on_click(
                                     move |_, _, cx| {
+                                        navigation::verse_action_done(cx);
                                         navigation::request_open_topic(
                                             cx,
                                             dict.clone(),
@@ -3582,9 +3972,9 @@ impl ReaderPanel {
                 spans.push(trailing);
             }
         }
-        if cursor < clean.clean_text.len() {
+        if cursor < clean.body().len() {
             let chunk_ix = spans.len();
-            let text = clean.clean_text[cursor..].to_string();
+            let text = clean.body()[cursor..].to_string();
             let id = row_ix * CHUNK_BUDGET + chunk_ix;
             let chunk = if crate::mobile::is_mobile_layout() {
                 div().child(text).into_any_element()
@@ -4770,6 +5160,7 @@ impl ReaderPanel {
                             ) {
                                 Ok(()) => {
                                     this.close_question_composer(cx);
+                                    navigation::verse_action_done(cx);
                                     navigation::notify_questions_changed(cx);
                                 }
                                 Err(error) => {
@@ -5128,6 +5519,9 @@ impl BasePanel for ReaderPanel {
             return;
         }
         if !active {
+            if let Some(cache) = &self.chapters_cache {
+                cache.pause();
+            }
             self.release_usage_zoom(window, cx);
         }
         self.active = active;
@@ -5362,9 +5756,18 @@ impl Render for ReaderPanel {
             );
             let verse_number_offset =
                 (main_height - main_baseline) - (number_height - number_baseline);
+            let number_size = number_style.font_size.to_pixels(window.rem_size());
+            let number_layout = (crate::mobile::is_mobile_layout()
+                && number_size <= reading_text_style.font_size.to_pixels(window.rem_size()))
+            .then_some((number_size, main_baseline - number_baseline));
             self.list_state.set_last_line_at_top(Some(
                 reading_text_style.line_height_in_pixels(window.rem_size()),
             ));
+            let frame = self
+                .chapters_cache
+                .as_ref()
+                .expect("installed reader rows")
+                .frame(cx);
             let verses = list(self.list_state.clone(), move |ix, _, cx| {
                 if matches!(&rows[ix], Row::PlanCompletion) {
                     return plan_date.map_or_else(
@@ -5402,6 +5805,7 @@ impl Render for ReaderPanel {
                     ix,
                     tab_id,
                     &rows[ix],
+                    &frame,
                     &module,
                     book,
                     &book_title,
@@ -5409,6 +5813,7 @@ impl Render for ReaderPanel {
                     &reading_font,
                     reading_size,
                     verse_number_offset,
+                    number_layout,
                     reading_line_spacing,
                     reading_column_width,
                     module_is_hebrew,
@@ -5499,7 +5904,11 @@ impl Render for ReaderPanel {
                     }
                     window.defer(cx, move |window, cx| {
                         let _ = position_reader.update(cx, |reader, cx| {
-                            reader.sync_position_to(top, window, cx);
+                            if reader.list_state.logical_scroll_top().item_ix == top
+                                && Rc::as_ptr(&reader.rows) as usize == snapshot.1
+                            {
+                                reader.sync_position_to(top, window, cx);
+                            }
                         });
                     });
                 })
@@ -5595,7 +6004,40 @@ impl Render for ReaderPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_numbered_verses, module_language_is_hebrew};
+    use super::{PreparedVerse, format_numbered_verses, module_language_is_hebrew};
+
+    #[test]
+    fn prepared_text_maps_formatted_words_and_skips_number_and_separators() {
+        let raw = bible_domain::verse::parse_verse("Бог   сказал  ,  и  стало.");
+        let verse = PreparedVerse::new(103, raw);
+        assert_eq!(verse.body(), "Бог сказал, и стало.");
+        assert!(verse.token_at(0).is_none());
+        assert!(verse.token_at(verse.text.find(',').unwrap()).is_none());
+        for token in &verse.tokens {
+            assert_eq!(
+                verse.token_at(verse.prefix + token.range.start),
+                Some(token)
+            );
+            assert_eq!(&verse.body()[token.range.clone()], token.text);
+        }
+        assert_eq!(
+            verse
+                .token_at(verse.text.find("стало").unwrap())
+                .unwrap()
+                .text,
+            "стало"
+        );
+    }
+
+    #[test]
+    fn prepared_text_retains_original_language_metadata() {
+        let verse = PreparedVerse::new(1, bible_domain::verse::parse_verse("λόγος<S>3056</S>"));
+        assert_eq!(
+            verse.token_at(verse.prefix).unwrap().strong.as_deref(),
+            Some("3056")
+        );
+        assert!(PreparedVerse::new(1, bible_domain::verse::parse_verse("בְּרֵאשִׁית")).rtl);
+    }
 
     #[test]
     fn copied_verse_range_has_one_numbered_verse_per_line() {

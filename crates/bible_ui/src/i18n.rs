@@ -312,6 +312,8 @@ fn english(russian: &str) -> &str {
         "Оставить мои" => "Keep mine",
         "Ответ получен" => "Answered",
         "Отмена" => "Cancel",
+        "Выйти" => "Exit",
+        "Выйти из MyOwnBible?" => "Exit MyOwnBible?",
         "Панель справа" => "Right panel",
         "Папка/Название новой заметки" => "Folder/New note title",
         "Перезагрузить" => "Reload",

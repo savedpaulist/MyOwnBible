@@ -208,7 +208,7 @@ pub struct VerseItem {
 
 /// Модель книги целиком для BibleTextView (architecture.md §8.1).
 #[derive(Debug)]
-pub struct BookViewModel {
+pub struct BookViewModel<T = VerseItem> {
     pub module: ModuleId,
     pub book: BookNumber,
     /// Название книги из самого модуля (для заголовка вкладки).
@@ -216,7 +216,7 @@ pub struct BookViewModel {
     /// Короткое имя книги из модуля («2Пар») — бегунок места и
     /// заголовок вкладки (этап 20).
     pub book_short: String,
-    pub items: Vec<VerseItem>,
+    pub items: Vec<T>,
 }
 
 impl BookViewModel {
@@ -582,9 +582,71 @@ pub fn open_book(
     module: &ModuleId,
     book: BookNumber,
 ) -> Result<BookViewModel> {
-    let options = services.parse_options();
-    let mut registry = services.registry.lock();
+    let raw = open_raw_book(services, module, book)?;
+    Ok(BookViewModel {
+        module: raw.module,
+        book: raw.book,
+        title: raw.title,
+        book_short: raw.book_short,
+        items: raw.items.into_iter().map(|item| item.parse()).collect(),
+    })
+}
 
+/// Keep the parse settings from the time the book was opened, even when
+/// individual rows are first displayed much later.
+#[derive(Debug, Clone)]
+pub struct RawVerseItem {
+    pub chapter: u16,
+    pub verse: u16,
+    raw: String,
+    options: VerseParseOptions,
+}
+
+impl RawVerseItem {
+    pub fn new(chapter: u16, verse: u16, raw: String, options: VerseParseOptions) -> Self {
+        Self {
+            chapter,
+            verse,
+            raw,
+            options,
+        }
+    }
+    pub fn parse(&self) -> VerseItem {
+        let Self {
+            chapter,
+            verse,
+            raw,
+            options,
+        } = self;
+        let mut clean = verse::parse_verse_full(
+            raw,
+            options.show_strong_numbers_inline,
+            options.show_morphology_inline,
+            false,
+        );
+        let has_critical = clean.had_hidden_critical;
+        if has_critical && options.show_critical_text {
+            clean = verse::parse_verse_full(
+                raw,
+                options.show_strong_numbers_inline,
+                options.show_morphology_inline,
+                true,
+            );
+        }
+        VerseItem {
+            chapter: *chapter,
+            verse: *verse,
+            clean,
+            has_critical,
+        }
+    }
+}
+
+fn book_names(
+    registry: &mut ModuleRegistry,
+    module: &ModuleId,
+    book: BookNumber,
+) -> (String, String) {
     let book_entry = registry
         .books_of(module)
         .into_iter()
@@ -597,6 +659,41 @@ pub fn open_book(
         .map(|entry| entry.short_name)
         .unwrap_or_else(|| title.clone());
 
+    (title, book_short)
+}
+
+/// Coordinates only. The reader fetches text separately for the viewport.
+pub fn book_index(
+    services: &AppServices,
+    module: &ModuleId,
+    book: BookNumber,
+) -> Result<BookViewModel<(u16, u16)>> {
+    let (title, book_short) = book_names(&mut services.registry.lock(), module, book);
+    let items = services.registry.verse_index(module, book)?;
+    anyhow::ensure!(
+        !items.is_empty(),
+        "module {module} has no verses for book {}",
+        book.0
+    );
+    Ok(BookViewModel {
+        module: module.clone(),
+        book,
+        title,
+        book_short,
+        items,
+    })
+}
+
+/// Read the ordered rows without parsing or formatting off-screen verses.
+pub fn open_raw_book(
+    services: &AppServices,
+    module: &ModuleId,
+    book: BookNumber,
+) -> Result<BookViewModel<RawVerseItem>> {
+    let options = services.parse_options();
+    let mut registry = services.registry.lock();
+
+    let (title, book_short) = book_names(&mut registry, module, book);
     let rows = registry.verses_of_book(module, book)?;
     anyhow::ensure!(
         !rows.is_empty(),
@@ -604,30 +701,14 @@ pub fn open_book(
         book.0
     );
 
+    drop(registry);
     let items = rows
         .into_iter()
-        .map(|(chapter, verse_no, raw)| {
-            let mut clean = verse::parse_verse_full(
-                &raw,
-                options.show_strong_numbers_inline,
-                options.show_morphology_inline,
-                false,
-            );
-            let has_critical = clean.had_hidden_critical;
-            if has_critical && options.show_critical_text {
-                clean = verse::parse_verse_full(
-                    &raw,
-                    options.show_strong_numbers_inline,
-                    options.show_morphology_inline,
-                    true,
-                );
-            }
-            VerseItem {
-                chapter,
-                verse: verse_no,
-                clean,
-                has_critical,
-            }
+        .map(|(chapter, verse, raw)| RawVerseItem {
+            chapter,
+            verse,
+            raw,
+            options,
         })
         .collect();
 
@@ -769,6 +850,66 @@ mod tests {
             notes: RwLock::new(None),
             _notes_watcher: Mutex::new(None),
         }
+    }
+
+    #[test]
+    fn raw_book_keeps_order_and_parse_settings_for_late_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bible(dir.path(), "GRK");
+        let path = dir.path().join("GRK.sqlite3");
+        let db = sqlez::connection::Connection::open_file(path.to_str().unwrap());
+        db.exec(
+            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<2999)
+            INSERT INTO verses SELECT 500, i/20+1, i%20+1,
+            'λόγος<S>3056</S> 「δαιμονίων」 ἄρχοντι' FROM n ORDER BY i DESC",
+        )
+        .unwrap()()
+        .unwrap();
+        drop(db);
+        let services = services(dir.path());
+        let module = ModuleId::from("GRK");
+        services.settings.write().show_critical_text = true;
+        let start = std::time::Instant::now();
+        let index = book_index(&services, &module, BookNumber(500)).unwrap();
+        let indexed = start.elapsed();
+        assert_eq!(index.items.len(), 3000);
+        assert_eq!(index.items[2980], (150, 1));
+        let start = std::time::Instant::now();
+        let chapter = bible_domain::ports::VerseSource::chapter(
+            &services.registry,
+            &module,
+            BookNumber(500),
+            150,
+        )
+        .unwrap();
+        eprintln!(
+            "Index 3000 {indexed:?}, chapter 150 read {:?}",
+            start.elapsed()
+        );
+        assert_eq!(chapter.len(), 20);
+        assert_eq!(chapter[19].verse, 20);
+        let start = std::time::Instant::now();
+        let book = open_raw_book(&services, &module, BookNumber(500)).unwrap();
+        assert_eq!(chapter[0].text, book.items[2980].raw);
+        let loaded = start.elapsed();
+        assert_eq!(book.items.len(), 3000);
+        services.settings.write().show_critical_text = false;
+        let start = std::time::Instant::now();
+        let screen: Vec<_> = book.items[2980..].iter().map(RawVerseItem::parse).collect();
+        let first_screen = start.elapsed();
+        assert_eq!((screen[0].chapter, screen[0].verse), (150, 1));
+        assert!(screen[0].has_critical);
+        assert!(screen[0].clean.clean_text.contains("δαιμονίων"));
+        let start = std::time::Instant::now();
+        let full: Vec<_> = book.items.iter().map(RawVerseItem::parse).collect();
+        eprintln!(
+            "3000 rows read {loaded:?}, 20 parsed {first_screen:?}, all parsed {:?}",
+            start.elapsed()
+        );
+        assert_eq!(full.last().unwrap().verse, 20);
+        let reopened = open_book(&services, &module, BookNumber(500)).unwrap();
+        assert!(reopened.items[2980].has_critical);
+        assert!(!reopened.items[2980].clean.clean_text.contains("δαιμονίων"));
     }
 
     fn token() -> VerseToken {

@@ -83,6 +83,10 @@ pub struct SettingsWindow {
 
 impl SettingsWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|_, cx| {
+            cx.defer(|cx| navigation::request_close_mobile_settings(cx));
+        })
+        .detach();
         Self {
             panel: cx.new(|cx| SettingsPanel::new(window, cx)),
             initial_setup: !app_services(cx).settings.read().initial_setup_completed,

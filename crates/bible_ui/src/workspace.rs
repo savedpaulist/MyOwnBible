@@ -13,7 +13,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::dock::{
     DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin, PanelId, panel_handle,
 };
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, TitleBar, WindowExt as _};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -95,11 +95,98 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
-    pub(crate) fn toggle_mobile_sidebar(&mut self, cx: &mut Context<Self>) {
+    fn restore_reader(&self, window: &mut Window) {
+        let reader = self.active_reader.clone();
+        // Wait for removal of the old focus scope (and dock zoom changes).
+        window.on_next_frame(move |window, cx| {
+            if !window.has_active_dialog(cx)
+                && let Some(reader) = reader.and_then(|weak| weak.upgrade())
+            {
+                reader.update(cx, |reader, cx| reader.focus_reading(window, cx));
+            }
+        });
+    }
+
+    fn mobile_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+        if self.mobile_settings.take().is_some() {
+            cx.notify();
+        } else if self.mobile_sidebar_open {
+            if self
+                .sidebar
+                .update(cx, |sidebar, cx| sidebar.back(window, cx))
+            {
+                return;
+            }
+            self.mobile_sidebar_open = false;
+            cx.notify();
+        } else {
+            let reader = self.active_reader.as_ref().and_then(WeakEntity::upgrade);
+            if reader
+                .as_ref()
+                .is_some_and(|reader| reader.update(cx, |r, cx| r.back_overlay(window, cx)))
+            {
+                self.restore_reader(window);
+                return;
+            }
+            if self
+                .dock_area
+                .read(cx)
+                .is_dock_open(context_dock_placement())
+            {
+                self.toggle_mobile_context(window, cx);
+            } else if reader
+                .as_ref()
+                .is_some_and(|reader| reader.update(cx, |r, cx| r.back_selection(cx)))
+                || !gpui_kit::base::TextSelection::selected_text(window, cx).is_empty()
+            {
+                gpui_kit::base::TextSelection::clear(window, cx);
+            } else if let Some(reader) = reader
+                && !reader.read(cx).is_active_reader()
+            {
+                // Return from an article, note or tool without closing its tab.
+                self.dock_area.update(cx, |area, cx| {
+                    area.select_panel(PanelId::from(reader.entity_id()), window, cx);
+                });
+            } else {
+                window.open_dialog(cx, |dialog, _, _| {
+                    dialog
+                        .width(px(340.))
+                        .title(crate::i18n::tr_static("Выйти из MyOwnBible?"))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("stay")
+                                        .outline()
+                                        .label(crate::i18n::tr_static("Отмена"))
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("exit")
+                                        .primary()
+                                        .label(crate::i18n::tr_static("Выйти"))
+                                        .on_click(|_, _, cx| cx.quit()),
+                                ),
+                        )
+                });
+                return;
+            }
+        }
+        self.restore_reader(window);
+    }
+
+    pub(crate) fn toggle_mobile_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mobile_sidebar_open = !self.mobile_sidebar_open;
         if self.mobile_sidebar_open {
             self.sidebar
                 .update(cx, |sidebar, cx| sidebar.show_content(cx));
+        } else {
+            self.restore_reader(window);
         }
         cx.notify();
     }
@@ -109,6 +196,30 @@ impl WorkspaceView {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if crate::mobile::is_mobile_layout() {
+            let id = window.window_handle().window_id();
+            // Menus, selects and dialogs resolve Escape first, even when focus
+            // lives outside the workspace subtree.
+            cx.observe_keystrokes(move |this, event, window, cx| {
+                if event.keystroke.key == "escape"
+                    && event.action.is_none()
+                    && window.window_handle().window_id() == id
+                {
+                    this.mobile_back(window, cx);
+                }
+            })
+            .detach();
+        }
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, _: &crate::navigation::SidebarClosed, window, cx| {
+                this.mobile_sidebar_open = false;
+                this.restore_reader(window);
+                cx.notify();
+            },
+        )
+        .detach();
         let (dock_area, skin) = crate::workspace_tabs::dock_area(DOCK_ID, DOCK_VERSION, window, cx);
         // Крестик на каждой вкладке для быстрого закрытия (по умолчанию в
         // gpui-kit выключен; закрываемость панели решает её `closable`).
@@ -154,6 +265,9 @@ impl WorkspaceView {
                         });
                     }
                     let right_panel_visible = dock_area.read(cx).is_dock_open(context_placement);
+                    if !right_panel_visible && crate::navigation::word_panel_visible(cx) {
+                        this.restore_reader(window);
+                    }
                     crate::navigation::set_word_panel_visible(cx, right_panel_visible);
                     this.schedule_layout_save(&dock_area, window, cx);
                 }
@@ -402,8 +516,9 @@ impl WorkspaceView {
         cx.subscribe_in(
             &crate::navigation::bus(cx),
             window,
-            |this, _, _: &crate::navigation::CloseMobileSettings, _, cx| {
+            |this, _, _: &crate::navigation::CloseMobileSettings, window, cx| {
                 this.mobile_settings = None;
+                this.restore_reader(window);
                 cx.notify();
             },
         )
@@ -681,6 +796,9 @@ impl WorkspaceView {
 
     fn toggle_dock(&mut self, placement: DockPlacement, window: &mut Window, cx: &mut App) {
         self.dock_area.update(cx, |area, cx| {
+            if area.is_dock_open(placement) {
+                area.set_zoomed_out(window, cx);
+            }
             area.toggle_dock(placement, window, cx);
         });
     }
@@ -1097,13 +1215,8 @@ impl WorkspaceView {
                 .h(px(44.))
                 .child(Icon::new(IconName::Menu).small())
                 .accessibility_label(crate::i18n::tr(cx, "Левая панель"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.mobile_sidebar_open = !this.mobile_sidebar_open;
-                    if this.mobile_sidebar_open {
-                        this.sidebar
-                            .update(cx, |sidebar, cx| sidebar.show_content(cx));
-                    }
-                    cx.notify();
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_mobile_sidebar(window, cx);
                 }));
             let settings = Button::new("mobile-open-settings")
                 .ghost()
@@ -1395,8 +1508,9 @@ impl Render for WorkspaceView {
                         .bg(black().opacity(0.42))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
                                 this.mobile_sidebar_open = false;
+                                this.restore_reader(window);
                                 cx.notify();
                             }),
                         )

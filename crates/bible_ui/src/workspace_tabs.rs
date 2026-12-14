@@ -692,9 +692,10 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 .h(px(crate::design::TOUCH_TARGET))
                 .icon(IconName::Menu)
                 .accessibility_label(crate::i18n::tr(cx, "Левая панель"))
-                .on_click(move |_, _, cx| {
-                    let _ =
-                        workspace.update(cx, |workspace, cx| workspace.toggle_mobile_sidebar(cx));
+                .on_click(move |_, window, cx| {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.toggle_mobile_sidebar(window, cx)
+                    });
                 })
         });
         let mobile_context = crate::mobile::is_mobile_layout().then(|| {
