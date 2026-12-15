@@ -13,6 +13,8 @@
 //! выделение через границы стихов собирает оконный слой gpui-base,
 //! Ctrl+C обрабатывает Root.
 
+mod interlinear;
+use interlinear::Interlinear;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -94,6 +96,7 @@ pub(crate) fn format_bible_selection(copy: TextSelectionCopy, cx: &App) -> Strin
     // TextSelectionCopy exposes grouped selected text but not the offsets in
     // each verse. Compare every group with its plain source verse instead.
     // This also naturally handles a selection spanning several verses.
+    let copy_profile = interlinear::copy_profile(&location.module, cx);
     let selected_parts = copy.text.split('\n').collect::<Vec<_>>();
     let display_text = if selected_parts.len() == refs.len() {
         selected_parts
@@ -103,7 +106,10 @@ pub(crate) fn format_bible_selection(copy: TextSelectionCopy, cx: &App) -> Strin
                 let full = app_services(cx)
                     .registry
                     .verse_range(&location.module, &VerseRef::single(*book, *chapter, *verse))
-                    .map(|raw| crate::verse_preview::plain_text(&raw))
+                    .map(|raw| {
+                        interlinear::copy_text(&raw, copy_profile.as_ref())
+                            .unwrap_or_else(|| crate::verse_preview::plain_text(&raw))
+                    })
                     .unwrap_or_default();
                 if full.is_empty() || selected.trim().is_empty() || selected.trim() == full.trim() {
                     (*selected).to_string()
@@ -225,6 +231,7 @@ fn copy_numbered_verses(
     references: &[(u16, u16)],
 ) -> Option<String> {
     let critical = app_services(cx).settings.read().show_critical_text;
+    let profile = interlinear::copy_profile(module, cx);
     let rows = references
         .iter()
         .filter_map(|(chapter, verse)| {
@@ -232,7 +239,13 @@ fn copy_numbered_verses(
                 .registry
                 .verse_range(module, &VerseRef::single(book, *chapter, *verse))
                 .ok()
-                .map(|raw| (*verse, crate::verse_preview::display_text(&raw, critical)))
+                .map(|raw| {
+                    (
+                        *verse,
+                        interlinear::copy_text(&raw, profile.as_ref())
+                            .unwrap_or_else(|| crate::verse_preview::display_text(&raw, critical)),
+                    )
+                })
         })
         .collect::<Vec<_>>();
     (!rows.is_empty()).then(|| format_numbered_verses(&rows))
@@ -242,6 +255,7 @@ fn copy_numbered_verses(
 /// against the current width, typeface, font size and theme.
 #[derive(Debug, Clone)]
 struct PreparedVerse {
+    columns: Vec<bible_domain::interlinear::Word>,
     has_critical: bool,
     text: SharedString,
     prefix: usize,
@@ -265,6 +279,7 @@ impl PreparedVerse {
         let prefix = text.len();
         text.push_str(&display.text);
         Self {
+            columns: Vec::new(),
             has_critical: clean.had_hidden_critical,
             text: text.into(),
             prefix,
@@ -490,6 +505,7 @@ pub struct ReaderPanel {
     translation_options: Vec<TranslationOption>,
     list_state: ListState,
     rows: Rc<Vec<Row>>,
+    interlinear: Interlinear,
     chapters_cache: Option<Rc<ChapterCache<PreparedVerse>>>,
     chapter_rows: Vec<(u16, usize)>,
     module: Option<ModuleId>,
@@ -953,7 +969,9 @@ impl ReaderPanel {
                     if this.word_preview.take().is_some() {
                         cx.notify();
                     }
-                    this.sync_position_to(event.visible_range.start, window, cx);
+                    if !this.interlinear.continuous() {
+                        this.sync_position_to(event.visible_range.start, window, cx);
+                    }
                 });
             }
         });
@@ -966,6 +984,7 @@ impl ReaderPanel {
             translation_options: translations,
             list_state,
             rows: Rc::new(Vec::new()),
+            interlinear: Interlinear::default(),
             chapters_cache: None,
             chapter_rows: Vec::new(),
             module,
@@ -1095,6 +1114,9 @@ impl ReaderPanel {
 
     /// Координаты стиха у верхней кромки списка (для сохранения места).
     fn current_position(&self) -> (u16, u16) {
+        if self.interlinear.continuous() {
+            return self.position;
+        }
         let ix = self
             .list_state
             .logical_scroll_top()
@@ -1148,11 +1170,20 @@ impl ReaderPanel {
                     .scroll_by(if down { height } else { -height });
             }
             shell::settings::HotkeyScrollMode::Verse => {
-                let current = self
-                    .list_state
-                    .logical_scroll_top()
-                    .item_ix
-                    .min(self.rows.len().saturating_sub(1));
+                let current = if self.interlinear.continuous() {
+                    self.rows
+                        .iter()
+                        .position(|row| {
+                            matches!(row, Row::Verse { book, chapter, verse, .. }
+                            if Some(*book) == self.book && (*chapter, *verse) == self.position)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    self.list_state
+                        .logical_scroll_top()
+                        .item_ix
+                        .min(self.rows.len().saturating_sub(1))
+                };
                 let target = if down {
                     ((current + 1)..self.rows.len())
                         .find(|&ix| matches!(self.rows[ix], Row::Verse { .. }))
@@ -1162,6 +1193,10 @@ impl ReaderPanel {
                         .find(|&ix| matches!(self.rows[ix], Row::Verse { .. }))
                 };
                 if let Some(item_ix) = target {
+                    if self.interlinear.continuous() {
+                        self.interlinear.anchor = item_ix;
+                        self.list_state.reset(self.rows.len());
+                    }
                     self.list_state.scroll_to(ListOffset {
                         item_ix,
                         offset_in_item: px(0.),
@@ -1279,6 +1314,10 @@ impl ReaderPanel {
             request.chapter.unwrap_or(1),
             request.verse.unwrap_or(1),
         ));
+        if self.interlinear.continuous() {
+            self.interlinear.anchor = item_ix;
+            self.list_state.reset(self.rows.len());
+        }
         self.position = (chapter, verse);
         self.word_preview = None;
         self.reading_cursor = target.map(|_| ReadingCursor {
@@ -1303,6 +1342,8 @@ impl ReaderPanel {
 
     fn install_rows(&mut self, module: &ModuleId, rows: Vec<Row>, cx: &mut Context<Self>) {
         let options = app_services(cx).parse_options();
+        self.interlinear.load(module, cx);
+        let layout = self.interlinear.layout;
         self.chapters_cache = Some(ChapterCache::new(
             module.clone(),
             cx.entity_id(),
@@ -1312,8 +1353,12 @@ impl ReaderPanel {
                 _ => None,
             }),
             move |chapter, verse, raw| {
+                let columns = layout
+                    .map(|layout| bible_domain::interlinear::parse(&raw, layout))
+                    .unwrap_or_default();
                 let item = RawVerseItem::new(chapter, verse, raw, options).parse();
                 let mut prepared = PreparedVerse::new(verse, item.clean);
+                prepared.columns = columns;
                 prepared.has_critical = item.has_critical;
                 prepared
             },
@@ -2407,6 +2452,7 @@ impl ReaderPanel {
         verse: u16,
         cx: &mut Context<Self>,
     ) {
+        self.interlinear.open = false;
         self.mobile_selection_anchor = Some((book, chapter, verse));
         self.mobile_selected_verses.clear();
         self.mobile_selected_verses.insert((book, chapter, verse));
@@ -2480,6 +2526,9 @@ impl ReaderPanel {
             self.navigator_back(cx);
         } else if self.word_preview.take().is_some() {
             navigation::clear_selected_word(cx);
+            cx.notify();
+        } else if self.interlinear.open {
+            self.interlinear.open = false;
             cx.notify();
         } else if self.usage.is_some() {
             self.close_usage(window, cx);
@@ -3309,8 +3358,14 @@ impl ReaderPanel {
         word_preview_enabled: bool,
         cx: &mut App,
     ) {
-        let preview = tap_target
-            .filter(|_| word_preview_enabled && (token.strong.is_some() || token.morph.is_some()));
+        let preview = tap_target.filter(|target| {
+            word_preview_enabled
+                && (token.strong.is_some()
+                    || token.morph.is_some()
+                    || target
+                        .upgrade()
+                        .is_some_and(|reader| reader.read(cx).interlinear.layout.is_some()))
+        });
         // An open word card is modal for the next word tap:
         // that tap only dismisses the existing card. Check it
         // before every other word action, including mobile
@@ -4295,13 +4350,17 @@ impl ReaderPanel {
     /// Содержимое hover-карточки маркера комментария: текст комментария
     /// именно к этому стиху. Запрос — при открытии карточки.
     fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let control_height = window.rem_size() * 0.875 + px(12.);
         let mobile = crate::mobile::is_mobile_layout();
+        let control_height = if mobile {
+            px(crate::design::TOUCH_TARGET)
+        } else {
+            window.rem_size() * 0.875 + px(12.)
+        };
         let control = |id| {
             h_flex()
                 .id(id)
-                .w(px(if mobile { 120. } else { 156. }))
-                .flex_shrink_0()
+                .when(mobile, |d| d.flex_1().max_w(px(144.)))
+                .when(!mobile, |d| d.w(px(156.)).flex_shrink_0())
                 .h(control_height)
                 .px_2()
                 .items_center()
@@ -4479,6 +4538,12 @@ impl ReaderPanel {
             .border_color(cx.theme().border)
             .child(translation)
             .child(place)
+            .when(
+                (!mobile || self.mobile_selected_verses.is_empty())
+                    && self.module.is_some()
+                    && self.book.is_some(),
+                |header| header.child(self.interlinear_button(cx)),
+            )
             .children(verse_actions)
             .when(
                 !mobile || self.mobile_selected_verses.is_empty(),
@@ -5768,6 +5833,8 @@ impl Render for ReaderPanel {
                 .as_ref()
                 .expect("installed reader rows")
                 .frame(cx);
+            let interlinear = self.interlinear.clone();
+            let panel = cx.weak_entity();
             let verses = list(self.list_state.clone(), move |ix, _, cx| {
                 if matches!(&rows[ix], Row::PlanCompletion) {
                     return plan_date.map_or_else(
@@ -5801,6 +5868,23 @@ impl Render for ReaderPanel {
                 let row_question_marks = row_book
                     .and_then(|book| plan_question_marks.get(&book))
                     .unwrap_or(question_marks.as_ref());
+                if interlinear.layout.is_some()
+                    && let Some(content) = interlinear.render(
+                        ix,
+                        tab_id,
+                        &rows,
+                        &frame,
+                        &module,
+                        &panel,
+                        row_annotations,
+                        &mobile_selected_verses,
+                        reading_column_width,
+                        reading_cursor.as_ref().filter(|_| show_reading_cursor),
+                        cx,
+                    )
+                {
+                    return content;
+                }
                 Self::render_row(
                     ix,
                     tab_id,
@@ -5833,6 +5917,7 @@ impl Render for ReaderPanel {
             .with_sizing_behavior(ListSizingBehavior::Auto)
             .pt(px(6.))
             .size_full();
+            let continuous = self.interlinear.continuous();
             let position_reader = cx.weak_entity();
             let position_list = self.list_state.clone();
             let position_rows = self.rows.clone();
@@ -5843,7 +5928,7 @@ impl Render for ReaderPanel {
             div()
                 .relative()
                 .size_full()
-                .on_scroll(cx.listener(|_this, event: &ScrollEvent, _, cx| {
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                     if !event.modifiers.secondary(cx) {
                         return;
                     }
@@ -5855,6 +5940,15 @@ impl Render for ReaderPanel {
                         return;
                     }
                     let step = if delta > px(0.) { 1.0 } else { -1.0 };
+                    if this.interlinear.layout.is_some() {
+                        this.interlinear.change(cx, |s| {
+                            for line in &mut s.lines {
+                                line.size = (line.size + step).clamp(9., 72.)
+                            }
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
                     let current = app_services(cx).settings.read().reading_font_size;
                     if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
                         settings.reading_font_size = (current + step).clamp(10.0, 48.0);
@@ -5898,7 +5992,25 @@ impl Render for ReaderPanel {
                 // than relying on a particular input event or device backend.
                 .on_prepaint(move |_, window, cx| {
                     let top = position_list.logical_scroll_top().item_ix;
-                    let snapshot = (top, Rc::as_ptr(&position_rows) as usize);
+                    let visible = if continuous {
+                        let viewport = position_list.viewport_bounds();
+                        cx.global::<ReaderLineBounds>()
+                            .0
+                            .borrow()
+                            .get(&tab_id)
+                            .and_then(|bounds| {
+                                bounds
+                                    .iter()
+                                    .find(|(_, b)| {
+                                        b.bottom() > viewport.top() && b.top() < viewport.bottom()
+                                    })
+                                    .map(|((row, _), _)| *row)
+                            })
+                            .unwrap_or(top)
+                    } else {
+                        top
+                    };
+                    let snapshot = (visible, Rc::as_ptr(&position_rows) as usize);
                     if observed_top.read(cx).replace(Some(snapshot)) == Some(snapshot) {
                         return;
                     }
@@ -5907,7 +6019,7 @@ impl Render for ReaderPanel {
                             if reader.list_state.logical_scroll_top().item_ix == top
                                 && Rc::as_ptr(&reader.rows) as usize == snapshot.1
                             {
-                                reader.sync_position_to(top, window, cx);
+                                reader.sync_position_to(visible, window, cx);
                             }
                         });
                     });
@@ -5919,6 +6031,22 @@ impl Render for ReaderPanel {
             .size_full()
             .relative()
             .child(self.render_header(window, cx))
+            .when(self.interlinear.open, |root| {
+                let settings = self.interlinear_settings(cx);
+                if crate::mobile::is_mobile_layout() {
+                    root.child(
+                        div()
+                            .id("il-mobile-panel")
+                            .w_full()
+                            .flex_shrink_0()
+                            .max_h(window.viewport_size().height * 0.42)
+                            .overflow_y_scroll()
+                            .child(settings),
+                    )
+                } else {
+                    root.child(settings)
+                }
+            })
             .children(self.restore_notice.as_ref().map(|notice| {
                 div()
                     .w_full()

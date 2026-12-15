@@ -7,8 +7,8 @@ pub mod annotations;
 pub mod article;
 pub mod article_tab;
 pub mod bidi;
-mod chapter_cache;
 pub mod chains;
+mod chapter_cache;
 pub mod command_palette;
 pub mod context;
 pub mod design;
@@ -19,11 +19,11 @@ pub mod library;
 pub mod mobile;
 mod morphology_colors;
 pub mod navigation;
+mod note_events;
 mod note_markup;
 pub mod note_tab;
 mod note_templates;
 pub mod notes;
-mod note_events;
 pub mod panels;
 mod questions;
 pub mod reader;
@@ -78,6 +78,22 @@ pub fn run_mobile(cx: &mut App) {
 
 fn launch(cx: &mut App, mobile_host: bool) {
     gpui_kit::init(cx);
+    #[cfg(not(target_os = "android"))]
+    for bytes in [
+        include_bytes!("../../../android/app/src/main/assets/fonts/GentiumPlus-Regular.ttf")
+            .as_slice(),
+        include_bytes!("../../../android/app/src/main/assets/fonts/NotoSans-Regular.ttf")
+            .as_slice(),
+        include_bytes!("../../../android/app/src/main/assets/fonts/NotoSerifHebrew-Variable.ttf")
+            .as_slice(),
+    ] {
+        if let Err(error) = cx
+            .text_system()
+            .add_fonts(vec![std::borrow::Cow::Borrowed(bytes)])
+        {
+            log::warn!("Interlinear font: {error}");
+        }
+    }
     gpui_kit::base::set_mobile_interactions(crate::mobile::is_mobile_layout());
     cx.set_app_identity(
         if mobile_host {

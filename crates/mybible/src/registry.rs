@@ -188,12 +188,7 @@ impl ModuleRegistry {
     fn merge_books_from(&mut self, meta: &ModuleMeta) -> Result<()> {
         use bible_domain::reference::normalize_book_key;
         let db = ReadOnlyDb::open(&meta.path)?;
-        let books = db.with(|conn| {
-            conn.select::<(i64, String, String)>(
-                "SELECT book_number, short_name, long_name FROM books \
-                 ORDER BY book_number",
-            )?()
-        })?;
+        let books = Self::book_names(&db)?;
         for (book_number, short_name, long_name) in books {
             self.book_index
                 .entry(normalize_book_key(&short_name))
@@ -238,6 +233,21 @@ impl ModuleRegistry {
         }
     }
 
+    fn book_names(db: &ReadOnlyDb) -> Result<Vec<(i64, String, String)>> {
+        db.with(|conn| {
+            let rows = conn.select::<(i64, String, String)>(
+                "SELECT book_number, short_name, long_name FROM books ORDER BY book_number",
+            )?()?;
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+            // Some MyBible editions leave books empty and populate only books_all.
+            conn.select::<(i64, String, String)>(
+                "SELECT book_number, short_name, long_name FROM books_all WHERE is_present=1 ORDER BY book_number",
+            )?()
+        })
+    }
+
     /// Книги модуля в каноническом порядке; имена — на языке самого модуля.
     pub fn books_of(&mut self, module_id: &ModuleId) -> Vec<BookEntry> {
         if let Some(books) = self.books.get(module_id) {
@@ -246,16 +256,7 @@ impl ModuleRegistry {
         let Some(db) = self.db_for(module_id) else {
             return Vec::new();
         };
-        let rows: Result<Vec<(i64, String, String)>> = db.with(|conn| {
-            let mut select = conn
-                .select::<(i64, String, String)>(
-                    "SELECT book_number, short_name, long_name FROM books \
-                     ORDER BY book_number",
-                )
-                .context("preparing SELECT books")?;
-            select().context("running SELECT books")
-        });
-        match rows {
+        match Self::book_names(&db) {
             Ok(rows) => {
                 let books: Vec<BookEntry> = rows
                     .into_iter()
@@ -275,6 +276,21 @@ impl ModuleRegistry {
         }
     }
 
+    pub fn interlinear_layout(
+        &mut self,
+        module: &ModuleId,
+    ) -> Option<bible_domain::interlinear::Layout> {
+        let db = self.db_for(module)?;
+        let sample = db
+            .with(|conn| {
+                conn.select::<String>(
+                    "SELECT text FROM verses WHERE text IS NOT NULL AND text <> '' LIMIT 12",
+                )?()
+            })
+            .ok()?;
+        bible_domain::interlinear::detect(&sample)
+    }
+
     /// Все стихи книги одним запросом: (chapter, verse, raw_text) по порядку.
     /// Основа режима «книга целиком» (architecture.md §8.1).
     pub fn verses_of_book(
@@ -287,7 +303,7 @@ impl ModuleRegistry {
             .ok_or_else(|| anyhow::anyhow!("module {module_id} is not available"))?;
         db.with(|conn| {
             let mut stmt = conn.select_bound::<i64, (i64, i64, String)>(
-                "SELECT chapter, verse, text FROM verses \
+                "SELECT chapter, verse, coalesce(text, '') FROM verses \
                  WHERE book_number = ? ORDER BY chapter, verse",
             )?;
             let rows = stmt(book.0)?;
@@ -653,7 +669,7 @@ impl ModuleRegistry {
     fn read_chapter(db: &ReadOnlyDb, book: BookNumber, chapter: u16) -> Result<Vec<RawVerse>> {
         db.with(|conn| {
             let mut stmt = conn.select_bound::<(i64, i64), (i64, String)>(
-                "SELECT verse, text FROM verses \
+                "SELECT verse, coalesce(text, '') FROM verses \
                  WHERE book_number = ? AND chapter = ? ORDER BY verse",
             )?;
             let rows = stmt((book.0, chapter as i64))?;

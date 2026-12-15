@@ -9,6 +9,58 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterlinearLine {
+    pub font: String,
+    pub size: f32,
+    pub color: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum InterlinearMode {
+    #[default]
+    Auto,
+    Plain,
+    OriginalFirst,
+    OriginalInNote,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterlinearSettings {
+    pub mode: InterlinearMode,
+    pub lines: [InterlinearLine; 3],
+    pub order: [usize; 3],
+    pub column_align: usize,
+    pub row_align: usize,
+    pub gap: f32,
+    pub continuous: bool,
+}
+
+impl Default for InterlinearSettings {
+    fn default() -> Self {
+        Self {
+            mode: InterlinearMode::Auto,
+            lines: [("", 26.), ("Gentium Plus", 18.), ("Noto Sans", 15.)].map(|(font, size)| {
+                InterlinearLine {
+                    font: font.into(),
+                    size,
+                    ..Default::default()
+                }
+            }),
+            order: [0, 1, 2],
+            column_align: 1,
+            row_align: 0,
+            gap: 16.,
+            continuous: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -71,6 +123,7 @@ pub struct Settings {
     pub ui_font_size: f32,
     /// Шрифт текста Библии. Пусто — наследовать основной шрифт интерфейса.
     pub reading_font_family: String,
+    pub interlinear: std::collections::BTreeMap<String, InterlinearSettings>,
     /// Размер текста Библии в px. 0.0 — использовать базовый размер темы.
     pub reading_font_size: f32,
     #[serde(default)]
@@ -203,6 +256,7 @@ impl Default for Settings {
             ui_font_family: String::new(),
             ui_font_size: 16.0,
             reading_font_family: String::new(),
+            interlinear: Default::default(),
             reading_font_size: 0.0,
             verse_number_font_size: 0.0,
             show_reading_cursor: true,
@@ -528,6 +582,28 @@ mod tests {
     use super::*;
 
     static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn interlinear_profiles_are_independent_and_persistent() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.interlinear.is_empty());
+        let hebrew = settings.interlinear.entry("AnaTra+".into()).or_default();
+        hebrew.lines[1].size = 22.;
+        hebrew.lines[2].hidden = true;
+        hebrew.order = [1, 0, 2];
+        hebrew.gap = 12.;
+        hebrew.continuous = true;
+        settings
+            .interlinear
+            .entry("VIN-ru+".into())
+            .or_default()
+            .mode = InterlinearMode::OriginalInNote;
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(settings.interlinear, restored.interlinear);
+        assert_eq!(restored.interlinear["VIN-ru+"].lines[1].size, 18.);
+        assert!(!restored.interlinear.contains_key("RST"));
+    }
 
     #[test]
     fn theme_defaults_to_everforest_dark_hard() {

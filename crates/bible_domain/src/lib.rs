@@ -9,6 +9,7 @@ pub mod book_aliases;
 pub mod chains;
 pub mod content;
 pub mod ids;
+pub mod interlinear;
 pub mod link;
 pub mod normalize;
 pub mod ports;
