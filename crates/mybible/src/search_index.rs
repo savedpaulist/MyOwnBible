@@ -103,6 +103,51 @@ impl SearchIndex {
         self.directory.join(format!("{name}.sqlite"))
     }
 
+    pub fn modules_dir(&self) -> &Path {
+        self.directory
+            .parent()
+            .expect("index directory has a parent")
+    }
+
+    /// Only remove files with our exact hash naming convention. Temporary
+    /// databases, user files and subdirectories are never candidates.
+    pub fn prune(&self, sources: &[PathBuf]) -> Result<()> {
+        let live: HashSet<_> = sources
+            .iter()
+            .filter_map(|path| {
+                let id = path.file_stem()?.to_str()?;
+                Some(self.path(&ModuleId::from(id)))
+            })
+            .collect();
+        self.failures
+            .lock()
+            .retain(|path, _| sources.contains(path));
+        for entry in std::fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file()
+                || !matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("sqlite" | "failed")
+                )
+                || !path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                })
+                || live.contains(&path.with_extension("sqlite"))
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            let _published = self.published.write();
+            if let Err(error) = std::fs::remove_file(&path) {
+                log::warn!("cannot remove obsolete index {}: {error}", path.display());
+            }
+        }
+        Ok(())
+    }
+
     fn signature(meta: &ModuleMeta) -> Result<(String, i64)> {
         let file = std::fs::metadata(&meta.path)?;
         let modified = file.modified()?;
@@ -218,6 +263,7 @@ impl SearchIndex {
             #[cfg(windows)]
             let _published = self.published.write();
             temp.persist(self.path(&meta.id))?;
+            let _ = std::fs::remove_file(self.path(&meta.id).with_extension("failed"));
             Ok(())
         })();
         if result.is_err() {

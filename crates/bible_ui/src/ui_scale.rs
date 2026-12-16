@@ -2,6 +2,30 @@
 
 use gpui_kit::*;
 
+pub(crate) const LINE_SCALES: [u16; 8] = [80, 90, 100, 110, 125, 140, 150, 175];
+
+pub(crate) fn line_scale(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.8, 1.75)
+    } else {
+        1.
+    }
+}
+
+// Keep GPUI's default proportional leading at 100%.
+pub(crate) fn line_height(scale: f32) -> DefiniteLength {
+    relative(1.618_034 * line_scale(scale))
+}
+
+pub(crate) fn dictionary_line_height(cx: &App) -> DefiniteLength {
+    line_height(
+        crate::services::app_services(cx)
+            .settings
+            .read()
+            .dictionary_line_scale,
+    )
+}
+
 /// The family used by side panels. An empty value means that the global UI
 /// family remains inherited from the workspace root.
 pub fn panel_font_family(cx: &App) -> String {

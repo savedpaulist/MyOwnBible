@@ -385,7 +385,8 @@ fn english(russian: &str) -> &str {
             "Export creates a folder with Markdown notes and bibleown.json. Google Drive is not required for export or import."
         }
         "Ширина колонки чтения" => "Reading column width",
-        "Межстрочный интервал" => "Line spacing",
+        "Межстрочный интервал" | "Межстрочное расстояние" => "Line spacing",
+        "Между столбиками" => "Column gap",
         "Семейство шрифта" => "Font family",
         "Размер шрифта" => "Font size",
         "Цветовая схема морфологии" => "Morphology color scheme",
@@ -436,8 +437,8 @@ fn english(russian: &str) -> &str {
         "Ограничивает ширину текстовой колонки. Полезно для чтения на широких мониторах." => {
             "Limits the text column width for comfortable reading on wide displays."
         }
-        "Регулирует вертикальное расстояние между строками стихов." => {
-            "Adjusts vertical spacing between verse lines."
+        "Меняет отступ между стихами. Расстояние между строками настраивается в разделе «Шрифты»." => {
+            "Adjusts the gap between verses. Set line spacing under Fonts."
         }
         "Основное семейство для меню, кнопок, заголовков и всех рабочих окон. Список берётся из шрифтов, доступных GPUI в системе." => {
             "Main font for menus, buttons, headings, and application windows."

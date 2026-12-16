@@ -30,7 +30,12 @@ fn profile(module: &ModuleId, cx: &App) -> (Option<Layout>, Profile) {
     let layout = match profile.mode {
         Mode::Auto => app_services(cx).registry.lock().interlinear_layout(module),
         Mode::Plain => None,
-        Mode::OriginalFirst => Some(Layout::OriginalFirst),
+        Mode::OriginalFirst => Some(
+            match app_services(cx).registry.lock().interlinear_layout(module) {
+                Some(Layout::TranscriptionInNote) => Layout::TranscriptionInNote,
+                _ => Layout::OriginalFirst,
+            },
+        ),
         Mode::OriginalInNote => Some(Layout::OriginalInNote),
     };
     (layout, profile)
@@ -130,6 +135,7 @@ impl Interlinear {
             .iter()
             .any(|w| w.lines[0].chars().any(|c| matches!(c, 'א'..='ת')));
         let s = &self.profile;
+        let spacing = crate::ui_scale::line_scale(s.line_spacing);
         let mut flow = div()
             .flex()
             .flex_row()
@@ -138,7 +144,7 @@ impl Interlinear {
             .w_full()
             .min_w_0()
             .gap_x(px(s.gap.clamp(0., 80.) * self.scale))
-            .gap_y(px(10. * self.scale))
+            .gap_y(px(10. * self.scale * spacing))
             .when(rtl, |d| d.flex_row_reverse());
         flow = match s.row_align {
             1 => flow.justify_center(),
@@ -202,6 +208,7 @@ impl Interlinear {
             }
             let mut number = Some(number);
             let has_pronunciation = data.columns.iter().any(|w| !w.lines[1].is_empty());
+            let has_translation = data.columns.iter().any(|w| !w.lines[2].is_empty());
             for (i, word) in data.columns.iter().enumerate() {
                 let id = row_ix * 4096 + i * 4;
                 let token = word.token(i);
@@ -277,11 +284,14 @@ impl Interlinear {
                 for (pos, line) in s.order.iter().copied().enumerate() {
                     let style = &s.lines[line];
                     let text = &word.lines[line];
-                    if style.hidden && !(line == 0 && empty) || line == 1 && !has_pronunciation {
+                    if style.hidden && !(line == 0 && empty)
+                        || line == 1 && !has_pronunciation
+                        || line == 2 && !has_translation
+                    {
                         continue;
                     }
                     let size = style.size.clamp(9., 72.) * self.scale;
-                    let height = px(size * if line == 0 && rtl { 1.65 } else { 1.38 });
+                    let height = px(size * spacing * if line == 0 && rtl { 1.65 } else { 1.38 });
                     if text.is_empty() {
                         // Keep baselines aligned if e.g. the article lacks a translation.
                         column = column.child(div().h(height));
@@ -290,6 +300,11 @@ impl Interlinear {
                     let font = if style.font.is_empty() {
                         if line == 0 && rtl {
                             "Noto Serif Hebrew"
+                        } else if line == 1
+                            && (self.layout == Some(Layout::TranscriptionInNote)
+                                || self.module.as_ref().is_some_and(|id| id.0 == "HebUNLi+"))
+                        {
+                            "Arial"
                         } else {
                             "Gentium Plus"
                         }
@@ -653,7 +668,26 @@ impl ReaderPanel {
                         }),
                         |s| s.continuous = !s.continuous,
                     ))
-                    .child(tr("Интервал"))
+                    .child(
+                        self.choices(
+                            "il-spacing",
+                            format!(
+                                "{} · {:.0}%",
+                                tr("Межстрочное расстояние"),
+                                s.line_spacing * 100.
+                            ),
+                            crate::ui_scale::LINE_SCALES
+                                .iter()
+                                .map(|n| format!("{n}%"))
+                                .collect(),
+                            crate::ui_scale::LINE_SCALES
+                                .iter()
+                                .position(|&n| n == (s.line_spacing * 100.).round() as u16)
+                                .unwrap_or(2),
+                            |s, i| s.line_spacing = crate::ui_scale::LINE_SCALES[i] as f32 / 100.,
+                        ),
+                    )
+                    .child(tr("Между столбиками"))
                     .child(self.option("il-gap-minus", "−", |s| s.gap = (s.gap - 2.).max(0.)))
                     .child(format!("{:.0}", s.gap))
                     .child(self.option("il-gap-plus", "+", |s| s.gap = (s.gap + 2.).min(80.))),

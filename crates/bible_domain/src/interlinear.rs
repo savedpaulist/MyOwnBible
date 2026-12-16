@@ -1,4 +1,4 @@
-//! Interlinear MyBible notes have two opposite conventions. Keep this parser
+//! Interlinear MyBible notes use several conventions. Keep this parser
 //! separate from the critical apparatus in ordinary translations.
 use crate::verse::VerseToken;
 
@@ -6,6 +6,7 @@ use crate::verse::VerseToken;
 pub enum Layout {
     OriginalFirst,
     OriginalInNote,
+    TranscriptionInNote,
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +36,11 @@ fn original(s: &str) -> bool {
 /// Require repeated pairs across a sample. A single gloss, Strong's or
 /// a critical note in an otherwise ordinary module is insufficient.
 pub fn detect(sample: &[String]) -> Option<Layout> {
-    for layout in [Layout::OriginalFirst, Layout::OriginalInNote] {
+    for layout in [
+        Layout::TranscriptionInNote,
+        Layout::OriginalFirst,
+        Layout::OriginalInNote,
+    ] {
         let mut pairs = 0;
         let mut matching = 0;
         for raw in sample {
@@ -46,6 +51,13 @@ pub fn detect(sample: &[String]) -> Option<Layout> {
             let valid = words
                 .iter()
                 .filter(|w| {
+                    if layout == Layout::TranscriptionInNote {
+                        return !w.strongs.is_empty()
+                            && w.lines[0].chars().any(|c| matches!(c, 'א'..='ת'))
+                            && w.lines[1]
+                                .chars()
+                                .any(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё'));
+                    }
                     original(&w.lines[0])
                         && !original(&w.lines[2])
                         && w.lines[2]
@@ -54,6 +66,7 @@ pub fn detect(sample: &[String]) -> Option<Layout> {
                 })
                 .count();
             if valid > 0
+                && (layout != Layout::TranscriptionInNote || valid * 4 >= words.len() * 3)
                 && words.len() >= 2
                 && words.iter().filter(|w| original(&w.lines[0])).count() * 4 >= words.len() * 3
                 && (raw.contains("<e>") || raw.matches("<S>").count() >= words.len() / 2)
@@ -100,7 +113,44 @@ fn extract(mut s: &str, word: &mut Word) -> String {
     out.trim().to_owned()
 }
 
+// IHBT+ starts each column with <e>. The gloss after </n> is optional,
+// and standalone Hebrew markers have neither a Strong's number nor a note.
+fn transcription_in_note(raw: &str) -> Vec<Word> {
+    let Some(body) = raw.trim_start().strip_prefix("<e>") else {
+        return Vec::new();
+    };
+    let mut words = Vec::new();
+    for block in body.split("<e>") {
+        let Some((source, tail)) = block.split_once("</e>") else {
+            return Vec::new();
+        };
+        let mut word = Word {
+            lines: Default::default(),
+            strongs: Vec::new(),
+            morph: None,
+        };
+        word.lines[0] = extract(source, &mut word);
+        if let Some((metadata, rest)) = tail.split_once("<n>") {
+            let Some((pronunciation, gloss)) = rest.split_once("</n>") else {
+                return Vec::new();
+            };
+            let extra = extract(metadata, &mut word);
+            word.lines[0].push_str(&extra);
+            word.lines[1] = extract(pronunciation, &mut word);
+            word.lines[2] = extract(gloss, &mut word);
+        } else {
+            let marker = extract(tail, &mut word);
+            word.lines[0].push_str(&marker);
+        }
+        words.push(word);
+    }
+    words
+}
+
 pub fn parse(raw: &str, layout: Layout) -> Vec<Word> {
+    if layout == Layout::TranscriptionInNote {
+        return transcription_in_note(raw);
+    }
     if layout == Layout::OriginalFirst
         && (raw.contains("</n><S>")
             || raw.contains("</n><m>")
@@ -120,6 +170,7 @@ pub fn parse(raw: &str, layout: Layout) -> Vec<Word> {
             morph: None,
         };
         let lines = match layout {
+            Layout::TranscriptionInNote => unreachable!(),
             Layout::OriginalFirst => {
                 let mut source = extract(before, &mut word);
                 let (pron, gloss) = note.split_once("<e>").unwrap_or(("", note));
@@ -198,6 +249,18 @@ fn trailing_metadata(mut raw: &str) -> Vec<Word> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ihbt_keeps_gloss_with_its_source_and_handles_missing_lines() {
+        let raw = " <e>בְּרֵאשִׁ֖ית</e> <S>7225</S> <n>бэ·рэ·ши́т</n> В начале <e>בָּרָ֣א</e> <S>1254</S> <n>ба·ра́</n> <i>создал</i> <e>ק</e>; <e>אֱלֹהִ֑ים</e> <S>430</S> <n>э́·ло·hи́м</n>";
+        let layout = detect(&vec![raw.to_owned(); 3]).unwrap();
+        assert_eq!(layout, Layout::TranscriptionInNote);
+        let words = parse(raw, layout);
+        assert_eq!(words[0].lines, ["בְּרֵאשִׁ֖ית", "бэ·рэ·ши́т", "В начале"]);
+        assert_eq!(words[1].lines, ["בָּרָ֣א", "ба·ра́", "создал"]);
+        assert_eq!(words[1].token(1).strong.as_deref(), Some("1254"));
+        assert_eq!(words[2].lines, ["ק;", "", ""]);
+        assert_eq!(words[3].lines, ["אֱלֹהִ֑ים", "э́·ло·hи́м", ""]);
+    }
     #[test]
     fn keeps_secondary_numbers_and_missing_gloss() {
         let w = parse(

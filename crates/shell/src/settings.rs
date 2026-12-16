@@ -61,6 +61,7 @@ pub fn update(services: &AppServices, patch: impl FnOnce(&mut Settings)) -> Resu
 pub fn rescan_modules(services: &AppServices) -> usize {
     let dir = services.settings.read().modules_dir.clone();
     services.registry.lock().rescan_dir(&dir);
+    crate::search::ensure_index_directory(services);
     services.registry.modules().len()
 }
 
@@ -134,7 +135,7 @@ mod tests {
             annotations: None,
             chains: None,
             tags: None,
-            search_index: None,
+            search_index: Default::default(),
             index_building: Arc::new(Mutex::new(std::collections::HashSet::new())),
             notes: parking_lot::RwLock::new(None),
             _notes_watcher: Mutex::new(None),
@@ -154,6 +155,8 @@ mod tests {
 
         let services = services(dir_a.path());
         assert_eq!(rescan_modules(&services), 1);
+        let original = services.search_index.read().clone().unwrap();
+        assert_eq!(original.modules_dir(), dir_a.path());
 
         update(&services, |s| {
             s.modules_dir = dir_b.path().to_path_buf();
@@ -165,6 +168,11 @@ mod tests {
         // Перескан применяет новый каталог: старый модуль уходит.
         assert_eq!(rescan_modules(&services), 1);
         let modules = services.registry.modules();
+        assert_eq!(
+            services.search_index.read().as_ref().unwrap().modules_dir(),
+            dir_b.path()
+        );
+        assert_eq!(original.modules_dir(), dir_a.path());
         assert_eq!(modules.len(), 1);
         assert_eq!(modules[0].id, bible_domain::ids::ModuleId::from("BBB"));
 

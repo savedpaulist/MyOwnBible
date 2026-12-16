@@ -443,7 +443,7 @@ mod tests {
             annotations: None,
             chains: None,
             tags: None,
-            search_index: None,
+            search_index: Default::default(),
             index_building: Arc::new(Mutex::new(std::collections::HashSet::new())),
             notes: parking_lot::RwLock::new(None),
             _notes_watcher: Mutex::new(None),

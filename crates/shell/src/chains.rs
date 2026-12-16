@@ -423,7 +423,7 @@ mod tests {
                 StateDb::in_memory().unwrap(),
             ))),
             tags: None,
-            search_index: None,
+            search_index: Default::default(),
             index_building: Arc::new(Mutex::new(std::collections::HashSet::new())),
             notes: RwLock::new(None),
             _notes_watcher: Mutex::new(None),

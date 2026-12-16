@@ -468,6 +468,7 @@ impl Render for ArticleTab {
         let content = match self.kind {
             ArticleKind::Dict => {
                 article::linked_text_view(TextView::new(&self.dictionary_text), cx)
+                    .line_height(crate::ui_scale::dictionary_line_height(cx))
                     .scrollable(true)
                     .size_full()
                     .p_3()

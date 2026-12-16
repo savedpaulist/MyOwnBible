@@ -1624,7 +1624,10 @@ impl Element for Scrollbar {
                     let painted_border = state.border.opacity(visibility_opacity);
                     let painted_thumb_bg = state.thumb_bg.clone().opacity(visibility_opacity);
 
-                    window.set_cursor_style(CursorStyle::default(), &state.bar_hitbox);
+                    let indicator_only = cfg!(target_os = "android");
+                    if !indicator_only {
+                        window.set_cursor_style(CursorStyle::default(), &state.bar_hitbox);
+                    }
 
                     window.paint_layer(hitbox_bounds, |cx| {
                         cx.paint_quad(fill(painted_bounds, painted_track_bg));
@@ -1673,6 +1676,12 @@ impl Element for Scrollbar {
                             }
                         }
                     });
+
+                    // Android only observes scrolling. Leave edge swipes to the
+                    // content and skip both touch and synthesized mouse input.
+                    if indicator_only {
+                        continue;
+                    }
 
                     // A thumb follows the finger, unlike content panning. Claim
                     // this touch before the window turns it into wheel deltas.

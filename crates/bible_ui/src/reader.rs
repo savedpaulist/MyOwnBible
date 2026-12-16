@@ -130,13 +130,8 @@ pub(crate) fn format_bible_selection(copy: TextSelectionCopy, cx: &App) -> Strin
         copy.text.clone()
     };
     let settings = app_services(cx).settings.read();
-    let display_text = if settings.copy_bible_quote_text {
-        format!("«{display_text}»")
-    } else {
-        display_text
-    };
     if !settings.copy_bible_include_reference {
-        return display_text;
+        return format_citation(&display_text, "", &settings);
     }
     let (first_book, first_chapter, first_verse) = refs[0];
     let (last_book, last_chapter, last_verse) = refs[refs.len() - 1];
@@ -170,10 +165,7 @@ pub(crate) fn format_bible_selection(copy: TextSelectionCopy, cx: &App) -> Strin
     } else {
         format!("{range} · {}", location.module)
     };
-    match settings.copy_reference_position {
-        shell::settings::CopyReferencePosition::Start => format!("{reference}\n{display_text}"),
-        shell::settings::CopyReferencePosition::End => format!("{display_text}\n{reference}"),
-    }
+    format_citation(&display_text, &reference, &settings)
 }
 
 /// Направление строки чтения определяется языком всего модуля, а не
@@ -197,20 +189,23 @@ fn bible_copy_text(
     verse_from: u16,
     verse_to: Option<u16>,
 ) -> String {
-    let settings = app_services(cx).settings.read();
-    let text = if settings.copy_bible_quote_text {
-        format!("«{text}»")
-    } else {
-        text.to_string()
-    };
-    if !settings.copy_bible_include_reference {
-        return text;
-    }
     let range = verse_to
         .filter(|end| *end != verse_from)
         .map_or_else(String::new, |end| format!("-{end}"));
     let module = module.map_or_else(String::new, |module| format!(" · {module}"));
     let reference = format!("{book_short} {chapter}:{verse_from}{range}{module}");
+    format_citation(text, &reference, &app_services(cx).settings.read())
+}
+
+fn format_citation(text: &str, reference: &str, settings: &shell::settings::Settings) -> String {
+    let text = if settings.copy_bible_quote_text {
+        format!("«{text}»")
+    } else {
+        text.to_owned()
+    };
+    if !settings.copy_bible_include_reference {
+        return text;
+    }
     match settings.copy_reference_position {
         shell::settings::CopyReferencePosition::Start => format!("{reference}\n{text}"),
         shell::settings::CopyReferencePosition::End => format!("{text}\n{reference}"),
@@ -224,10 +219,42 @@ fn format_numbered_verses(rows: &[(u16, String)]) -> String {
         .join("\n")
 }
 
+// Mobile selection can skip verses. Never cite a gap as part of a range.
+fn selected_reference(book_short: &str, module: &ModuleId, refs: &[(u16, u16)]) -> String {
+    let mut parts = Vec::new();
+    let mut last_chapter = None;
+    let mut remaining = refs;
+    while let Some((&(chapter, start), tail)) = remaining.split_first() {
+        remaining = tail;
+        let mut end = start;
+        while let Some((&(ch, next), tail)) = remaining.split_first() {
+            if ch != chapter || end.checked_add(1) != Some(next) {
+                break;
+            }
+            end = next;
+            remaining = tail;
+        }
+        let prefix = if last_chapter == Some(chapter) {
+            String::new()
+        } else {
+            format!("{chapter}:")
+        };
+        let suffix = if start == end {
+            String::new()
+        } else {
+            format!("-{end}")
+        };
+        parts.push(format!("{prefix}{start}{suffix}"));
+        last_chapter = Some(chapter);
+    }
+    format!("{book_short} {} · {module}", parts.join(", "))
+}
+
 fn copy_numbered_verses(
     cx: &App,
     module: &ModuleId,
     book: BookNumber,
+    book_short: &str,
     references: &[(u16, u16)],
 ) -> Option<String> {
     let critical = app_services(cx).settings.read().show_critical_text;
@@ -248,7 +275,20 @@ fn copy_numbered_verses(
                 })
         })
         .collect::<Vec<_>>();
-    (!rows.is_empty()).then(|| format_numbered_verses(&rows))
+    if rows.is_empty() || rows.len() != references.len() {
+        return None;
+    }
+    let text = if rows.len() == 1 {
+        rows[0].1.trim().to_owned()
+    } else {
+        format_numbered_verses(&rows)
+    };
+    let reference = selected_reference(book_short, module, references);
+    Some(format_citation(
+        &text,
+        &reference,
+        &app_services(cx).settings.read(),
+    ))
 }
 
 /// Only text and byte offsets survive across frames. GPUI still measures
@@ -2653,6 +2693,7 @@ impl ReaderPanel {
         verse_number_offset: Pixels,
         number_layout: Option<(Pixels, Pixels)>,
         reading_line_spacing: f32,
+        line_height: DefiniteLength,
         reading_column_width: f32,
         module_is_hebrew: bool,
         reader_target: Option<&WeakEntity<Self>>,
@@ -2855,7 +2896,11 @@ impl ReaderPanel {
                         .border_color(cx.theme().accent);
                 }
 
-                let mut text_cell = div().flex_1().min_w_0().text_color(cx.theme().foreground);
+                let mut text_cell = div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(cx.theme().foreground)
+                    .line_height(line_height);
                 // Снимок настроек шрифта передаётся в render_row из render():
                 // не блокируем Settings отдельно для каждой строки списка.
                 if reading_size > 0.0 {
@@ -3174,9 +3219,17 @@ impl ReaderPanel {
                 .collect()
         });
         let copy_module = module.clone();
+        let copy_short = if book_short.is_empty() {
+            book_title
+        } else {
+            book_short
+        }
+        .to_owned();
         let mut menu = menu.item(
             PopupMenuItem::new(crate::i18n::tr_static("Копировать")).on_click(move |_, _, cx| {
-                if let Some(text) = copy_numbered_verses(cx, &copy_module, book, &copy_references) {
+                if let Some(text) =
+                    copy_numbered_verses(cx, &copy_module, book, &copy_short, &copy_references)
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     navigation::verse_action_done(cx);
                 }
@@ -4179,10 +4232,36 @@ impl ReaderPanel {
             },
         ));
         let copied_word = description.word.clone();
+        let module = description.module.clone();
+        let book = description.book;
+        let title = description.book_title.clone();
+        let chapter = description.chapter;
+        let verse = description.verse;
         menu = menu.item(
             PopupMenuItem::new(crate::i18n::tr_static("Копировать слово")).on_click(
                 move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copied_word.clone()));
+                    let text = if crate::mobile::is_mobile_layout() {
+                        let short = app_services(cx)
+                            .registry
+                            .lock()
+                            .books_of(&module)
+                            .into_iter()
+                            .find(|b| b.book_number == book.0 && !b.short_name.is_empty())
+                            .map(|b| b.short_name)
+                            .unwrap_or_else(|| title.clone());
+                        bible_copy_text(
+                            cx,
+                            &copied_word,
+                            Some(&module),
+                            &short,
+                            chapter,
+                            verse,
+                            None,
+                        )
+                    } else {
+                        copied_word.clone()
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                 },
             ),
         );
@@ -5737,6 +5816,7 @@ impl Render for ReaderPanel {
                 reading_font,
                 reading_size,
                 reading_line_spacing,
+                line_height,
                 reading_column_width,
                 show_reading_cursor,
             ) = {
@@ -5780,11 +5860,13 @@ impl Render for ReaderPanel {
                     settings.reading_font_family.clone(),
                     reading_size,
                     reading_line_spacing,
+                    crate::ui_scale::line_height(settings.reading_line_scale),
                     reading_column_width,
                     settings.show_reading_cursor,
                 )
             };
             let mut reading_text_style = window.text_style();
+            reading_text_style.line_height = line_height;
             if reading_size > 0.0 {
                 reading_text_style.font_size = px(reading_size).into();
             } else {
@@ -5899,6 +5981,7 @@ impl Render for ReaderPanel {
                     verse_number_offset,
                     number_layout,
                     reading_line_spacing,
+                    line_height,
                     reading_column_width,
                     module_is_hebrew,
                     reader.as_ref(),
@@ -6165,6 +6248,31 @@ mod tests {
             Some("3056")
         );
         assert!(PreparedVerse::new(1, bible_domain::verse::parse_verse("בְּרֵאשִׁית")).rtl);
+    }
+
+    #[test]
+    fn mobile_citation_preserves_gaps_and_copy_preferences() {
+        let module = bible_domain::ids::ModuleId::from("RST");
+        let reference = super::selected_reference("Ин", &module, &[(3, 16), (3, 17), (3, 19)]);
+        assert_eq!(reference, "Ин 3:16-17, 19 · RST");
+        let reference = super::selected_reference("Ин", &module, &[(3, 16)]);
+        let mut settings = shell::settings::Settings::default();
+        settings.copy_reference_position = shell::settings::CopyReferencePosition::End;
+        assert_eq!(
+            super::format_citation("Текст", &reference, &settings),
+            "«Текст»\nИн 3:16 · RST"
+        );
+        settings.copy_bible_quote_text = false;
+        settings.copy_reference_position = shell::settings::CopyReferencePosition::Start;
+        assert_eq!(
+            super::format_citation("Текст", &reference, &settings),
+            "Ин 3:16 · RST\nТекст"
+        );
+        settings.copy_bible_include_reference = false;
+        assert_eq!(
+            super::format_citation("Текст", &reference, &settings),
+            "Текст"
+        );
     }
 
     #[test]

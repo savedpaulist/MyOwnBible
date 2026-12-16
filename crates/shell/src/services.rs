@@ -49,7 +49,7 @@ pub struct AppServices {
     pub tags: Option<Arc<dyn bible_domain::ports::TagStore>>,
     /// Каталог FTS5-индексов модулей. None — не открылся (ошибка в логе),
     /// приложение живёт без поиска.
-    pub search_index: Option<Arc<mybible::SearchIndex>>,
+    pub search_index: RwLock<Option<Arc<mybible::SearchIndex>>>,
     /// Модули, индекс которых прямо сейчас перестраивается (in-flight
     /// guard: два потока не строят один модуль одновременно).
     pub index_building: Arc<Mutex<HashSet<String>>>,
@@ -124,7 +124,7 @@ impl AppServices {
             annotations,
             chains,
             tags,
-            search_index,
+            search_index: RwLock::new(search_index),
             index_building: Arc::new(Mutex::new(HashSet::new())),
             notes: RwLock::new(notes),
             _notes_watcher: Mutex::new(notes_watcher),
@@ -845,7 +845,7 @@ mod tests {
             annotations: None,
             chains: None,
             tags: None,
-            search_index: None,
+            search_index: Default::default(),
             index_building: Arc::new(Mutex::new(HashSet::new())),
             notes: RwLock::new(None),
             _notes_watcher: Mutex::new(None),

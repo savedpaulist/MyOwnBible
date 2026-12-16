@@ -740,14 +740,49 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 .h(px(crate::design::TOUCH_TARGET))
                 .icon(IconName::GalleryVerticalEnd)
                 .accessibility_label(crate::i18n::tr(cx, "Список вкладок"))
-                .dropdown_menu(move |mut menu, _, _| {
+                .dropdown_menu(move |mut menu, window, cx| {
+                    let width = (window.viewport_size().width - px(24.)).min(px(320.));
+                    menu = menu.min_w(width).max_w(width).scrollable(true);
                     for (index, panel) in &panels {
                         let index = *index;
                         let title_panel = panel.clone();
                         let select_group = group.clone();
+                        let close_group = group.clone();
+                        let id = panel.panel_id(cx);
+                        let popup = cx.weak_entity();
                         menu = menu.item(
                             PopupMenuItem::element(move |window, cx| {
-                                panel_title(&title_panel, window, cx)
+                                let group = close_group.clone();
+                                let popup = popup.clone();
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().truncate().child(panel_title(
+                                        &title_panel,
+                                        window,
+                                        cx,
+                                    )))
+                                    .when(group.is_panel_closable(id, cx), |row| {
+                                        row.child(
+                                            Button::new(("tab-list-close", index))
+                                                .ghost()
+                                                .small()
+                                                .w(px(crate::design::TOUCH_TARGET))
+                                                .h(px(crate::design::TOUCH_TARGET))
+                                                .icon(gpui_kit::assets::IconName::X)
+                                                .accessibility_label(crate::i18n::tr(
+                                                    cx,
+                                                    "Закрыть вкладку",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = popup
+                                                        .update(cx, |_, cx| cx.emit(DismissEvent));
+                                                    group.close(id, window, cx);
+                                                }),
+                                        )
+                                    })
                             })
                             .checked(index == active)
                             .on_click(move |_, window, cx| {

@@ -12,6 +12,7 @@ use bible_domain::search::{self, Corpus};
 use mybible::{CommentarySearchRow, DictionarySearchRow};
 
 use crate::services::AppServices;
+pub use mybible::registry::ModuleWatcher;
 
 /// Query interpretation shared by the main search panel and every embedded
 /// Bible verse picker. Keeping the formatter here prevents dialogs from
@@ -155,6 +156,7 @@ pub fn search_sources(
         search::parse_query(input).ok_or_else(|| anyhow::anyhow!("пустой поисковый запрос"))?;
     let index = services
         .search_index
+        .read()
         .clone()
         .ok_or_else(|| anyhow::anyhow!("поисковый индекс недоступен"))?;
 
@@ -191,7 +193,7 @@ pub fn search_sources(
     queue_indexes(
         services,
         selected.clone().map(|meta| (**meta).clone()),
-        false,
+        IndexRequest::Search,
     );
     let building = {
         let pending = services.index_building.lock();
@@ -497,25 +499,48 @@ fn group_hits_by_module<T: Clone>(
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexRequest {
+    Search,
+    Sync,
+    Force,
+}
+
+pub(crate) fn ensure_index_directory(services: &AppServices) {
+    let mut index = services.search_index.write();
+    let dir = services.registry.modules_dir();
+    if index
+        .as_ref()
+        .is_none_or(|current| current.modules_dir() != dir || !dir.join("index.modules").is_dir())
+    {
+        *index = mybible::SearchIndex::open(&dir.join("index.db"))
+            .map_err(|error| log::warn!("search index unavailable: {error:#}"))
+            .ok();
+    }
+}
+
 /// Warm the catalogue after opening the window and after explicit rescans.
 pub fn warm_indexes(services: &AppServices) {
-    let _ = queue_indexes(services, services.registry.modules(), false);
+    ensure_index_directory(services);
+    let _ = queue_indexes(services, services.registry.modules(), IndexRequest::Sync);
 }
 
 /// Rebuild every searchable module on an explicit user request.
 pub fn force_reindex_all(services: &AppServices) -> usize {
-    queue_indexes(services, services.registry.modules(), true)
+    queue_indexes(services, services.registry.modules(), IndexRequest::Force)
 }
 
 fn queue_indexes(
     services: &AppServices,
     modules: impl IntoIterator<Item = ModuleMeta>,
-    force: bool,
+    request: IndexRequest,
 ) -> usize {
     static WORKER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let Some(index) = services.search_index.clone() else {
+    let Some(index) = services.search_index.read().clone() else {
         return 0;
     };
+    let registry = services.registry.clone();
+    let force = request == IndexRequest::Force;
     let pending = services.index_building.clone();
     let jobs: Vec<_> = modules
         .into_iter()
@@ -526,11 +551,12 @@ fn queue_indexes(
                     | ModuleKind::StrongsDictionary
                     | ModuleKind::GeneralDictionary
                     | ModuleKind::Commentary
-            ) && (force || index.needs_refresh(meta))
-                && (pending.lock().insert(meta.id.to_string()) || force)
+            ) && meta.path.starts_with(index.modules_dir())
+                && (force || index.needs_refresh(meta))
+                && (pending.lock().insert(meta.id.to_string()) || request != IndexRequest::Search)
         })
         .collect();
-    if jobs.is_empty() {
+    if jobs.is_empty() && request == IndexRequest::Search {
         return pending.lock().len();
     }
     let total = pending.lock().len();
@@ -541,7 +567,21 @@ fn queue_indexes(
         .spawn(move || {
             lower_index_worker_priority();
             let _worker = WORKER.lock();
+            if request != IndexRequest::Search
+                && let Some(sources) = registry.source_paths(index.modules_dir())
+                && let Err(error) = index.prune(&sources)
+            {
+                log::warn!("index cleanup failed: {error:#}");
+            }
             for meta in jobs {
+                if registry
+                    .module(&meta.id)
+                    .is_none_or(|current| current.path != meta.path)
+                {
+                    worker_pending.lock().remove(meta.id.0.as_str());
+                    continue;
+                }
+                worker_pending.lock().insert(meta.id.to_string());
                 let result = if force {
                     index.force_refresh(&meta)
                 } else {
@@ -701,7 +741,9 @@ mod tests {
             annotations: None,
             chains: None,
             tags: None,
-            search_index: Some(SearchIndex::open(&dir.join("index.db")).unwrap()),
+            search_index: parking_lot::RwLock::new(Some(
+                SearchIndex::open(&dir.join("index.db")).unwrap(),
+            )),
             index_building: Arc::new(Mutex::new(std::collections::HashSet::new())),
             notes: parking_lot::RwLock::new(None),
             _notes_watcher: Mutex::new(None),
@@ -710,7 +752,7 @@ mod tests {
 
     fn services(dir: &Path) -> AppServices {
         let services = services_unindexed(dir);
-        let index = services.search_index.as_ref().unwrap();
+        let index = services.search_index.read().clone().unwrap();
         for meta in services.registry.modules() {
             index.refresh(&meta).unwrap();
         }
@@ -749,7 +791,7 @@ mod tests {
         let temp = TempDir::new("fresh");
         write_module(&temp.0, "T");
         let services = services(&temp.0);
-        let index = services.search_index.clone().unwrap();
+        let index = services.search_index.read().clone().unwrap();
 
         search_bible(&services, "мир", None, Corpus::All).unwrap();
         let meta = index.module_meta(&ModuleId::from("T")).unwrap().unwrap();
@@ -855,6 +897,118 @@ mod tests {
         let ot = search_bible(&services, "Бог", None, Corpus::OldTestament).unwrap();
         assert_eq!(ot.hits.len(), 1);
         assert_eq!(ot.hits[0].label, "Быт 1:1");
+    }
+
+    #[test]
+    fn missing_directory_does_not_invalidate_catalog_or_index() {
+        let temp = TempDir::new("unavailable");
+        let dir = temp.0.join("modules");
+        std::fs::create_dir(&dir).unwrap();
+        write_module(&dir, "A");
+        let app = services(&dir);
+        let mut watcher = ModuleWatcher::default();
+        let offline = temp.0.join("offline");
+        std::fs::rename(&dir, &offline).unwrap();
+        assert!(watcher.poll(&app.registry).is_err());
+        assert!(app.registry.source_paths(&dir).is_none());
+        app.registry.lock().rescan();
+        assert_eq!(app.registry.modules().len(), 1);
+        std::fs::rename(&offline, &dir).unwrap();
+        assert!(!watcher.poll(&app.registry).unwrap());
+        assert!(
+            app.search_index
+                .read()
+                .as_ref()
+                .unwrap()
+                .module_meta(&ModuleId::from("A"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn watcher_syncs_only_changed_modules_and_prunes_after_restart() {
+        let temp = TempDir::new("watch");
+        write_module(&temp.0, "A");
+        let app = services(&temp.0);
+        let index = app.search_index.read().clone().unwrap();
+        let cache = temp.0.join("index.modules");
+        let original = std::fs::read_dir(&cache)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let timestamp = || original.metadata().unwrap().modified().unwrap();
+        let unchanged = timestamp();
+        let mut watcher = ModuleWatcher::default();
+        let poll = |watcher: &mut ModuleWatcher| watcher.poll(&app.registry).unwrap();
+        let wait = |ready: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "index sync timed out");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        // Generated SQLite files must not cause another scan.
+        assert!(!poll(&mut watcher));
+        let nested = temp.0.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let path = nested.join("B.sqlite3");
+        std::fs::write(&path, b"incomplete").unwrap();
+        assert!(!poll(&mut watcher));
+        std::fs::remove_file(&path).unwrap();
+        write_module(&nested, "B");
+        assert!(!poll(&mut watcher));
+        assert!(poll(&mut watcher));
+        warm_indexes(&app);
+        let id = ModuleId::from("B");
+        let b = app.registry.module(&id).unwrap();
+        wait(&|| !index.needs_refresh(&b) && app.index_building.lock().is_empty());
+        assert!(index.module_meta(&id).unwrap().is_some());
+        assert_eq!(app.registry.modules().len(), 2);
+        assert!(!poll(&mut watcher));
+        assert_eq!(timestamp(), unchanged);
+
+        let db = Connection::open_file(path.to_str().unwrap());
+        db.exec("INSERT INTO verses VALUES(500,3,18,'уникальное')")
+            .unwrap()()
+        .unwrap();
+        drop(db);
+        assert!(!poll(&mut watcher));
+        assert!(poll(&mut watcher));
+        warm_indexes(&app);
+        wait(&|| !index.needs_refresh(&b) && app.index_building.lock().is_empty());
+        assert_eq!(
+            search_bible(&app, "уникальное", None, Corpus::All)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(timestamp(), unchanged);
+
+        app.registry.lock().rescan();
+        std::fs::remove_file(path).unwrap();
+        assert!(!poll(&mut watcher));
+        assert!(poll(&mut watcher));
+        warm_indexes(&app);
+        wait(&|| index.module_meta(&id).unwrap().is_none());
+        assert_eq!(timestamp(), unchanged);
+        assert!(!poll(&mut watcher));
+
+        // A deletion while the program was closed leaves no pending jobs.
+        // Cleanup still needs to run, preserving unrelated files.
+        let unrelated = cache.join("other.sqlite");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let failed = cache.join(format!("{}.failed", "a".repeat(64)));
+        std::fs::write(&failed, b"old").unwrap();
+        drop(app);
+        std::fs::remove_file(temp.0.join("A.sqlite3")).unwrap();
+        let restarted = services_unindexed(&temp.0);
+        warm_indexes(&restarted);
+        wait(&|| !original.exists() && !failed.exists());
+        assert!(unrelated.exists());
     }
 
     #[test]

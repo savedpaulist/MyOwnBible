@@ -196,9 +196,44 @@ fn launch(cx: &mut App, mobile_host: bool) {
 
     cx.activate(true);
     let services = services::app_services_arc(cx);
-    cx.background_executor()
-        .spawn(async move {
-            shell::search::warm_indexes(&services);
-        })
-        .detach();
+    cx.spawn(async move |cx| {
+        let initial = services.clone();
+        cx.background_executor()
+            .spawn(async move {
+                shell::search::warm_indexes(&initial);
+            })
+            .await;
+        let mut watcher = shell::search::ModuleWatcher::default();
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            #[cfg(target_os = "android")]
+            if gpui_mobile::android::jni::activity_paused() {
+                continue;
+            }
+            let app = services.clone();
+            let changed;
+            (watcher, changed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let changed = watcher.poll(&app.registry).unwrap_or_else(|error| {
+                        log::debug!("module scan unavailable: {error:#}");
+                        false
+                    });
+                    if changed {
+                        shell::search::warm_indexes(&app);
+                    }
+                    (watcher, changed)
+                })
+                .await;
+            if changed {
+                cx.update(|cx| {
+                    navigation::notify_settings_changed(cx);
+                    cx.refresh_windows();
+                });
+            }
+        }
+    })
+    .detach();
 }

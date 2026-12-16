@@ -547,6 +547,7 @@ impl ContextPanel {
                         ),
                         cx,
                     )
+                    .line_height(crate::ui_scale::dictionary_line_height(cx))
                     .w_full()
                     .into_any_element()
                 }

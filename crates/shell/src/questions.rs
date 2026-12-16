@@ -140,7 +140,7 @@ mod tests {
             annotations: None,
             chains: None,
             tags: None,
-            search_index: None,
+            search_index: Default::default(),
             index_building: Arc::new(Mutex::new(HashSet::new())),
             notes: RwLock::new(None),
             _notes_watcher: Mutex::new(None),

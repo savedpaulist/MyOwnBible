@@ -80,6 +80,7 @@ pub struct CommentaryEntry {
 
 pub struct ModuleRegistry {
     modules_dir: PathBuf,
+    snapshot: Option<Arc<ModuleFiles>>,
     modules: HashMap<ModuleId, Arc<ModuleMeta>>,
     pool: HashMap<ModuleId, Arc<ReadOnlyDb>>,
     /// Кэш книг по модулю — читается один раз при первом обращении.
@@ -100,6 +101,7 @@ impl ModuleRegistry {
     pub fn scan(modules_dir: &Path) -> Self {
         let mut registry = Self {
             modules_dir: modules_dir.to_path_buf(),
+            snapshot: None,
             modules: HashMap::new(),
             pool: HashMap::new(),
             books: HashMap::new(),
@@ -116,16 +118,8 @@ impl ModuleRegistry {
     /// Пул соединений и кэш книг сбрасываются целиком; удалённые с диска
     /// модули исчезают из каталога (architecture.md §4.1.2).
     pub fn rescan(&mut self) {
-        self.modules.clear();
-        self.pool.clear();
-        self.books.clear();
-        self.chapter_counts.clear();
-        self.dict_columns.clear();
-        self.book_index.clear();
-        self.book_entries.clear();
-
-        let entries = match scan_modules_dir(&self.modules_dir) {
-            Ok(entries) => entries,
+        let snapshot = match module_files(&self.modules_dir) {
+            Ok(files) => Arc::new(files),
             Err(error) => {
                 log::warn!(
                     "modules_dir {} could not be scanned: {error:#}",
@@ -134,9 +128,17 @@ impl ModuleRegistry {
                 return;
             }
         };
+        self.snapshot = Some(snapshot.clone());
+        self.modules.clear();
+        self.pool.clear();
+        self.books.clear();
+        self.chapter_counts.clear();
+        self.dict_columns.clear();
+        self.book_index.clear();
+        self.book_entries.clear();
 
-        for path in entries {
-            match classify_module(&path) {
+        for (path, _, _) in snapshot.iter() {
+            match classify_module(path) {
                 Ok(meta) => {
                     // Сводный индекс имён книг строим только по переводам.
                     if meta.kind == ModuleKind::BibleTranslation {
@@ -167,7 +169,8 @@ impl ModuleRegistry {
                 self.modules_dir.display(),
                 modules_dir.display()
             );
-            self.modules_dir = modules_dir.to_path_buf();
+            *self = Self::scan(modules_dir);
+            return;
         }
         self.rescan();
     }
@@ -724,7 +727,74 @@ impl ModuleRegistry {
 #[derive(Clone)]
 pub struct SharedRegistry(pub Arc<Mutex<ModuleRegistry>>);
 
+type ModuleFiles = Vec<(PathBuf, u64, std::time::SystemTime)>;
+
+fn module_files(dir: &Path) -> Result<ModuleFiles> {
+    scan_modules_dir(dir)?
+        .into_iter()
+        .map(|path| {
+            let metadata = path.metadata()?;
+            Ok((path, metadata.len(), metadata.modified()?))
+        })
+        .collect()
+}
+
+/// Two identical observations avoid indexing files still being copied.
+#[derive(Default)]
+pub struct ModuleWatcher {
+    pending: Option<ModuleFiles>,
+}
+
+impl ModuleWatcher {
+    pub fn poll(&mut self, registry: &SharedRegistry) -> Result<bool> {
+        let (dir, previous) = {
+            let current = registry.lock();
+            (current.modules_dir.clone(), current.snapshot.clone())
+        };
+        let pending = self.pending.take();
+        let files = module_files(&dir)?;
+        if previous.as_deref() == Some(&files) {
+            return Ok(false);
+        }
+        if pending.as_ref() != Some(&files) {
+            self.pending = Some(files);
+            return Ok(false);
+        }
+        // Do the expensive SQLite reads off the registry lock.
+        let next = ModuleRegistry::scan(&dir);
+        if next.snapshot.as_deref() != Some(&files) || module_files(&dir)? != files {
+            return Ok(false);
+        }
+        let mut current = registry.lock();
+        if current.modules_dir != dir || current.snapshot != previous {
+            return Ok(false);
+        }
+        *current = next;
+        Ok(true)
+    }
+}
+
 impl SharedRegistry {
+    /// Keep IDs even for temporarily unreadable databases. Never prune on a
+    /// failed listing or a snapshot belonging to a different directory.
+    pub fn source_paths(&self, root: &Path) -> Option<Vec<PathBuf>> {
+        let snapshot = {
+            let registry = self.lock();
+            if registry.modules_dir != root {
+                return None;
+            }
+            registry.snapshot.clone()?
+        };
+        // A queued cleanup may have waited behind a long index build.
+        if module_files(root).ok()?.as_slice() != snapshot.as_slice() {
+            return None;
+        }
+        Some(snapshot.iter().map(|entry| entry.0.clone()).collect())
+    }
+
+    pub fn modules_dir(&self) -> PathBuf {
+        self.lock().modules_dir.clone()
+    }
     /// Ordered coordinates, without loading the verse bodies.
     pub fn verse_index(&self, module: &ModuleId, book: BookNumber) -> Result<Vec<(u16, u16)>> {
         let db = self
@@ -874,6 +944,12 @@ fn scan_modules_tree(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
         let file_type = entry.file_type().context("reading entry type")?;
         let path = entry.path();
         if file_type.is_dir() {
+            if entry
+                .file_name()
+                .eq_ignore_ascii_case(OsStr::new("index.modules"))
+            {
+                continue;
+            }
             scan_modules_tree(&path, paths)?;
             continue;
         }

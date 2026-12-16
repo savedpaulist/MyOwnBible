@@ -360,6 +360,12 @@ impl Render for DictionaryBrowser {
                     .as_ref()
                     .map(|error| div().px_2().text_sm().child(error.clone())),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .line_height(crate::ui_scale::dictionary_line_height(cx))
+                    .child(body),
+            )
     }
 }

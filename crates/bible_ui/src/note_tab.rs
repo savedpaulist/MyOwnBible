@@ -555,6 +555,7 @@ impl Render for NoteTab {
             configured_font_family.clone().into()
         };
         let font_size = note_typography.notes_font_size.clamp(10.0, 40.0);
+        let spacing=crate::ui_scale::line_scale(note_typography.notes_line_scale);
         drop(note_typography);
 
         let body: AnyElement = match self.mode {
@@ -567,6 +568,7 @@ impl Render for NoteTab {
                             .h(relative(1.))
                             .bordered(false)
                             .font_family(editor_font_family)
+                            .line_height(relative(1.5 * spacing))
                             .text_size(px(font_size)),
                     ),
                 )
@@ -577,6 +579,8 @@ impl Render for NoteTab {
                 self.preview_text
                     .update(cx, |state, cx| state.set_text(&markdown, cx));
                 crate::article::linked_text_view(TextView::new(&self.preview_text), cx)
+                    .text_size(px(font_size))
+                    .line_height(crate::ui_scale::line_height(spacing))
                     .scrollable(true)
                     .size_full()
                     .p_3()

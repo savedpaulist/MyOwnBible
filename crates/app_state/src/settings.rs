@@ -38,6 +38,7 @@ pub struct InterlinearSettings {
     pub column_align: usize,
     pub row_align: usize,
     pub gap: f32,
+    pub line_spacing: f32,
     pub continuous: bool,
 }
 
@@ -45,17 +46,16 @@ impl Default for InterlinearSettings {
     fn default() -> Self {
         Self {
             mode: InterlinearMode::Auto,
-            lines: [("", 26.), ("Gentium Plus", 18.), ("Noto Sans", 15.)].map(|(font, size)| {
-                InterlinearLine {
-                    font: font.into(),
-                    size,
-                    ..Default::default()
-                }
+            lines: [("", 26.), ("", 18.), ("Noto Sans", 15.)].map(|(font, size)| InterlinearLine {
+                font: font.into(),
+                size,
+                ..Default::default()
             }),
             order: [0, 1, 2],
             column_align: 1,
             row_align: 0,
             gap: 16.,
+            line_spacing: 1.0,
             continuous: false,
         }
     }
@@ -81,6 +81,7 @@ pub struct Settings {
     pub verse_preview_module: Option<String>,
     pub dictionary_font_family: String,
     pub dictionary_font_size: f32,
+    pub dictionary_line_scale: f32,
     pub left_panel_font_family: String,
     pub left_panel_font_size: f32,
     pub icon_size: f32,
@@ -126,6 +127,7 @@ pub struct Settings {
     pub interlinear: std::collections::BTreeMap<String, InterlinearSettings>,
     /// Размер текста Библии в px. 0.0 — использовать базовый размер темы.
     pub reading_font_size: f32,
+    pub reading_line_scale: f32,
     #[serde(default)]
     pub verse_number_font_size: f32,
     /// Показывать блочный курсор на последнем выбранном слове в чтении.
@@ -135,6 +137,7 @@ pub struct Settings {
     /// Independent typography for Markdown note editor and preview.
     pub notes_font_family: String,
     pub notes_font_size: f32,
+    pub notes_line_scale: f32,
     /// Общий масштаб интерфейса и типографики (1.0 = 100%).
     pub interface_scale: f32,
     /// Семейство шрифта боковых панелей. Пусто — наследовать основной шрифт.
@@ -143,7 +146,7 @@ pub struct Settings {
     pub side_panel_font_size: f32,
     /// Дополнительный масштаб типографики боковых панелей (1.0 = 100%).
     pub side_panel_font_scale: f32,
-    /// Межстрочный ритм в тексте Библии (множитель вертикальных интервалов).
+    /// Отступ между стихами. Ключ сохранён для совместимости.
     pub reading_line_spacing: f32,
     /// Максимальная ширина колонки текста Библии в px. 0 — без ограничения.
     pub reading_column_width: f32,
@@ -239,6 +242,7 @@ impl Default for Settings {
             verse_preview_module: None,
             dictionary_font_family: String::new(),
             dictionary_font_size: 0.,
+            dictionary_line_scale: 1.0,
             left_panel_font_family: String::new(),
             left_panel_font_size: 0.,
             icon_size: 18.,
@@ -258,11 +262,13 @@ impl Default for Settings {
             reading_font_family: String::new(),
             interlinear: Default::default(),
             reading_font_size: 0.0,
+            reading_line_scale: 1.0,
             verse_number_font_size: 0.0,
             show_reading_cursor: true,
             hebrew_font_scale: 1.15,
             notes_font_family: String::new(),
             notes_font_size: 16.0,
+            notes_line_scale: 1.0,
             interface_scale: 1.0,
             side_panel_font_family: String::new(),
             side_panel_font_size: 14.0,
@@ -584,10 +590,36 @@ mod tests {
     static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn line_scales_are_independent_and_persistent() {
+        let mut settings = Settings::default();
+        settings.reading_line_scale = 1.1;
+        settings.notes_line_scale = 1.25;
+        settings.dictionary_line_scale = 0.9;
+        settings
+            .interlinear
+            .entry("ITBY+".into())
+            .or_default()
+            .line_spacing = 1.5;
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            [
+                restored.reading_line_scale,
+                restored.notes_line_scale,
+                restored.dictionary_line_scale,
+                restored.interlinear["ITBY+"].line_spacing,
+                restored.reading_line_spacing
+            ],
+            [1.1, 1.25, 0.9, 1.5, 1.]
+        );
+    }
+
+    #[test]
     fn interlinear_profiles_are_independent_and_persistent() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(settings.interlinear.is_empty());
         let hebrew = settings.interlinear.entry("AnaTra+".into()).or_default();
+        hebrew.line_spacing = 1.25;
         hebrew.lines[1].size = 22.;
         hebrew.lines[2].hidden = true;
         hebrew.order = [1, 0, 2];
@@ -668,6 +700,16 @@ mod tests {
         assert_eq!(settings.side_panel_font_size, 14.0);
         assert_eq!(settings.side_panel_font_scale, 1.0);
         assert_eq!(settings.reading_line_spacing, 1.0);
+        assert_eq!(
+            [
+                settings.reading_line_scale,
+                settings.notes_line_scale,
+                settings.dictionary_line_scale
+            ],
+            [1.; 3]
+        );
+        let old: InterlinearSettings = serde_json::from_str(r#"{"gap":12}"#).unwrap();
+        assert_eq!(old.line_spacing, 1.);
         assert_eq!(settings.reading_column_width, 0.0);
         assert_eq!(settings.mobile_reading_horizontal_padding, 8.0);
         assert_eq!(settings.morphology_color_contrast, 1.0);

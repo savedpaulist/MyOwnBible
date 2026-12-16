@@ -1209,7 +1209,7 @@ impl SettingsPanel {
         }
         let count = shell::settings::rescan_modules(app_services(cx));
         let services = crate::services::app_services_arc(cx);
-        cx.background_spawn(async move { shell::search::force_reindex_all(&services) })
+        cx.background_spawn(async move { shell::search::warm_indexes(&services) })
             .detach();
         self.status = Some(format!(
             "Каталог модулей применён. Найдено модулей: {count}."
@@ -1625,6 +1625,30 @@ impl SettingsPanel {
             );
         }
         values
+    }
+
+    fn line_spacing_item(
+        cx: &App,
+        get: fn(&shell::settings::Settings) -> f32,
+        set: fn(&mut shell::settings::Settings, f32),
+    ) -> SettingItem {
+        SettingItem::new(
+            crate::i18n::tr(cx, "Межстрочное расстояние"),
+            SettingField::dropdown(
+                crate::ui_scale::LINE_SCALES
+                    .into_iter()
+                    .map(|n| (n.to_string().into(), format!("{n}%").into()))
+                    .collect::<Vec<_>>(),
+                move |cx| format!("{:.0}", 100. * get(&app_services(cx).settings.read())).into(),
+                move |value, cx| {
+                    let scale =
+                        crate::ui_scale::line_scale(value.parse::<f32>().unwrap_or(100.) / 100.);
+                    if Self::persist_settings(cx, move |s| set(s, scale)) {
+                        navigation::notify_settings_changed(cx);
+                    }
+                },
+            ),
+        )
     }
 
     fn font_profile(
@@ -2094,7 +2118,7 @@ impl SettingsPanel {
                                 },
                             ),
                         )
-                        .description(crate::i18n::tr(cx, "Регулирует вертикальное расстояние между строками стихов.")),
+                        .description(crate::i18n::tr(cx, "Меняет отступ между стихами. Расстояние между строками настраивается в разделе «Шрифты».")),
                     ]),
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Редактор своей темы")).groups([
@@ -2223,6 +2247,7 @@ impl SettingsPanel {
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Размер основного текста иврита, греческого и переводов Библии.")),
+                        Self::line_spacing_item(cx,|s|s.reading_line_scale,|s,v|s.reading_line_scale=v),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Размер номера стиха"),
                             SettingField::dropdown(
@@ -2278,10 +2303,12 @@ impl SettingsPanel {
                         |s| s.left_panel_font_size, |s, size| s.left_panel_font_size = size),
                     Self::font_profile(crate::i18n::tr(cx, "Словари"), cx, dictionary_fonts,
                         |s| &s.dictionary_font_family, |s, family| s.dictionary_font_family = family,
-                        |s| s.dictionary_font_size, |s, size| s.dictionary_font_size = size),
+                        |s| s.dictionary_font_size, |s, size| s.dictionary_font_size = size)
+                        .item(Self::line_spacing_item(cx,|s|s.dictionary_line_scale,|s,v|s.dictionary_line_scale=v)),
                     Self::font_profile(crate::i18n::tr(cx, "Заметки"), cx, notes_fonts,
                         |s| &s.notes_font_family, |s, family| s.notes_font_family = family,
-                        |s| s.notes_font_size, |s, size| s.notes_font_size = size),
+                        |s| s.notes_font_size, |s, size| s.notes_font_size = size)
+                        .item(Self::line_spacing_item(cx,|s|s.notes_line_scale,|s,v|s.notes_line_scale=v)),
                     SettingGroup::new().title(crate::i18n::tr(cx, "Правая панель")).items([
                         SettingItem::new(
                             crate::i18n::tr(cx, "Семейство шрифта"),

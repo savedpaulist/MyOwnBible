@@ -561,7 +561,7 @@ mod tests {
             annotations: None,
             chains: None,
             tags: None,
-            search_index: None,
+            search_index: Default::default(),
             index_building: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             notes: parking_lot::RwLock::new(notes),
             _notes_watcher: parking_lot::Mutex::new(watcher),
