@@ -10,20 +10,31 @@ MyOwnBible — приложение для вдумчивого изучения
 
 <a id="скачать"></a>
 
-## Скачать MyOwnBible 0.1.1 · бета
+## Скачать MyOwnBible 0.1.3 · бета
 
-- [Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible-release-arm64-v8a.apk)
-- [Onyx Boox и другие E-Ink · Android 8+ · ARM64 · APK](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible-E-ink-release-arm64-v8a.apk)
-- [Windows · x64 · EXE](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible.exe)
-- [macOS · Apple Silicon · ZIP](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.1-beta/MyOwnBible-macOS-arm64.zip)
+| Устройство | Системные требования | Скачать |
+| --- | --- | --- |
+| Mac с чипом Apple M1 и новее | macOS 11 Big Sur и выше | [DMG для Apple Silicon](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible-macOS-arm64.dmg) |
+| Mac с процессором Intel | macOS 10.15 Catalina и выше | [DMG для Intel](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible-macOS-x86_64.dmg) |
+| Windows | x64 | [EXE для Windows](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible.exe) |
+| Телефон или планшет | Android 8+, ARM64 | [APK для Android](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible-release-arm64-v8a.apk) |
+| Onyx Boox и другие ридеры E-Ink | Android 8+, ARM64 | [APK для E-Ink](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible-E-ink-release-arm64-v8a.apk) |
 
-**Что нового в 0.1.1.** Синхронизация объединяет независимые правки. При конфликте побеждает последняя версия, включая удаление. Перед первой синхронизацией сохраните экспорт важных записей. На Android приложение дожидается возврата из браузера и повторяет запрос при временном сбое DNS.
+**Как выбрать версию для Mac.** Откройте меню  → «Об этом Mac». Если в строке «Чип» указано Apple M1, M2 или более новое поколение, выберите Apple Silicon. Если видите Intel, скачайте DMG для Intel. Откройте образ, перетащите MyOwnBible в «Программы» и извлеките диск. Для Apple Silicon также доступен [ZIP](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible-macOS-arm64.zip).
 
-**Обновление Android.** Установите APK поверх выпуска 0.1.0-beta. Обычная версия и E-Ink заменяют друг друга. Если у вас более ранняя сборка с отладочной подписью, сначала экспортируйте данные за пределы папки приложения. Затем удалите прежнее приложение, установите новую версию и импортируйте данные.
+Обе сборки DMG подписаны локально и не прошли нотариализацию Apple. macOS может заблокировать первый запуск. В свойствах приложения указана версия 0.1.0. У EXE нет цифровой подписи.
 
-У EXE нет цифровой подписи. На Mac распакуйте ZIP и перенесите MyOwnBible.app в «Программы». В свойствах новой сборки Mac (20261212.132604) по-прежнему указана версия 0.1.0.
+**Перед обновлением** экспортируйте важные данные. На Android обычный APK и версия для E-Ink заменяют друг друга. Если установлена старая сборка с отладочной подписью, сохраните экспорт за пределами папки приложения, удалите старую сборку и импортируйте данные после установки новой.
 
-[Описание выпуска](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.1-beta) · [Сборка из исходников](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Обратная связь](https://github.com/savedpaulist/MyOwnBible/issues)
+## Что нового в 0.1.3
+
+**Граф в «Цепочках».** Покажите, как один стих помогает понять другой. Например, поместите рядом два параллельных места, свяжите их с общим выводом и добавьте промежуточный стих прямо на линии связи. Карточки можно перетаскивать. Если вы подключили Google Drive, их расположение синхронизируется вместе с цепочкой. Обновите приложение на обоих устройствах.
+
+**Подстрочник.** Откройте совместимый модуль MyBible и выберите «Подстрочник». Сопоставляйте каждое слово оригинала с переводом и транскрипцией, если они есть в модуле. Для каждого модуля можно менять порядок строк, шрифты и расстояние между столбцами.
+
+**На Android** удерживайте карточку полсекунды, затем перетащите её. Чтобы переставить несколько карточек подряд, включите «Перемещение». **На Windows** исправлен сбой при открытии цепочки.
+
+[Описание выпуска](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.3-beta) · [Сборка из исходников](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Обратная связь](https://github.com/savedpaulist/MyOwnBible/issues)
 
 ![Чтение греческого текста с цветовым выделением морфологии и несколькими вкладками](assets/screenshots/reading.jpg)
 
@@ -43,7 +54,7 @@ MyOwnBible — приложение для вдумчивого изучения
 
 ![Параллельные места из нескольких источников с возможностью добавить свою ссылку](assets/screenshots/cross-references.jpg)
 
-### Сохраняйте ход исследования, а не только результат
+### Сохраняйте ход исследования
 
 - **Заметки Markdown:** ссылки между заметками, обратные ссылки, вставка ссылки на стих вместе с его текстом. Файлы можно открыть и в другом Markdown-редакторе.
 - **Тематические цепочки:** объединяйте стихи и утверждения, вставляйте новые узлы до или после существующих, стройте ветви рассуждения.
@@ -63,7 +74,7 @@ MyOwnBible — приложение для вдумчивого изучения
 
 ## Как начать
 
-1. [Скачайте MyOwnBible для своего устройства](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.1-beta) и запустите приложение.
+1. [Скачайте MyOwnBible для своего устройства](https://github.com/savedpaulist/MyOwnBible/releases/tag/v0.1.3-beta) и запустите приложение.
 2. Установите нужные модули MyBible (*.SQLite3). Например, их можно найти в [каталоге ph4.ru](https://www.ph4.ru/b4_1.php). Модули не входят в приложение; соблюдайте условия их правообладателей.
 3. Распакуйте модули в общую папку и укажите её в настройках. Выберите перевод и откройте нужное место.
 4. При желании задайте папку Markdown-заметок и подключите синхронизацию Google Drive на своих устройствах.
@@ -82,4 +93,4 @@ MyOwnBible — приложение для вдумчивого изучения
 
 **MyOwnBible is a local-first Bible study application for desktop, Android and compatible E-Ink readers.** Explore MyBible translations, Strong’s dictionaries, morphology and cross-references; keep Markdown notes, tags, questions and thematic chains in one workspace. Core study features work offline. Optional Google Drive synchronization uses only the non-sensitive drive.appdata scope and the app’s hidden data folder, not general access to your Drive files.
 
-[Build instructions](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Privacy policy](https://savedpaulist.github.io/MyOwnBible/privacy/) · [Terms of use](https://savedpaulist.github.io/MyOwnBible/terms/) · [Support](https://github.com/savedpaulist/MyOwnBible/issues)
+[Apple Silicon DMG](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible-macOS-arm64.dmg) · [Intel DMG](https://github.com/savedpaulist/MyOwnBible/releases/download/v0.1.3-beta/MyOwnBible-macOS-x86_64.dmg) · [Build instructions](https://github.com/savedpaulist/MyOwnBible/blob/main/DEVELOPMENT.md) · [Privacy policy](https://savedpaulist.github.io/MyOwnBible/privacy/) · [Terms of use](https://savedpaulist.github.io/MyOwnBible/terms/) · [Support](https://github.com/savedpaulist/MyOwnBible/issues)
