@@ -60,6 +60,27 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn write_positions(
+    conn: &sqlez::connection::Connection,
+    id: &str,
+    positions: &std::collections::HashMap<String, (f32, f32)>,
+) -> Result<()> {
+    let key = format!("graph-layout:{id}");
+    if positions.is_empty() {
+        conn.exec_bound("DELETE FROM meta WHERE key = ?")?(key)?;
+    } else {
+        ensure!(
+            positions
+                .values()
+                .all(|(x, y)| x.is_finite() && y.is_finite()),
+            "Некорректные координаты графа"
+        );
+        let json = serde_json::to_string(positions)?;
+        conn.exec_bound("INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?((key,json))?;
+    }
+    Ok(())
+}
+
 impl SqliteChainStore {
     pub fn new(db: Arc<StateDb>) -> Self {
         Self { db }
@@ -133,10 +154,39 @@ impl SqliteChainStore {
         })
     }
 
+    pub fn graph_positions(
+        &self,
+        id: &str,
+    ) -> Result<std::collections::HashMap<String, (f32, f32)>> {
+        self.db.with(|conn| {
+            let raw: Option<String> =
+                conn.select_row_bound("SELECT value FROM meta WHERE key = ?")?(format!(
+                    "graph-layout:{id}"
+                ))?;
+            Ok(match raw {
+                Some(json) => serde_json::from_str(&json)?,
+                None => Default::default(),
+            })
+        })
+    }
+
+    pub fn save_graph_positions(
+        &self,
+        id: &str,
+        positions: &std::collections::HashMap<String, (f32, f32)>,
+    ) -> Result<()> {
+        self.db.with(|conn| write_positions(conn, id, positions))
+    }
+
     pub fn chain_delete(&self, id: &str) -> Result<()> {
         self.db.with(|connection| {
-            connection.exec_bound("DELETE FROM chains WHERE id = ?")?(id.to_string())?;
-            Ok(())
+            connection.with_savepoint("delete_chain_layout", || {
+                connection.exec_bound("DELETE FROM chains WHERE id = ?")?(id.to_string())?;
+                connection.exec_bound("DELETE FROM meta WHERE key = ?")?(format!(
+                    "graph-layout:{id}"
+                ))?;
+                Ok(())
+            })
         })
     }
 
@@ -268,9 +318,24 @@ impl SqliteChainStore {
             before.key == after.key && before.key.kind == crate::sync_data::Kind::Chain,
             "Другая цепочка"
         );
+        // Undo is structural. Keep the latest layout, including moves downloaded
+        // since this edit. sync_replace still checks the entire current record.
+        let [id]: [String; 1] = serde_json::from_str(&before.key.id)?;
+        let current = self.snapshot(&id)?;
+        let mut expected = after.value.clone();
+        let mut target = before.value.clone();
+        for record in [&mut expected, &mut target] {
+            let object = record
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("Некорректная цепочка"))?;
+            object.remove("graph_layout");
+            if let Some(layout) = current.value.get("graph_layout") {
+                object.insert("graph_layout".into(), layout.clone());
+            }
+        }
         ensure!(
             self.db
-                .sync_replace(&before.key, Some(&after.value), Some(&before.value))?,
+                .sync_replace(&before.key, Some(&expected), Some(&target))?,
             "Цепочка изменилась. Отмена недоступна."
         );
         Ok(())
@@ -389,6 +454,97 @@ mod tests {
         SqliteChainStore::new(StateDb::in_memory().unwrap())
     }
 
+    #[test]
+    fn graph_positions_survive_reopening_and_reset_per_chain() {
+        let db = StateDb::in_memory().unwrap();
+        let store = SqliteChainStore::new(db.clone());
+        store.chain_upsert("a", "A").unwrap();
+        let positions = std::collections::HashMap::from([("v".to_string(), (-34.5, 120.25))]);
+        store.save_graph_positions("a", &positions).unwrap();
+        let reopened = SqliteChainStore::new(db);
+        assert_eq!(reopened.graph_positions("a").unwrap(), positions);
+        assert!(reopened.graph_positions("b").unwrap().is_empty());
+        reopened
+            .save_graph_positions("a", &Default::default())
+            .unwrap();
+        assert!(store.graph_positions("a").unwrap().is_empty());
+        store.save_graph_positions("a", &positions).unwrap();
+        store.chain_delete("a").unwrap();
+        assert!(store.graph_positions("a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn layout_syncs_both_ways_and_reset_and_deletion_clear_it() {
+        let desktop = store();
+        let phone = store();
+        desktop.chain_upsert("g", "graph").unwrap();
+        desktop.node_upsert(&sample_node("a", "g", vec![])).unwrap();
+        let initial = desktop.snapshot("g").unwrap();
+        assert!(initial.value.get("graph_layout").is_none());
+        let key = &initial.key;
+        assert!(
+            phone
+                .db
+                .sync_replace(key, None, Some(&initial.value))
+                .unwrap()
+        );
+        let mut positions = std::collections::HashMap::from([("a".to_string(), (-20.25, 587.125))]);
+        desktop.save_graph_positions("g", &positions).unwrap();
+        let first = desktop.db.sync_records().unwrap().remove(key).unwrap();
+        assert!(
+            phone
+                .db
+                .sync_replace(key, Some(&initial.value), Some(&first))
+                .unwrap()
+        );
+        assert_eq!(phone.graph_positions("g").unwrap(), positions);
+        positions.insert("a".into(), (48.5, 160.));
+        phone.save_graph_positions("g", &positions).unwrap();
+        let second = phone.snapshot("g").unwrap().value;
+        assert!(
+            desktop
+                .db
+                .sync_replace(key, Some(&first), Some(&second))
+                .unwrap()
+        );
+        assert_eq!(desktop.graph_positions("g").unwrap(), positions);
+        assert!(
+            !desktop
+                .db
+                .sync_replace(key, Some(&first), Some(&initial.value))
+                .unwrap()
+        );
+        let mut bad = second.clone();
+        bad["graph_layout"]["a"] = serde_json::json!([1, "bad"]);
+        assert!(
+            desktop
+                .db
+                .sync_replace(key, Some(&second), Some(&bad))
+                .is_err()
+        );
+        assert_eq!(desktop.snapshot("g").unwrap().value, second);
+        desktop
+            .save_graph_positions("g", &Default::default())
+            .unwrap();
+        let reset = desktop.snapshot("g").unwrap();
+        assert_eq!(reset, initial);
+        assert!(
+            phone
+                .db
+                .sync_replace(key, Some(&second), Some(&reset.value))
+                .unwrap()
+        );
+        assert!(phone.graph_positions("g").unwrap().is_empty());
+        assert!(
+            phone
+                .db
+                .sync_replace(key, Some(&reset.value), Some(&second))
+                .unwrap()
+        );
+        assert!(phone.db.sync_replace(key, Some(&second), None).unwrap());
+        assert!(phone.graph_positions("g").unwrap().is_empty());
+    }
+
     fn sample_node(id: &str, chain: &str, refs: Vec<Reference>) -> ChainNode {
         ChainNode {
             id: id.to_string(),
@@ -422,6 +578,10 @@ mod tests {
         assert_eq!(copy.edges_for_chain("g").unwrap().len(), 1);
         copy.restore(&before, &after).unwrap();
         assert_eq!(copy.snapshot("g").unwrap(), before);
+        let positions = std::collections::HashMap::from([("a".to_string(), (10., 20.))]);
+        db.save_graph_positions("g", &positions).unwrap();
+        db.restore(&before, &after).unwrap();
+        assert_eq!(db.graph_positions("g").unwrap(), positions);
         db.chain_upsert("g", "new title").unwrap();
         assert!(db.restore(&before, &after).is_err());
     }

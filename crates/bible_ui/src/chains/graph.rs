@@ -1,5 +1,9 @@
 use super::*;
+mod interaction;
 use gpui_kit::base::ElementExt as _;
+use interaction::{Gesture, Target};
+// Leave room to pan above and to the left of the automatic origin.
+const PAD: f32 = 1024.;
 use shell::chains::ChainNodeView;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -22,13 +26,38 @@ pub(super) struct GraphState {
     width: f32,
     zoom: i32,
     pinch: f32,
-    drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    gesture: Option<Gesture>,
+    positions: HashMap<String, (f32, f32)>,
     undo: Option<(shell::chains::Snapshot, shell::chains::Snapshot)>,
     scroll: ScrollHandle,
     linking: Option<String>,
 }
 
 impl GraphState {
+    pub(super) fn with_positions(positions: HashMap<String, (f32, f32)>) -> Self {
+        let state = Self {
+            positions,
+            ..Default::default()
+        };
+        state.scroll.set_offset(point(px(-PAD), px(-PAD)));
+        state.reveal.set(!state.positions.is_empty());
+        state
+    }
+    pub(super) fn refresh_positions(&mut self, mut positions: HashMap<String, (f32, f32)>) {
+        // Keep the card under the pointer if a sync completes mid-drag.
+        if let Some(Gesture::Card {
+            group, moved: true, ..
+        }) = &self.gesture
+            && let Some(&pos) = self.positions.get(group)
+        {
+            positions.insert(group.clone(), pos);
+        }
+        if self.positions != positions {
+            self.positions = positions;
+            self.reveal.set(self.gesture.is_none());
+        }
+    }
+
     pub(super) fn show_selected(&mut self) {
         self.hide_details = false;
         self.linking = None;
@@ -47,9 +76,31 @@ struct BoxAt {
     row: usize,
 }
 impl BoxAt {
+    fn side(self, dx: f32, dy: f32) -> (f32, f32) {
+        if dx.abs() > dy.abs() * 1.25 {
+            (dx.signum(), 0.)
+        } else if dy < 0. {
+            (0., -1.)
+        } else {
+            (0., 1.)
+        }
+    }
+    fn anchor(self, (nx, ny): (f32, f32)) -> (f32, f32) {
+        (
+            self.center() + nx * self.w / 2.,
+            self.y + self.h * (1. + ny) / 2.,
+        )
+    }
     fn center(self) -> f32 {
         self.x + self.w / 2.
     }
+}
+struct Route<'a> {
+    source: &'a str,
+    target: &'a str,
+    from: (f32, f32),
+    to: (f32, f32),
+    detour: Option<(f32, f32)>,
 }
 struct Layout<'a> {
     boxes: HashMap<&'a str, BoxAt>,
@@ -57,10 +108,88 @@ struct Layout<'a> {
     height: f32,
     card: f32,
     vertical: bool,
-    wires: Vec<(f32, f32, f32, f32)>,
-    joins: Vec<(f32, f32, bool)>,
+    wires: Vec<Route<'a>>,
+    joins: Vec<(f32, f32, bool, &'a str, (f32, f32))>,
 }
 impl<'a> Layout<'a> {
+    /// Paint one path per emphasis level, so incoming lines share one arrowhead.
+    fn connections(&self, selected: Option<&str>, wire: Hsla, accent: Hsla) -> AnyElement {
+        let lines = self
+            .wires
+            .iter()
+            .map(|r| {
+                let active = selected == Some(r.source) || selected == Some(r.target);
+                (r.from, r.to, r.detour, active)
+            })
+            .collect::<Vec<_>>();
+        let highlighted: HashSet<_> = self
+            .wires
+            .iter()
+            .filter(|r| Some(r.source) == selected)
+            .map(|r| r.target)
+            .collect();
+        let heads = self
+            .joins
+            .iter()
+            .map(|&(x, y, _, id, n)| (x, y, n, selected == Some(id) || highlighted.contains(id)))
+            .collect::<Vec<_>>();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let pt = |x, y| bounds.origin + point(px(x), px(y));
+                for highlight in [false, true] {
+                    let mut path = PathBuilder::stroke(px(if highlight { 1.8 } else { 1.25 }));
+                    let mut any = false;
+                    for &((x, y), (tx, ty), detour, active) in &lines {
+                        if highlight != active {
+                            continue;
+                        }
+                        any = true;
+                        path.move_to(pt(x, y));
+                        if let Some((lane, turn)) = detour {
+                            let r = 9.;
+                            path.line_to(pt(x, turn - r));
+                            path.curve_to(pt(x + r, turn), pt(x, turn));
+                            path.line_to(pt(lane - r, turn));
+                            path.curve_to(pt(lane, turn + r), pt(lane, turn));
+                            path.line_to(pt(lane, ty - r));
+                            path.curve_to(pt(lane - r, ty), pt(lane, ty));
+                            path.line_to(pt(tx, ty));
+                        } else {
+                            let mid = y + (ty - y) * 0.58;
+                            path.cubic_bezier_to(pt(tx, ty), pt(x, mid), pt(tx, mid));
+                        }
+                    }
+                    for &(x, y, (nx, ny), active) in &heads {
+                        if highlight != active {
+                            continue;
+                        }
+                        let at = |d: f32, s: f32| pt(x + nx * d - ny * s, y + ny * d + nx * s);
+                        path.move_to(at(32., 0.));
+                        path.line_to(at(2., 0.));
+                        path.move_to(at(8., -4.));
+                        path.line_to(at(2., 0.));
+                        path.line_to(at(8., 4.));
+                    }
+                    if any && let Ok(path) = path.build() {
+                        window.paint_path(
+                            path,
+                            if highlight {
+                                accent.opacity(0.9)
+                            } else {
+                                wire.opacity(0.70)
+                            },
+                        );
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+        .into_any_element()
+    }
+
     fn new(
         model: &'a bible_domain::reasoning::Reasoning,
         state: &GraphState,
@@ -73,7 +202,13 @@ impl<'a> Layout<'a> {
             None
         });
         let vertical = available < 520.;
-        let card = (if vertical { 116. } else { 146. }) + state.zoom as f32 * 16.;
+        let card = ((if vertical { 128. } else { 146. }) + state.zoom as f32 * 16.).max(
+            if crate::mobile::is_mobile_layout() {
+                124.
+            } else {
+                104.
+            },
+        );
         let mut layout = Self {
             boxes: HashMap::new(),
             width: available,
@@ -110,54 +245,82 @@ impl<'a> Layout<'a> {
             }
             widths.push(x - 14.);
             layout.width = layout.width.max(x + 10.);
-            layout.height += tallest + 52. + rows.get(row + 1).map_or(0, Vec::len) as f32 * 8.;
+            layout.height += tallest
+                + if crate::mobile::is_mobile_layout() {
+                    112.
+                } else {
+                    96.
+                };
         }
         for b in layout.boxes.values_mut() {
             b.x += (layout.width - widths[b.row]) / 2.;
         }
-        let mut gutter = layout.width;
+        for (&id, b) in &mut layout.boxes {
+            if let Some(&(x, y)) = state.positions.get(id) {
+                b.x = x;
+                b.y = y;
+            }
+            b.x += PAD;
+            b.y += PAD;
+            layout.width = layout.width.max(b.x + b.w + 16. - PAD);
+        }
+        let mut gutter = layout.width + PAD;
         for (row, ids) in rows.iter().enumerate() {
-            for (lane, &target) in ids.iter().enumerate() {
+            for &target in ids {
                 let Some(parents) = model.graph.parents.get(target) else {
                     continue;
                 };
                 let b = layout.boxes[target];
-                let bus = b.y - 30. - lane as f32 * 8.;
-                let mut left = b.center();
-                let mut right = left;
-                let mut count = 0;
+                let manual = !state.positions.is_empty();
+                let mut normal = (0., -1.);
+                if manual {
+                    let mut delta = (0., 0.);
+                    for p in parents {
+                        if let Some(a) = layout.boxes.get(p.as_str()) {
+                            delta.0 += a.center() - b.center();
+                            delta.1 += a.y + a.h / 2. - b.y - b.h / 2.;
+                        }
+                    }
+                    normal = b.side(delta.0, delta.1);
+                }
+                let (x, y) = b.anchor(normal);
+                let to = (x + 32. * normal.0, y + 32. * normal.1);
+                let mut visible = false;
                 for parent in parents {
                     let Some(&a) = layout.boxes.get(parent.as_str()) else {
                         continue;
                     };
-                    count += 1;
-                    let mut start = a.center();
-                    let mut y = a.y + a.h;
-                    if row > a.row + 1 {
-                        // Route long edges outside intermediate rows.
-                        let turn = layout.boxes[rows[a.row + 1][0]].y - 18.;
-                        layout.wires.push((start, y, 1.5, turn - y));
-                        layout.wires.push((start, turn, gutter - start, 1.5));
-                        start = gutter;
-                        gutter += 10.;
-                        y = turn;
-                    }
-                    left = left.min(start);
-                    right = right.max(start);
-                    layout.wires.push((start, y, 1.5, bus - y));
+                    visible = true;
+                    let detour = if !manual && row > a.row + 1 {
+                        let turn = layout.boxes[rows[a.row + 1][0]].y - 26.;
+                        let lane = gutter;
+                        gutter += 12.;
+                        Some((lane, turn))
+                    } else {
+                        None
+                    };
+                    layout.wires.push(Route {
+                        from: if manual {
+                            a.anchor(a.side(to.0 - a.center(), to.1 - a.y - a.h / 2.))
+                        } else {
+                            (a.center(), a.y + a.h)
+                        },
+                        to,
+                        source: parent,
+                        target,
+                        detour,
+                    });
                 }
-                if count > 0 {
-                    layout.wires.push((left, bus, right - left + 1.5, 1.5));
-                    layout.wires.push((b.center(), bus, 1.5, b.y - bus - 6.));
-                    layout.joins.push((b.center(), b.y, count > 1));
+                if visible {
+                    layout.joins.push((x, y, parents.len() > 1, target, normal));
                 }
             }
         }
-        layout.width = gutter;
+        layout.width = gutter + PAD;
         layout.height = layout
             .boxes
             .values()
-            .map(|b| b.y + b.h + 12.)
+            .map(|b| b.y + b.h + 60. + PAD)
             .fold(0., f32::max);
         layout
     }
@@ -207,11 +370,34 @@ mod tests {
             assert!(block.x + block.w < layout.boxes["c"].x);
             assert!(block.y + block.h < layout.boxes["d"].y);
             assert!(layout.joins.iter().filter(|j| j.2).count() == 2);
-            assert!(layout.wires.iter().all(|&(x, y, w, h)| w >= 0.
-                && h >= 0.
-                && x + w <= layout.width
-                && y + h <= layout.height));
+            for route in &layout.wires {
+                let a = layout.boxes[route.source];
+                let b = layout.boxes[route.target];
+                assert_eq!(route.from, (a.center(), a.y + a.h));
+                assert_eq!(route.to, (b.center(), b.y - 32.));
+                assert!(route.from.1 < route.to.1);
+                if let Some((x, y)) = route.detour {
+                    assert!(x < layout.width && y > route.from.1 && y < route.to.1);
+                }
+            }
         }
+        state.positions = HashMap::from([
+            ("d".into(), (300., -320.)),
+            ("a".into(), (300., 200.)),
+            ("c".into(), (300., 400.)),
+        ]);
+        let moved = Layout::new(&model, &state, None, 320.);
+        let (_, _, joint, _, dir) = *moved.joins.iter().find(|j| j.3 == "d").unwrap();
+        assert!(joint);
+        assert_eq!(dir, (0., 1.));
+        state.positions.insert("d".into(), (1200., 300.));
+        let sideways = Layout::new(&model, &state, None, 320.);
+        assert_eq!(
+            sideways.joins.iter().find(|j| j.3 == "d").unwrap().4,
+            (-1., 0.)
+        );
+        assert!(sideways.width > sideways.boxes["d"].x + sideways.card);
+        state.positions.clear();
         state.mode = Mode::Focus;
         let focus = Layout::new(&model, &state, Some("c"), 320.);
         assert_eq!(focus.boxes.len(), 3);
@@ -264,9 +450,11 @@ impl ChainsPanel {
             }
         }
         if let Some(open) = self.open.as_mut() {
+            open.graph
+                .reveal
+                .set(open.graph.mode == Mode::Focus || open.graph.hide_details);
             open.graph.hide_details = false;
             open.graph.selected = Some(id);
-            open.graph.reveal.set(open.graph.mode == Mode::Focus);
         }
         self.error = None;
         cx.notify();
@@ -287,53 +475,81 @@ impl ChainsPanel {
             theme.muted_foreground,
             theme.border,
             theme.foreground,
-            theme.accent,
+            theme.primary,
             theme.background,
         );
+        let mut targets = Vec::new();
+        let pointer = state.gesture.as_ref().and_then(Gesture::pointer);
         let mut surface = div()
             .relative()
             .flex_none()
             .w(px(layout.width))
             .h(px(layout.height));
-        for &(x, y, w, h) in &layout.wires {
+        let group = selected.map(|id| model.group[id].as_str());
+        surface = surface.child(layout.connections(group, wire, accent));
+        let by_target: HashMap<_, _> = open
+            .view
+            .edges
+            .iter()
+            .map(|edge| (model.group[&edge.target_node_id].as_str(), edge))
+            .collect();
+        for &(x, y, joint, target, (nx, ny)) in &layout.joins {
+            // A joint denotes an additional required premise. A single line
+            // can be split without guessing which parent the user meant.
+            let placement = if joint {
+                let id = selected
+                    .filter(|id| model.group[*id] == target)
+                    .unwrap_or(&model.members[target][0]);
+                Placement::Before {
+                    target: id.to_owned(),
+                }
+            } else {
+                let Some(edge) = by_target.get(target) else {
+                    continue;
+                };
+                Placement::Between {
+                    source: edge.source_node_id.clone(),
+                    target: edge.target_node_id.clone(),
+                }
+            };
+            let mobile = crate::mobile::is_mobile_layout();
+            let hit = if mobile { 44. } else { 30. };
+            let tip = if joint {
+                "Добавить недостающую часть"
+            } else {
+                "Вставить стих в связь"
+            };
             surface = surface.child(
-                div()
+                h_flex()
+                    .id(SharedString::from(format!("junction-{target}")))
                     .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(w))
-                    .h(px(h.max(0.)))
-                    .bg(wire.opacity(0.72)),
+                    .left(px(x + nx * 32. - hit / 2.))
+                    .top(px(y + ny * 32. - hit / 2.))
+                    .size(px(hit))
+                    .justify_center()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(if joint { accent } else { wire })
+                    .hover(move |s| s.text_color(fg))
+                    .when(!mobile, |el| {
+                        el.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                        })
+                    })
+                    .child(
+                        h_flex()
+                            .size(px(if joint { 24. } else { 20. }))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(if joint { accent } else { border })
+                            .rounded_full()
+                            .justify_center()
+                            .child(gpui_kit::component::Icon::new(IconName::Plus).xsmall()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_form(placement.clone(), window, cx)
+                    })),
             );
-        }
-        for &(x, y, joint) in &layout.joins {
-            surface = surface.child(
-                div()
-                    .absolute()
-                    .left(px(x - 8.))
-                    .top(px(y - 14.))
-                    .w(px(18.))
-                    .text_center()
-                    .text_color(wire)
-                    .text_size(px(11.))
-                    .child("▼"),
-            );
-            if joint {
-                surface = surface.child(
-                    div()
-                        .absolute()
-                        .left(px(x - 9.))
-                        .top(px(y - 39.))
-                        .size(px(20.))
-                        .rounded_full()
-                        .bg(bg)
-                        .border_1()
-                        .border_color(wire)
-                        .text_center()
-                        .text_size(px(13.))
-                        .child("+"),
-                );
-            }
         }
         let nodes: HashMap<_, _> = open
             .view
@@ -386,7 +602,17 @@ impl ChainsPanel {
                             .child("="),
                     );
                 }
+                let target = Target {
+                    id: id.to_owned(),
+                    x: b.x + x,
+                    y: b.y + y,
+                    w: layout.card,
+                };
+                let hovered = pointer.is_some_and(|p| target.contains(p));
+                targets.push(target);
                 let key = id.to_owned();
+                let group_key = group.clone();
+                let origin = (b.x - PAD, b.y - PAD);
                 let title = caption(v);
                 let subtitle = if v.labels.len() > 1 {
                     format!("+{} ссылок", v.labels.len() - 1)
@@ -416,9 +642,10 @@ impl ChainsPanel {
                         .cursor_pointer()
                         .rounded_md()
                         .border_1()
-                        .border_color(if active { accent } else { border })
-                        .bg(if active {
-                            accent.opacity(0.17)
+                        .border_color(if hovered || active { accent } else { border })
+                        .when(active || hovered, |el| el.border_2())
+                        .bg(if active || hovered {
+                            accent.opacity(if hovered { 0.25 } else { 0.12 })
                         } else {
                             wire.opacity(0.05)
                         })
@@ -440,8 +667,20 @@ impl ChainsPanel {
                                     .child(subtitle),
                             )
                         })
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.select_vertex(key.clone(), cx)),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(o) = this.open.as_mut() {
+                                    o.graph.gesture = Some(Gesture::Card {
+                                        id: key.clone(),
+                                        group: group_key.clone(),
+                                        start: o.graph.local(event.position),
+                                        origin,
+                                        moved: false,
+                                    });
+                                }
+                            }),
                         ),
                 );
             }
@@ -481,8 +720,42 @@ impl ChainsPanel {
                     );
             }
             surface = surface.child(block);
+            if let Some(id) = current.filter(|_| state.linking.is_none()) {
+                let index = if expanded {
+                    ids.iter().position(|v| v == id).unwrap_or(0)
+                } else {
+                    0
+                };
+                let x = if layout.vertical {
+                    b.center()
+                } else {
+                    b.x + layout.card / 2. + index as f32 * (layout.card + 20.)
+                };
+                surface = surface.child(
+                    self.ports(
+                        id,
+                        x,
+                        if layout
+                            .joins
+                            .iter()
+                            .any(|&(_, _, _, target, (_, ny))| target == group && ny > 0.)
+                        {
+                            b.y - if crate::mobile::is_mobile_layout() {
+                                50.
+                            } else {
+                                38.
+                            }
+                        } else {
+                            b.y + b.h + 4.
+                        },
+                        model.graph.parents.contains_key(group),
+                        cx,
+                    ),
+                );
+            }
             if current.is_some() && state.reveal.replace(false) {
                 let bounds = state.scroll.bounds().size;
+                let initial = f32::from(bounds.height) == 0.;
                 let pos = if expanded {
                     ids.iter()
                         .position(|v| Some(v.as_str()) == current)
@@ -496,10 +769,26 @@ impl ChainsPanel {
                     b.x + layout.card / 2. + pos * (layout.card + 20.)
                 };
                 let focus_y = b.y + 27. + if layout.vertical { pos * 70. } else { 0. };
-                state.scroll.set_offset(point(
-                    px((width / 2. - focus_x).min(0.)),
-                    px((f32::from(bounds.height) / 2. - focus_y).min(0.)),
-                ));
+                let offset = if initial {
+                    // Preserve the automatic origin for cards still in view.
+                    let x = (focus_x - PAD).clamp(
+                        layout.card / 2. + 8.,
+                        (width - layout.card / 2. - 8.).max(layout.card / 2. + 8.),
+                    );
+                    let y = (focus_y - PAD).clamp(39., 200.);
+                    point(px(x - focus_x), px(y - focus_y))
+                } else {
+                    point(
+                        px((width / 2. - focus_x).min(0.)),
+                        px((f32::from(bounds.height) / 2. - focus_y).min(0.)),
+                    )
+                };
+                state.scroll.set_offset(offset);
+            }
+        }
+        if let Some(gesture) = state.gesture.as_ref() {
+            if let Some(preview) = gesture.preview(accent) {
+                surface = surface.child(preview);
             }
         }
         div()
@@ -541,31 +830,34 @@ impl ChainsPanel {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, _| {
                     if let Some(o) = this.open.as_mut() {
-                        o.graph.drag = Some((event.position, o.graph.scroll.offset()));
+                        o.graph.gesture = Some(Gesture::Pan {
+                            start: event.position,
+                            offset: o.graph.scroll.offset(),
+                        });
                     }
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if let Some(o) = this.open.as_mut() {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        o.graph.drag = None;
+                    if !event.dragging() {
+                        this.finish_drag(cx);
                         return;
                     }
-                    if let Some((start, offset)) = o.graph.drag {
-                        let delta = event.position - start;
-                        if delta.x.abs().max(delta.y.abs()) > px(4.) {
-                            o.graph.scroll.set_offset(offset + delta);
-                            cx.notify();
-                        }
+                    if o.graph.move_pointer(event.position) {
+                        cx.notify();
                     }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    if let Some(o) = this.open.as_mut() {
-                        o.graph.drag = None;
-                    }
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    this.end_gesture(event.position, &targets, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_drag(cx);
                 }),
             )
             .child(surface)
@@ -673,7 +965,9 @@ impl ChainsPanel {
             bar = bar.child(
                 Button::new("undo-chain")
                     .small()
-                    .label("Отменить")
+                    .ghost()
+                    .icon(IconName::Undo2)
+                    .tooltip("Отменить изменение")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some((before, after)) =
                             this.open.as_mut().and_then(|o| o.graph.undo.take())
@@ -697,7 +991,12 @@ impl ChainsPanel {
                 Button::new("chain-details")
                     .small()
                     .ghost()
-                    .label(if state.hide_details {
+                    .icon(if narrow {
+                        IconName::PanelBottom
+                    } else {
+                        IconName::PanelRight
+                    })
+                    .tooltip(if state.hide_details {
                         "Детали"
                     } else {
                         "Скрыть детали"
@@ -711,16 +1010,41 @@ impl ChainsPanel {
                         }
                     })),
             );
-            for (name, step) in [("−", -1), ("+", 1)] {
-                bar = bar.child(Button::new(name).small().ghost().label(name).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(o) = this.open.as_mut() {
-                            o.graph.zoom = (o.graph.zoom + step).clamp(-2, 3);
-                            o.graph.reveal.set(true);
-                            cx.notify();
-                        }
-                    }),
-                ));
+            if !state.positions.is_empty() {
+                bar = bar.child(
+                    Button::new("graph-arrange")
+                        .small()
+                        .ghost()
+                        .icon(IconName::LayoutGrid)
+                        .tooltip("Упорядочить")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(o) = this.open.as_mut() {
+                                o.graph.positions.clear();
+                                o.graph.reveal.set(true);
+                                this.persist_positions(cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            for (name, step, icon) in [
+                ("Уменьшить", -1, IconName::ZoomOut),
+                ("Увеличить", 1, IconName::ZoomIn),
+            ] {
+                bar = bar.child(
+                    Button::new(name)
+                        .small()
+                        .ghost()
+                        .icon(icon)
+                        .tooltip(name)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(o) = this.open.as_mut() {
+                                o.graph.zoom = (o.graph.zoom + step).clamp(-2, 3);
+                                o.graph.reveal.set(true);
+                                cx.notify();
+                            }
+                        })),
+                );
             }
         }
         body = body.child(bar);
@@ -794,24 +1118,32 @@ impl ChainsPanel {
             let source = id.clone();
             details = details
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(caption(node)),
-                )
-                .child(
-                    h_flex().flex_wrap().gap_1().child(
-                        Button::new("graph-link")
-                            .small()
-                            .label("Связать с узлом")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(o) = this.open.as_mut() {
-                                    o.graph.linking = Some(source.clone());
-                                    o.graph.mode = Mode::Graph;
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(caption(node)),
+                        )
+                        .child(
+                            Button::new("graph-link")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Link2)
+                                .label("Связать")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(o) = this.open.as_mut() {
+                                        o.graph.linking = Some(source.clone());
+                                        o.graph.mode = Mode::Graph;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                 )
                 .child(self.render_node(node, false, cx))
                 .child(self.render_module_picker(None, cx));

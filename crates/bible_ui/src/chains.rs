@@ -264,6 +264,16 @@ impl ChainsPanel {
         match shell::chains::load_chain(app_services(cx), id) {
             Ok(Some(view)) => {
                 if let Some(open) = &mut self.open {
+                    match shell::chains::graph_positions(app_services(cx), id) {
+                        Ok(mut positions) => {
+                            positions.retain(|group, _| view.reasoning.members.contains_key(group));
+                            open.graph.refresh_positions(positions);
+                        }
+                        Err(e) => {
+                            self.error =
+                                Some(format!("Не удалось загрузить расположение графа — {e:#}"))
+                        }
+                    }
                     open.view = view;
                     self.load_texts(cx);
                 }
@@ -299,7 +309,17 @@ impl ChainsPanel {
         match shell::chains::load_chain(app_services(cx), id) {
             Ok(Some(view)) => {
                 self.open = Some(OpenChainState {
-                    graph: GraphState::default(),
+                    graph: {
+                        let mut positions = shell::chains::graph_positions(app_services(cx), id)
+                            .unwrap_or_else(|e| {
+                                self.error = Some(format!(
+                                    "Не удалось загрузить расположение графа — {e:#}"
+                                ));
+                                HashMap::new()
+                            });
+                        positions.retain(|group, _| view.reasoning.members.contains_key(group));
+                        GraphState::with_positions(positions)
+                    },
                     view,
                     renaming: false,
                     form: None,
@@ -398,9 +418,17 @@ impl ChainsPanel {
         Popover::new(key.clone())
             .trigger(
                 Button::new(key)
-                    .outline()
+                    .ghost()
                     .xsmall()
-                    .label(format!("Модуль Библии · {label}")),
+                    .icon(IconName::BookOpen)
+                    .label(format!(
+                        "{} · {label}",
+                        if node.is_some() {
+                            "Стих"
+                        } else {
+                            "Граф"
+                        }
+                    )),
             )
             .content(move |_, _, cx| {
                 let modules = verse_preview::bible_modules(cx);
@@ -1018,8 +1046,6 @@ impl ChainsPanel {
             );
         }
 
-        let node_id = view.node.id.clone();
-        let before_id = view.node.id.clone();
         let outgoing = self.open.iter().flat_map(|open| {
             open.view.edges.iter().filter_map(|edge| {
                 if edge.source_node_id != view.node.id {
@@ -1048,19 +1074,12 @@ impl ChainsPanel {
         });
         let node_id_for_delete = view.node.id.clone();
         let assertion_id = SharedString::from(format!("chain-assertion-{}", view.node.id));
-        let assertion = if view.node.assertion.trim().is_empty() {
-            "(без утверждения)".to_string()
-        } else {
-            view.node.assertion.clone()
-        };
+        let assertion = view.node.assertion.clone();
 
-        // Compact edit/remove controls belong in the upper-right corner of a
-        // node. The structural actions remain in reading order: a cause above
-        // the node, a consequence below it.
+        // Structural operations are available on the selected graph card.
         let edit_id = node_id_for_delete.clone();
         let delete_id = node_id_for_delete.clone();
         let node_actions = h_flex()
-            .w_full()
             .justify_end()
             .gap_1()
             .child(
@@ -1096,127 +1115,77 @@ impl ChainsPanel {
                     })),
             );
 
-        let anchor = view.node.id.clone();
-        let has_input = self.open.as_ref().is_some_and(|o| {
-            o.view
-                .reasoning
-                .graph
-                .parents
-                .contains_key(&o.view.reasoning.group[&anchor])
-        });
-        let actions = v_flex()
-            .w_full()
-            .gap_1()
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().accent.opacity(0.55))
-            .bg(cx.theme().accent.opacity(0.08))
-            .child(
-                Button::new(SharedString::from(format!("chain-parallel-{anchor}")))
-                    .label("= Параллельный стих")
-                    .h(px(42.))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_form(
-                            Placement::Parallel {
-                                anchor: anchor.clone(),
-                            },
-                            window,
-                            cx,
-                        )
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("chain-add-before-{before_id}")))
-                    .h(px(42.))
-                    .label(if has_input {
-                        "+ Недостающая часть"
-                    } else {
-                        "↑ Основание"
-                    })
-                    .when(!crate::mobile::is_mobile_layout(), |item| {
-                        item.tooltip(crate::i18n::tr_static("Добавить предпосылку перед узлом"))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_form(
-                            Placement::Before {
-                                target: before_id.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("chain-add-after-{node_id}")))
-                    .label("↓ Следствие")
-                    .h(px(42.))
-                    .when(!crate::mobile::is_mobile_layout(), |item| {
-                        item.tooltip(crate::i18n::tr_static("Добавить следствие после узла"))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_form(
-                            Placement::Conclusion {
-                                parent: node_id.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    })),
-            );
         let mut column = v_flex()
             .w_full()
             .gap_1()
             .child(chips)
-            .when(!reading, |el| el.child(node_actions).child(actions))
-            .when(!reading, |el| {
-                el.child(self.render_module_picker(Some(view), cx))
+            .when(!assertion.trim().is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
+                        .child(SelectableText::new(assertion_id, assertion).document_order(1)),
+                )
             })
-            .child(
-                div()
-                    .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
-                    .child(SelectableText::new(assertion_id, assertion).document_order(1)),
-            )
+            .when(!reading, |el| {
+                el.child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .child(self.render_module_picker(Some(view), cx))
+                        .child(node_actions),
+                )
+            })
             .child(markers);
         for (source, target, label) in outgoing.filter(|_| !reading) {
             let from = source.clone();
             let to = target.clone();
             column = column.child(
-                Button::new(SharedString::from(format!("unlink-{from}-{to}")))
-                    .small()
-                    .ghost()
-                    .label(format!("Убрать связь → {label}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match this.graph_change(cx, |services| {
-                            shell::chains::disconnect(services, &from, &to)
-                        }) {
-                            Ok(()) => navigation::notify_chains_changed(cx),
-                            Err(e) => {
-                                this.error = Some(e.to_string());
-                                cx.notify();
-                            }
-                        }
-                    })),
-            );
-            column = column.child(
-                Button::new(SharedString::from(format!("chain-split-{source}-{target}")))
-                    .xsmall()
-                    .ghost()
-                    .icon(gpui_kit::assets::IconName::ArrowRight)
-                    .label(format!("В разрыв: {label}"))
-                    .when(!crate::mobile::is_mobile_layout(), |item| {
-                        item.tooltip(crate::i18n::tr_static("Вставить узел в разрыв этой связи"))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_form(
-                            Placement::Between {
-                                source: source.clone(),
-                                target: target.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    })),
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        gpui_kit::component::Icon::new(IconName::CornerDownRight)
+                            .xsmall()
+                            .text_color(muted),
+                    )
+                    .child(div().min_w_0().flex_1().truncate().text_sm().child(label))
+                    .child(
+                        Button::new(SharedString::from(format!("chain-split-{source}-{target}")))
+                            .small()
+                            .ghost()
+                            .icon(IconName::CirclePlus)
+                            .label("Вставить")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_form(
+                                    Placement::Between {
+                                        source: source.clone(),
+                                        target: target.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("unlink-{from}-{to}")))
+                            .small()
+                            .ghost()
+                            .icon(IconName::Unlink)
+                            .when(!crate::mobile::is_mobile_layout(), |b| {
+                                b.tooltip("Убрать связь")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match this.graph_change(cx, |services| {
+                                    shell::chains::disconnect(services, &from, &to)
+                                }) {
+                                    Ok(()) => navigation::notify_chains_changed(cx),
+                                    Err(e) => {
+                                        this.error = Some(e.to_string());
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
             );
         }
 

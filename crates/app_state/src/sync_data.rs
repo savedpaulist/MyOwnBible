@@ -263,6 +263,12 @@ fn select_records(db: &Connection, kind: Kind, table: &Table, id: Option<&str>) 
     for (name, sql) in children {
         object = format!("json_set({object}, '$.{name}', json({sql}))");
     }
+    if kind == Kind::Chain {
+        // Read existing local layouts too, without rewriting the user's database.
+        object = format!(
+            "json_set({object}, '$.graph_layout', json((SELECT value FROM meta WHERE key = 'graph-layout:' || root.id)))"
+        );
+    }
     let mut query = format!("SELECT {object} FROM {} AS root", table.name);
     let rows = if let Some(id) = id {
         let predicates = table
@@ -279,7 +285,14 @@ fn select_records(db: &Connection, kind: Kind, table: &Table, id: Option<&str>) 
     };
     rows.into_iter()
         .map(|row| {
-            let value = serde_json::from_str(&row)?;
+            let mut value: Value = serde_json::from_str(&row)?;
+            // Unarranged chains must compare equal to records from earlier clients.
+            if kind == Kind::Chain && value["graph_layout"].is_null() {
+                value
+                    .as_object_mut()
+                    .context("Некорректная цепочка")?
+                    .remove("graph_layout");
+            }
             let key = Key {
                 kind: kind.clone(),
                 id: table.key_from(&value)?,
@@ -310,6 +323,16 @@ fn replace(db: &Connection, table: &Table, key: &Key, value: Option<&Value>) -> 
             }
         }
         table.delete(db, &key.id)?;
+        if key.kind == Kind::Chain {
+            let [id]: [String; 1] = serde_json::from_str(&key.id)?;
+            let positions = value
+                .and_then(|v| v.get("graph_layout"))
+                .map(|layout| serde_json::from_value(layout.clone()))
+                .transpose()
+                .context("Некорректное расположение графа")?
+                .unwrap_or_default();
+            crate::chains::write_positions(db, &id, &positions)?;
+        }
         let Some(value) = value else { return Ok(()) };
         table.insert(db, value)?;
         match key.kind {

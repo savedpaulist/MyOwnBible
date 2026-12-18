@@ -63,6 +63,18 @@ fn store(services: &AppServices) -> Result<&app_state::chains::SqliteChainStore>
         .ok_or_else(|| anyhow!("хранилище цепочек недоступно (app_state.db не открыта)"))
 }
 
+pub fn graph_positions(services: &AppServices, id: &str) -> Result<HashMap<String, (f32, f32)>> {
+    store(services)?.graph_positions(id)
+}
+
+pub fn save_graph_positions(
+    services: &AppServices,
+    id: &str,
+    positions: &HashMap<String, (f32, f32)>,
+) -> Result<()> {
+    store(services)?.save_graph_positions(id, positions)
+}
+
 pub fn format_reference(reference: &Reference, labels: &HashMap<i64, String>) -> String {
     let book = labels
         .get(&reference.book_number)
