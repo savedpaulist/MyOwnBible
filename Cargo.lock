@@ -719,15 +719,19 @@ dependencies = [
  "async-channel",
  "bible_domain",
  "chrono",
+ "core-foundation 0.9.4",
  "env_logger",
  "fuzzy_search",
  "gpui-kit",
  "gpui-pre-mobile",
  "log",
+ "notify",
  "serde",
  "serde_json",
  "shell",
+ "system-configuration",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6693,6 +6697,7 @@ dependencies = [
  "base64 0.22.1",
  "bible_domain",
  "chrono",
+ "event-listener",
  "getrandom 0.4.3",
  "gpui-pre-reqwest",
  "log",

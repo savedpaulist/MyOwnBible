@@ -163,12 +163,36 @@ impl FramePacer {
     }
 }
 
+/// A looper with no deadline waits for an event. Round up to milliseconds
+/// so a positive sub-millisecond delay cannot become a busy loop.
+pub(crate) fn looper_timeout(task: Option<Duration>, frame: Option<Duration>) -> Option<Duration> {
+    let delay = task.into_iter().chain(frame).min()?;
+    let ms = delay.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+    Some(Duration::from_millis(ms as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
 
     const INTERVAL: Duration = Duration::from_millis(16);
+
+    #[test]
+    fn idle_wait_is_unbounded_and_deadlines_are_preserved() {
+        assert_eq!(looper_timeout(None, None), None);
+        let later = Some(Duration::from_secs(180));
+        assert_eq!(looper_timeout(later, None), later);
+        assert_eq!(looper_timeout(later, Some(INTERVAL)), Some(INTERVAL));
+        assert_eq!(
+            looper_timeout(Some(Duration::ZERO), Some(INTERVAL)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            looper_timeout(None, Some(Duration::from_nanos(1))),
+            Some(Duration::from_millis(1))
+        );
+    }
 
     /// A vsync pacer that has just drawn a frame at `now`, so the next
     /// demand is inside the interval and waits for a vsync.

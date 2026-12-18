@@ -416,6 +416,7 @@ pub fn request_open_question_composer(
 }
 
 pub fn notify_questions_changed(cx: &mut App) {
+    crate::sync::local_edit(cx);
     bus(cx).update(cx, |_, cx| cx.emit(QuestionsChanged));
 }
 
@@ -652,6 +653,7 @@ pub fn notify_location_changed(cx: &mut App, location: shell::CurrentLocation) {
 
 /// Сообщить, что аннотации изменились (после set/clear/save_comment).
 pub fn notify_annotations_changed(cx: &mut App) {
+    crate::sync::local_edit(cx);
     bus(cx).update(cx, |_, cx| cx.emit(AnnotationsChanged));
 }
 
@@ -698,11 +700,13 @@ pub fn request_open_verse_section(cx: &mut App, section: VerseSection) {
 
 /// Сообщить, что цепочки изменились (после любой мутации в панели).
 pub fn notify_chains_changed(cx: &mut App) {
+    crate::sync::local_edit(cx);
     bus(cx).update(cx, |_, cx| cx.emit(ChainsChanged));
 }
 
 /// Сообщить, что теги изменились (пикер, список в менюшке).
 pub fn notify_tags_changed(cx: &mut App) {
+    crate::sync::local_edit(cx);
     bus(cx).update(cx, |_, cx| cx.emit(TagsChanged));
 }
 

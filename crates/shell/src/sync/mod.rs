@@ -31,6 +31,19 @@ pub use app_state::sync_data::Kind;
 
 pub(crate) use files::{NOTE_WRITE, write_note};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trigger {
+    Refresh,
+    LocalEdit,
+    SaveOffline,
+}
+
+#[derive(Default)]
+pub struct SyncResult {
+    pub changed: bool,
+    pub pending_upload: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Variant {
     pub id: Uuid,
@@ -45,6 +58,7 @@ pub struct Conflict {
 
 #[derive(Default, Clone)]
 pub struct Status {
+    pub pending_upload: bool,
     pub configured: bool,
     pub bundled_client: bool,
     pub connected: bool,
@@ -144,7 +158,11 @@ impl SyncService {
     }
 
     fn save_journal(&self, journal: &Journal) -> Result<()> {
-        write_json(&self.journal_path(), journal, false)
+        write_json(&self.journal_path(), journal, false)?;
+        // A failed Drive request returns before publish(). Keep the durable
+        // queue visible to the network listener even on that path.
+        self.status.write().pending_upload = journal.has_pending_upload();
+        Ok(())
     }
 
     pub fn status(&self) -> Status {
@@ -225,25 +243,29 @@ impl SyncService {
         )
     }
 
-    pub fn run(&self, vault: Option<PathBuf>) -> Result<bool> {
+    pub fn run(&self, vault: Option<PathBuf>, trigger: Trigger) -> Result<SyncResult> {
         let _operation = self.lock_journal()?;
         if !self.status.read().connected {
-            return Ok(false);
+            return Ok(SyncResult::default());
         }
         self.status.write().busy = true;
-        let result = self.sync(vault);
+        let result = self.sync(vault, trigger);
         {
             let mut status = self.status.write();
             status.busy = false;
-            status.error = result.as_ref().err().map(|error| format!("{error:#}"));
+            // Only publish() clears a previous network failure. A duplicate
+            // local notification can finish without ever contacting Drive.
+            if let Err(error) = &result {
+                status.error = Some(format!("{error:#}"));
+            }
         }
         result
     }
 
-    fn sync(&self, vault: Option<PathBuf>) -> Result<bool> {
+    fn sync(&self, vault: Option<PathBuf>, trigger: Trigger) -> Result<SyncResult> {
         let mut journal = self.read_journal()?;
         if !journal.enabled {
-            return Ok(false);
+            return Ok(SyncResult::default());
         }
 
         let root = vault_root(vault)?;
@@ -255,7 +277,21 @@ impl SyncService {
         if new_vault || journal.outgoing.len() != pending {
             self.save_journal(&journal)?;
         }
+        if trigger == Trigger::SaveOffline {
+            return Ok(SyncResult {
+                changed: recovered,
+                pending_upload: journal.has_pending_upload(),
+            });
+        }
 
+        // A downloaded note also generates a filesystem event. Only genuine
+        // local revisions need a network round trip in response to an edit.
+        if trigger == Trigger::LocalEdit && !new_vault && !journal.has_pending_upload() {
+            return Ok(SyncResult {
+                changed: recovered,
+                pending_upload: false,
+            });
+        }
         let drive = self.drive()?;
         let (cursor, batches) = drive.download(journal.cursor.as_deref())?;
         let cursor_changed = journal.cursor.as_deref() != Some(&cursor) || !batches.is_empty();
@@ -315,7 +351,10 @@ impl SyncService {
         journal.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
         self.save_journal(&journal)?;
         self.publish(&journal)?;
-        Ok(changed)
+        Ok(SyncResult {
+            changed,
+            pending_upload: journal.has_pending_upload(),
+        })
     }
 
     fn drive(&self) -> Result<Drive> {
@@ -421,11 +460,11 @@ impl SyncService {
         Ok(changed)
     }
 
-
     fn publish(&self, journal: &Journal) -> Result<()> {
         let mut status = self.status.write();
         status.configured = self.client.read().is_some();
         status.connected = journal.enabled;
+        status.pending_upload = journal.has_pending_upload();
         status.last_success = journal.last_success;
         status.error = None;
         Ok(())

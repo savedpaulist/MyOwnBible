@@ -6,6 +6,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Matrix;
 import android.net.Uri;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -38,6 +41,7 @@ public class GpuiInputActivity extends NativeActivity {
     private CountDownLatch directoryResultLatch;
     private String directoryResult;
     private Exception directoryError;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     @Override protected void onCreate(Bundle state) {
         // NativeActivity's dlopen alone does not register JNI native methods.
@@ -49,12 +53,55 @@ public class GpuiInputActivity extends NativeActivity {
             throw new IllegalStateException(error);
         }
         super.onCreate(state);
+        watchInternet();
         // Default priority lets the IME handle Back before the application.
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                     GpuiInputActivity::nativeBack);
         }
+    }
+
+    private void watchInternet() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        if (manager == null) return;
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            private Network current;
+
+            @Override public void onAvailable(Network network) {
+                current = network;
+            }
+
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (network.equals(current)) {
+                    nativeInternetChanged(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
+                }
+            }
+
+            @Override public void onLost(Network network) {
+                if (network.equals(current)) {
+                    current = null;
+                    nativeInternetChanged(false);
+                }
+            }
+        };
+        try {
+            // No initial callback is delivered if the device starts offline.
+            if (manager.getActiveNetwork() == null) nativeInternetChanged(false);
+            manager.registerDefaultNetworkCallback(networkCallback);
+        } catch (RuntimeException error) {
+            networkCallback = null;
+            android.util.Log.w("BibleOWN", "Network notifications unavailable", error);
+        }
+    }
+
+    @Override protected void onDestroy() {
+        if (networkCallback != null) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
+            networkCallback = null;
+        }
+        super.onDestroy();
     }
 
     /** Whether BibleOWN can open SQLite modules and Markdown files by real path. */
@@ -492,5 +539,6 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private static native void nativeBack();
+    private static native void nativeInternetChanged(boolean online);
     private static native void nativeIme(long session, int kind, String text, int start, int end);
 }

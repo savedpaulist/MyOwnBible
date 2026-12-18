@@ -46,6 +46,7 @@ pub struct ChainView {
     pub nodes: Vec<ChainNodeView>,
     pub bible_module: Option<ModuleId>,
     pub edges: Vec<ChainEdge>,
+    pub reasoning: bible_domain::reasoning::Reasoning,
 }
 
 /// Попадание «стих используется в цепочке» (полоса в панели «Контекст»).
@@ -62,24 +63,15 @@ fn store(services: &AppServices) -> Result<&app_state::chains::SqliteChainStore>
         .ok_or_else(|| anyhow!("хранилище цепочек недоступно (app_state.db не открыта)"))
 }
 
-/// Короткие имена книг активного перевода (настройка, иначе первый).
-fn book_labels(services: &AppServices) -> HashMap<i64, String> {
-    let mut labels = HashMap::new();
-    let Some(module) = services.default_translation() else {
-        return labels;
-    };
-    let mut registry = services.registry.lock();
-    for entry in registry.books_of(&module) {
-        labels.insert(entry.book_number, entry.short_name);
-    }
-    labels
-}
-
 pub fn format_reference(reference: &Reference, labels: &HashMap<i64, String>) -> String {
     let book = labels
         .get(&reference.book_number)
-        .cloned()
-        .unwrap_or_else(|| format!("Кн{}", reference.book_number));
+        .map(String::as_str)
+        .or_else(|| {
+            bible_domain::book_aliases::display_names(reference.book_number, false)
+                .map(|(_, short)| short)
+        })
+        .unwrap_or("Неизвестная книга");
     match (reference.verse, reference.end_verse) {
         (None, _) => format!("{book} {}", reference.chapter),
         (Some(verse), None) => format!("{book} {}:{verse}", reference.chapter),
@@ -141,7 +133,7 @@ pub fn load_chain(services: &AppServices, id: &str) -> Result<Option<ChainView>>
     let graph = ChainGraph::build(chain.id.clone(), nodes, edges.clone())
         .with_context(|| format!("loading chain {id}"))?;
     let (bible_module, module_overrides) = store.bible_modules_for_chain(id)?;
-    let labels = book_labels(services);
+    let labels = crate::services::book_labels(services);
     let nodes = graph
         .topo_order
         .iter()
@@ -165,7 +157,9 @@ pub fn load_chain(services: &AppServices, id: &str) -> Result<Option<ChainView>>
             })
         })
         .collect();
+    let reasoning = bible_domain::reasoning::Reasoning::build(&graph, store.parallel_groups(id)?)?;
     Ok(Some(ChainView {
+        reasoning,
         id: chain.id,
         title: chain.title,
         nodes,
@@ -203,6 +197,69 @@ pub fn insert_node(
     refs: Vec<Reference>,
     assertion: String,
 ) -> Result<ChainNode> {
+    create_at(
+        services,
+        chain_id,
+        NewPosition {
+            source,
+            target,
+            ..Default::default()
+        },
+        refs,
+        assertion,
+    )
+}
+
+pub fn parallel(
+    services: &AppServices,
+    chain: &str,
+    anchor: &str,
+    refs: Vec<Reference>,
+    assertion: String,
+) -> Result<ChainNode> {
+    create_at(
+        services,
+        chain,
+        NewPosition {
+            parallel: Some(anchor),
+            ..Default::default()
+        },
+        refs,
+        assertion,
+    )
+}
+
+pub struct Snapshot(app_state::sync_data::Record);
+pub fn snapshot(services: &AppServices, chain: &str) -> Result<Snapshot> {
+    store(services)?.snapshot(chain).map(Snapshot)
+}
+pub fn restore(services: &AppServices, before: &Snapshot, after: &Snapshot) -> Result<()> {
+    store(services)?.restore(&before.0, &after.0)
+}
+
+pub fn connect(services: &AppServices, chain: &str, source: &str, target: &str) -> Result<()> {
+    store(services)?.connect(chain, source, target)
+}
+
+pub fn disconnect(services: &AppServices, source: &str, target: &str) -> Result<()> {
+    store(services)?.edge_delete(source, target)
+}
+
+#[derive(Default)]
+pub struct NewPosition<'a> {
+    pub source: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub parallel: Option<&'a str>,
+    pub module: Option<&'a ModuleId>,
+}
+
+pub fn create_at(
+    services: &AppServices,
+    chain_id: &str,
+    position: NewPosition<'_>,
+    refs: Vec<Reference>,
+    assertion: String,
+) -> Result<ChainNode> {
     let store = store(services)?;
     if store.chain_get(chain_id)?.is_none() {
         return Err(anyhow!("нет такой цепочки: {chain_id}"));
@@ -220,7 +277,13 @@ pub fn insert_node(
         updated_at: now,
         sort_key: now,
     };
-    store.insert_node(&node, source, target)?;
+    store.insert_placed(
+        &node,
+        position.source,
+        position.target,
+        position.parallel,
+        position.module.map(|m| m.0.as_str()),
+    )?;
     Ok(node)
 }
 
@@ -411,6 +474,7 @@ mod tests {
 
     fn services(dir: &Path) -> AppServices {
         let mut settings = app_state::settings::Settings::default();
+        settings.interface_language = crate::settings::InterfaceLanguage::Russian;
         settings.modules_dir = dir.to_path_buf();
         AppServices {
             settings: RwLock::new(settings),
@@ -424,7 +488,7 @@ mod tests {
             ))),
             tags: None,
             search_index: Default::default(),
-            index_building: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            index_building: Default::default(),
             notes: RwLock::new(None),
             _notes_watcher: Mutex::new(None),
         }
@@ -437,6 +501,28 @@ mod tests {
             verse,
             end_verse: end,
         }
+    }
+
+    #[test]
+    fn mixed_reasoning_reopens_with_independent_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bible(dir.path(), "TST");
+        let s = services(dir.path());
+        let id = create_chain(&s, "graph").unwrap().id;
+        let a = add_node(&s, &id, None, vec![], "A".into()).unwrap();
+        let b = parallel(&s, &id, &a.id, vec![], "B".into()).unwrap();
+        let d = add_node(&s, &id, Some(&b.id), vec![], "D".into()).unwrap();
+        let c = insert_node(&s, &id, None, Some(&d.id), vec![], "C".into()).unwrap();
+        let e = add_node(&s, &id, Some(&d.id), vec![], "E".into()).unwrap();
+        assert!(connect(&s, &id, &e.id, &a.id).is_err());
+        let view = load_chain(&s, &id).unwrap().unwrap();
+        assert_eq!(view.reasoning.graph.parents[&d.id].len(), 2);
+        assert_eq!(view.reasoning.graph.depth[&e.id], 2);
+        disconnect(&s, &c.id, &d.id).unwrap();
+        let view = load_chain(&s, &id).unwrap().unwrap();
+        assert_eq!(view.nodes.len(), 5);
+        assert_eq!(view.edges.len(), 2);
+        assert!(view.edges.iter().any(|e| e.source_node_id == b.id));
     }
 
     #[test]
@@ -566,11 +652,78 @@ mod tests {
     }
 
     #[test]
-    fn labels_fall_back_to_book_number() {
+    fn picked_range_keeps_translation_and_position() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bible(dir.path(), "TST");
+        let s = services(dir.path());
+        let id = create_chain(&s, "picker").unwrap().id;
+        let module = ModuleId("TST".into());
+        let r = reference(520, 1, Some(1), Some(3));
+        let root = add_node(&s, &id, None, vec![], "A".into()).unwrap();
+        let other = add_node(&s, &id, Some(&root.id), vec![], "C".into()).unwrap();
+        let b = create_at(
+            &s,
+            &id,
+            NewPosition {
+                source: Some(&root.id),
+                target: Some(&other.id),
+                module: Some(&module),
+                ..Default::default()
+            },
+            vec![r.clone()],
+            "B".into(),
+        )
+        .unwrap();
+        let view = load_chain(&s, &id).unwrap().unwrap();
+        let node = view.nodes.iter().find(|n| n.node.id == b.id).unwrap();
+        assert_eq!(node.bible_module.as_ref(), Some(&module));
+        assert_eq!(node.node.refs, vec![r]);
+        assert_eq!(view.reasoning.graph.parents[&b.id], [root.id]);
+        assert_eq!(view.reasoning.graph.children[&b.id], [other.id]);
+    }
+
+    #[test]
+    fn labels_follow_interface_even_when_module_lacks_romans() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bible(dir.path(), "TST");
+        let s = services(dir.path());
+        let id = create_chain(&s, "names").unwrap().id;
+        add_node(
+            &s,
+            &id,
+            None,
+            vec![
+                reference(520, 1, Some(1), None),
+                reference(10, 1, Some(1), None),
+            ],
+            String::new(),
+        )
+        .unwrap();
+        for (language, rom, genesis) in [
+            (
+                crate::settings::InterfaceLanguage::Russian,
+                "Рим 1:1",
+                "Быт 1:1",
+            ),
+            (
+                crate::settings::InterfaceLanguage::English,
+                "Rom 1:1",
+                "Gen 1:1",
+            ),
+        ] {
+            s.settings.write().interface_language = language;
+            let v = load_chain(&s, &id).unwrap().unwrap();
+            assert_eq!(v.nodes[0].labels[0].label, rom);
+            assert_eq!(v.nodes[0].labels[1].label, genesis);
+        }
+    }
+
+    #[test]
+    fn unknown_labels_do_not_expose_internal_numbers() {
         let labels: HashMap<i64, String> = HashMap::new();
         assert_eq!(
             format_reference(&reference(777, 1, Some(1), None), &labels),
-            "Кн777 1:1"
+            "Неизвестная книга 1:1"
         );
     }
 

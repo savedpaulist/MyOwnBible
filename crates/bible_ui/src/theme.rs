@@ -669,6 +669,12 @@ pub fn apply(name: &str, cx: &mut App) {
             };
             Theme::update(cx, |theme| {
                 theme.apply_config(&config);
+                if cfg!(feature = "eink") {
+                    theme.cursor_blink = gpui_kit::component::input::CursorBlink::steady();
+                } else if cfg!(target_os = "android") {
+                    theme.cursor_blink = gpui_kit::component::input::CursorBlink::default()
+                        .with_idle_timeout(std::time::Duration::from_secs(5));
+                }
                 // A modal backdrop dims the workspace in both light and dark palettes.
                 theme.overlay = gpui_kit::hsla(0., 0., 0., 0.48);
                 // A single quiet scrollbar treatment across reading, lists,

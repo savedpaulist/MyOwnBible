@@ -50,10 +50,6 @@ use std::{
 
 use crate::frame_pacer::FramePacer;
 
-/// Longest the loop blocks with nothing due; a missed wakeup costs at most
-/// this much latency instead of a frozen app.
-const IDLE_POLL_CAP: Duration = Duration::from_secs(1);
-
 /// The refresh interval the pacer assumes: a frame slower than this stops
 /// waiting for vsyncs, and the clock fallback spaces frames by it. 60 Hz is
 /// the common case; a faster display only makes an overrunning frame wait
@@ -224,25 +220,20 @@ pub(crate) fn take_frame() -> bool {
     with_pacer(|pacer| pacer.take_frame(Instant::now())).unwrap_or(false)
 }
 
-/// How long the loop may block on its looper: zero with a frame due, up to
-/// the next delayed dispatcher task or the fallback frame otherwise, and
-/// never more than [`IDLE_POLL_CAP`]. `can_draw` is whether the loop would
-/// take a frame right now; while the window is inactive a due frame stays
-/// owed but must not keep the loop awake.
-pub(crate) fn poll_timeout(next_delayed_task: Option<Instant>, can_draw: bool) -> Duration {
+/// Sleep until input, a looper wake, or an actual deadline. An inactive
+/// window keeps its frame pending without waking the loop.
+pub(crate) fn poll_timeout(next_delayed_task: Option<Instant>, can_draw: bool) -> Option<Duration> {
     let now = Instant::now();
-    let mut timeout = IDLE_POLL_CAP;
-    if let Some(due) = next_delayed_task {
-        timeout = timeout.min(due.saturating_duration_since(now));
+    let task = next_delayed_task.map(|due| due.saturating_duration_since(now));
+    let frame = if can_draw {
+        with_pacer(|pacer| pacer.poll_timeout(now)).flatten()
+    } else {
+        None
+    };
+    if can_draw && OFF_THREAD_DEMAND.load(Ordering::Acquire) {
+        return Some(Duration::ZERO);
     }
-    if can_draw {
-        if let Some(Some(frame)) = with_pacer(|pacer| pacer.poll_timeout(now)) {
-            timeout = timeout.min(frame);
-        }
-    }
-    // The loops hand this to `ALooper_pollOnce` in whole milliseconds; round
-    // up so a sub-millisecond remainder does not become a zero-timeout spin.
-    Duration::from_millis(timeout.as_micros().div_ceil(1000) as u64)
+    crate::frame_pacer::looper_timeout(task, frame)
 }
 
 /// Wakes the loop from any thread so it notices work that arrived outside

@@ -599,9 +599,9 @@ impl QuestionsPanel {
         };
         for (index, link) in draft.links.iter().enumerate() {
             let reference = link.reference;
-            let label = book_labels
-                .get(&reference.book.0)
-                .cloned()
+            let label = crate::i18n::short_book(reference.book.0, cx)
+                .map(str::to_owned)
+                .or_else(|| book_labels.get(&reference.book.0).cloned())
                 .unwrap_or_else(|| format!("Кн. {}", reference.book.0));
             let label = format!("{label} {}:{}", reference.chapter, reference.verse);
             let row = h_flex()

@@ -67,8 +67,7 @@ pub struct WorkspaceView {
     /// чтение не опубликовало место (до открытия книги).
     location_label: Option<String>,
     /// Подпись индикатора фоновой индексации в Status bar («Индексируется
-    /// RST…», §6.6). Обновляется опросом — набор index_building живёт в
-    /// shell (без gpui), событий оттуда нет.
+    /// RST…», §6.6). Обновляется при изменении очереди.
     indexing_label: Option<String>,
     /// Активная вкладка чтения — цель роутинга ссылок в режиме
     /// reuse_current (§5.4). WeakEntity: закрытая вкладка не протекает,
@@ -196,6 +195,14 @@ impl WorkspaceView {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |_, window, cx| {
+            crate::sync::activation_changed(window.is_window_active(), cx);
+            #[cfg(target_os = "android")]
+            if window.is_window_active() {
+                crate::module_events::wake(cx);
+            }
+        })
+        .detach();
         if crate::mobile::is_mobile_layout() {
             let id = window.window_handle().window_id();
             // Menus, selects and dialogs resolve Escape first, even when focus
@@ -541,16 +548,10 @@ impl WorkspaceView {
         )
         .detach();
 
-        // Индикатор фоновой индексации в Status bar (§6.6): опрос раз в
-        // 500 мс — фоновый индексатор ведёт набор index_building
-        // и событий не шлёт (shell без GPUI). notify только при смене
-        // подписи, чтобы не дёргать render вхолостую.
+        let progress = crate::services::app_services(cx).index_building.clone();
         let indexing_task = cx.spawn_in(window, async move |this, window| {
             loop {
-                window
-                    .background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
+                let changed = progress.listen();
                 let updated = this.update_in(window, |this, _, cx| {
                     let label = Self::indexing_label(cx);
                     if label != this.indexing_label {
@@ -561,6 +562,7 @@ impl WorkspaceView {
                 if updated.is_err() {
                     break;
                 }
+                changed.await;
             }
         });
 

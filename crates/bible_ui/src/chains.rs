@@ -1,15 +1,6 @@
-//! Панель «Цепочки» (architecture.md §6.8, этап 12).
-//!
-//! Два режима, как в форке (`chains_panel.rs`):
-//!   * Список — все цепочки с числом узлов, фильтр, «+ Новая цепочка».
-//!   * Открытая цепочка — узлы в топопорядке с отступом по глубине,
-//!     пометки «слияние»/«ветвь», действия над узлом.
-//!
-//! Узлы можно вставлять до, после или между связанными узлами.
-//!
-//! Все данные — через сценарии shell::chains; после каждой мутации
-//! панель шлёт ChainsChanged, чтобы «Контекст» и чтение перечитали
-//! свои полосы и маркеры.
+//! Логический граф и чтение цепочки. Режимы используют один набор узлов.
+mod graph;
+use graph::GraphState;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{SelectableText, h_flex, v_flex};
@@ -33,7 +24,10 @@ use std::collections::HashMap;
 
 /// Где окажется узел после подтверждения формы.
 #[derive(Debug, Clone)]
-enum Placement {
+pub(crate) enum Placement {
+    Parallel {
+        anchor: String,
+    },
     /// Новый корень (без родителей).
     Root,
     /// Следствие узла (ребро parent -> новый).
@@ -53,6 +47,47 @@ enum Placement {
     },
 }
 
+impl Placement {
+    pub(crate) fn save(
+        &self,
+        services: &shell::AppServices,
+        chain: &str,
+        refs: Vec<Reference>,
+        assertion: String,
+    ) -> anyhow::Result<String> {
+        self.save_in(services, chain, refs, assertion, None)
+    }
+
+    fn save_in(
+        &self,
+        services: &shell::AppServices,
+        chain: &str,
+        refs: Vec<Reference>,
+        assertion: String,
+        module: Option<&ModuleId>,
+    ) -> anyhow::Result<String> {
+        let mut position = shell::chains::NewPosition {
+            module,
+            ..Default::default()
+        };
+        match self {
+            Self::Parallel { anchor } => position.parallel = Some(anchor),
+            Self::Root => {}
+            Self::Conclusion { parent } => position.source = Some(parent),
+            Self::Before { target } => position.target = Some(target),
+            Self::Between { source, target } => {
+                position.source = Some(source);
+                position.target = Some(target);
+            }
+            Self::Edit { node } => {
+                shell::chains::update_node(services, node, refs, assertion)?;
+                return Ok(node.clone());
+            }
+        }
+        Ok(shell::chains::create_at(services, chain, position, refs, assertion)?.id)
+    }
+}
+
 /// Раскрытая форма ввода узла (refs + утверждение).
 struct PendingForm {
     placement: Placement,
@@ -62,6 +97,7 @@ struct PendingForm {
 
 /// Открытая цепочка и её локальное UI-состояние.
 struct OpenChainState {
+    graph: GraphState,
     view: shell::chains::ChainView,
     renaming: bool,
     form: Option<PendingForm>,
@@ -142,7 +178,13 @@ impl ChainsPanel {
             cx.subscribe_in(
                 &navigation::bus(cx),
                 window,
-                |_, _, _: &navigation::SettingsChanged, _, cx| cx.notify(),
+                |this, _, _: &navigation::SettingsChanged, _, cx| {
+                    if let Some(id) = this.open.as_ref().map(|o| o.view.id.clone()) {
+                        this.reload_open(&id, cx);
+                    } else {
+                        cx.notify();
+                    }
+                },
             ),
             cx.subscribe_in(
                 &navigation::bus(cx),
@@ -257,6 +299,7 @@ impl ChainsPanel {
         match shell::chains::load_chain(app_services(cx), id) {
             Ok(Some(view)) => {
                 self.open = Some(OpenChainState {
+                    graph: GraphState::default(),
                     view,
                     renaming: false,
                     form: None,
@@ -480,8 +523,80 @@ impl ChainsPanel {
         cx.notify();
     }
 
-    /// Открыть форму добавления/правки узла.
     fn start_form(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(placement, Placement::Edit { .. })
+            || verse_preview::bible_modules(cx).is_empty()
+        {
+            self.manual_form(placement, window, cx);
+            return;
+        }
+        let Some(open) = &self.open else { return };
+        let title = match &placement {
+            Placement::Root => "Добавить стих",
+            Placement::Parallel { .. } => "Параллельный стих",
+            Placement::Before { .. } => "Добавить основание",
+            Placement::Conclusion { .. } => "Добавить следствие",
+            Placement::Between { .. } => "Вставить стих между узлами",
+            Placement::Edit { .. } => unreachable!(),
+        };
+        let chain = open.view.id.clone();
+        let preferred = open
+            .view
+            .bible_module
+            .clone()
+            .or_else(|| open.reading_module.clone());
+        let owner = cx.weak_entity();
+        crate::verse_picker::open_for_graph(
+            title,
+            preferred,
+            move |picked, assertion, cx| {
+                owner.update(cx, |this, cx| -> anyhow::Result<()> {
+                    anyhow::ensure!(
+                        this.open.as_ref().is_some_and(|o| o.view.id == chain),
+                        "Цепочка уже закрыта"
+                    );
+                    let r = picked.reference;
+                    let reference = Reference {
+                        book_number: r.book.0,
+                        chapter: r.chapter,
+                        verse: Some(r.verse),
+                        end_verse: r.end_verse,
+                    };
+                    let id = this.graph_change(cx, |services| {
+                        placement.save_in(
+                            services,
+                            &chain,
+                            vec![reference],
+                            assertion,
+                            Some(&picked.module),
+                        )
+                    })?;
+                    this.finish_change(&placement, id, cx);
+                    Ok(())
+                })?
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn finish_change(&mut self, placement: &Placement, id: String, cx: &mut Context<Self>) {
+        self.error = None;
+        if let Some(open) = &mut self.open {
+            if let Placement::Parallel { anchor } = placement {
+                if let Some(group) = open.view.reasoning.group.get(anchor) {
+                    open.graph.expanded.insert(group.clone());
+                }
+            }
+            open.graph.selected = Some(id);
+            open.graph.reveal.set(true);
+            open.graph.show_selected();
+            open.form = None;
+        }
+        navigation::notify_chains_changed(cx);
+    }
+
+    fn manual_form(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         let (refs_value, assertion_value) = match &placement {
             Placement::Edit { node } => {
@@ -555,38 +670,16 @@ impl ChainsPanel {
                 return;
             }
         };
+        if refs.is_empty() && assertion.is_empty() {
+            self.error = Some("Добавьте ссылку или утверждение.".into());
+            cx.notify();
+            return;
+        }
         let placement = form.placement.clone();
-        let result = match &placement {
-            Placement::Root => {
-                shell::chains::add_node(services, &chain_id, None, refs, assertion).map(|_| ())
-            }
-            Placement::Conclusion { parent } => {
-                shell::chains::add_node(services, &chain_id, Some(parent), refs, assertion)
-                    .map(|_| ())
-            }
-            Placement::Before { target } => {
-                shell::chains::insert_node(services, &chain_id, None, Some(target), refs, assertion)
-                    .map(|_| ())
-            }
-            Placement::Between { source, target } => shell::chains::insert_node(
-                services,
-                &chain_id,
-                Some(source),
-                Some(target),
-                refs,
-                assertion,
-            )
-            .map(|_| ()),
-            Placement::Edit { node } => shell::chains::update_node(services, node, refs, assertion),
-        };
-        match result {
-            Ok(()) => {
-                self.error = None;
-                if let Some(open) = &mut self.open {
-                    open.form = None;
-                }
-                navigation::notify_chains_changed(cx);
-            }
+        match self.graph_change(cx, |services| {
+            placement.save(services, &chain_id, refs, assertion)
+        }) {
+            Ok(id) => self.finish_change(&placement, id, cx),
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
                 cx.notify();
@@ -595,7 +688,9 @@ impl ChainsPanel {
     }
 
     fn delete_node(&mut self, node_id: &str, cx: &mut Context<Self>) {
-        if let Err(error) = shell::chains::delete_node(app_services(cx), node_id) {
+        if let Err(error) =
+            self.graph_change(cx, |services| shell::chains::delete_node(services, node_id))
+        {
             self.error = Some(format!("{error:#}"));
             cx.notify();
             return;
@@ -823,7 +918,7 @@ impl ChainsPanel {
     fn render_node(
         &self,
         view: &shell::chains::ChainNodeView,
-        form_under: Option<&PendingForm>,
+        reading: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (muted, border, accent_bg) = {
@@ -834,7 +929,6 @@ impl ChainsPanel {
                 theme.accent.opacity(0.12),
             )
         };
-        let indent = px(14. * view.depth as f32);
 
         let preview = self
             .open
@@ -1002,67 +1096,108 @@ impl ChainsPanel {
                     })),
             );
 
+        let anchor = view.node.id.clone();
+        let has_input = self.open.as_ref().is_some_and(|o| {
+            o.view
+                .reasoning
+                .graph
+                .parents
+                .contains_key(&o.view.reasoning.group[&anchor])
+        });
+        let actions = v_flex()
+            .w_full()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().accent.opacity(0.55))
+            .bg(cx.theme().accent.opacity(0.08))
+            .child(
+                Button::new(SharedString::from(format!("chain-parallel-{anchor}")))
+                    .label("= Параллельный стих")
+                    .h(px(42.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_form(
+                            Placement::Parallel {
+                                anchor: anchor.clone(),
+                            },
+                            window,
+                            cx,
+                        )
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("chain-add-before-{before_id}")))
+                    .h(px(42.))
+                    .label(if has_input {
+                        "+ Недостающая часть"
+                    } else {
+                        "↑ Основание"
+                    })
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr_static("Добавить предпосылку перед узлом"))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_form(
+                            Placement::Before {
+                                target: before_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("chain-add-after-{node_id}")))
+                    .label("↓ Следствие")
+                    .h(px(42.))
+                    .when(!crate::mobile::is_mobile_layout(), |item| {
+                        item.tooltip(crate::i18n::tr_static("Добавить следствие после узла"))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_form(
+                            Placement::Conclusion {
+                                parent: node_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+            );
         let mut column = v_flex()
             .w_full()
             .gap_1()
-            .child(node_actions)
             .child(chips)
-            .child(self.render_module_picker(Some(view), cx))
+            .when(!reading, |el| el.child(node_actions).child(actions))
+            .when(!reading, |el| {
+                el.child(self.render_module_picker(Some(view), cx))
+            })
             .child(
                 div()
-                    .text_size(px(crate::ui_scale::left_font_size(cx, 14.0)))
+                    .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
                     .child(SelectableText::new(assertion_id, assertion).document_order(1)),
             )
-            .child(markers)
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .p_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().accent.opacity(0.55))
-                    .bg(cx.theme().accent.opacity(0.08))
-                    .child(
-                        Button::new(SharedString::from(format!("chain-add-before-{before_id}")))
-                            .xsmall()
-                            .label(crate::i18n::tr_static("Добавить причину"))
-                            .when(!crate::mobile::is_mobile_layout(), |item| {
-                                item.tooltip(crate::i18n::tr_static(
-                                    "Добавить предпосылку перед узлом",
-                                ))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_form(
-                                    Placement::Before {
-                                        target: before_id.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("chain-add-after-{node_id}")))
-                            .xsmall()
-                            .label(crate::i18n::tr_static("Добавить следствие"))
-                            .when(!crate::mobile::is_mobile_layout(), |item| {
-                                item.tooltip(crate::i18n::tr_static(
-                                    "Добавить следствие после узла",
-                                ))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_form(
-                                    Placement::Conclusion {
-                                        parent: node_id.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
+            .child(markers);
+        for (source, target, label) in outgoing.filter(|_| !reading) {
+            let from = source.clone();
+            let to = target.clone();
+            column = column.child(
+                Button::new(SharedString::from(format!("unlink-{from}-{to}")))
+                    .small()
+                    .ghost()
+                    .label(format!("Убрать связь → {label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match this.graph_change(cx, |services| {
+                            shell::chains::disconnect(services, &from, &to)
+                        }) {
+                            Ok(()) => navigation::notify_chains_changed(cx),
+                            Err(e) => {
+                                this.error = Some(e.to_string());
+                                cx.notify();
+                            }
+                        }
+                    })),
             );
-        for (source, target, label) in outgoing {
             column = column.child(
                 Button::new(SharedString::from(format!("chain-split-{source}-{target}")))
                     .xsmall()
@@ -1084,13 +1219,9 @@ impl ChainsPanel {
                     })),
             );
         }
-        if let Some(form) = form_under {
-            column = column.child(self.render_form(form, cx));
-        }
 
         div()
             .w_full()
-            .pl(indent)
             .py_1()
             .child(
                 div()
@@ -1105,10 +1236,7 @@ impl ChainsPanel {
     }
 
     fn render_open(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (muted, border, danger) = {
-            let theme = cx.theme();
-            (theme.muted_foreground, theme.border, theme.danger)
-        };
+        let (border, danger) = (cx.theme().border, cx.theme().danger);
         if self.open.is_none() {
             return self.render_index(cx);
         }
@@ -1199,71 +1327,11 @@ impl ChainsPanel {
                     })),
             );
 
-        // Форма нового корня живёт над списком; формы узлов — под своим узлом.
-        let root_form = open
-            .form
-            .as_ref()
-            .filter(|form| matches!(form.placement, Placement::Root));
-
-        let mut nodes_column = v_flex()
-            .w_full()
-            .p_2()
-            .gap_1()
-            .child(self.render_module_picker(None, cx));
-        nodes_column = nodes_column.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("chain-add-root")
-                        .xsmall()
-                        .icon(gpui_kit::assets::IconName::Plus)
-                        .label(crate::i18n::tr_static("+ Узел").trim_start_matches("+ "))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_form(Placement::Root, window, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
-                        .text_color(muted)
-                        .child(format!("узлов: {}", open.view.nodes.len())),
-                ),
-        );
-        if let Some(form) = root_form {
-            nodes_column = nodes_column.child(self.render_form(form, cx));
-        }
-        if open.view.nodes.is_empty() && root_form.is_none() {
-            nodes_column = nodes_column.child(
-                div()
-                    .py_3()
-                    .text_size(px(crate::ui_scale::left_font_size(cx, 14.0)))
-                    .text_color(muted)
-                    .child(crate::i18n::tr_static(
-                        "Пустая цепочка. Добавьте первый узел — ссылку на стих и утверждение.",
-                    )),
-            );
-        }
-        for view in &open.view.nodes {
-            let form_under = open.form.as_ref().filter(|form| match &form.placement {
-                Placement::Conclusion { parent } => parent == &view.node.id,
-                Placement::Before { target } => target == &view.node.id,
-                Placement::Between { source, .. } => source == &view.node.id,
-                Placement::Edit { node } => node == &view.node.id,
-                Placement::Root => false,
-            });
-            nodes_column = nodes_column.child(self.render_node(view, form_under, cx));
-        }
-
-        let mut column = v_flex().size_full().min_h_0().child(header).child(
-            div()
-                .id("chains-open-scroll")
-                .flex_1()
-                .min_h_0()
-                .child(nodes_column)
-                .overflow_y_scrollbar(),
-        );
+        let mut column = v_flex()
+            .size_full()
+            .min_h_0()
+            .child(header)
+            .child(self.graph_body(open, cx));
         if let Some(error) = &self.error {
             column = column.child(
                 div()

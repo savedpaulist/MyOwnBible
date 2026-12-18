@@ -83,7 +83,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     sync::{
-        atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicPtr, AtomicU32, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -105,11 +105,6 @@ static COMMANDS: Mutex<Vec<Command>> = Mutex::new(Vec::new());
 
 /// Set once the render thread is running; guards against a second spawn.
 static STARTED: OnceLock<()> = OnceLock::new();
-
-/// Surface-destroy requests posted by [`surface_destroyed`], and how many of them the
-/// render thread has handled. Each caller waits until its own request is handled.
-static DESTROYS_REQUESTED: AtomicU64 = AtomicU64::new(0);
-static DESTROYS_HANDLED: AtomicU64 = AtomicU64::new(0);
 
 /// Scale factor of the current surface (`f32` bits), for the platform-view hit test
 /// in [`motion_event`], which runs on the Java UI thread and must not touch the window.
@@ -135,6 +130,7 @@ enum Command {
     },
     SurfaceDestroyed {
         host: HostId,
+        released: std::sync::mpsc::Sender<()>,
         /// The `ANativeWindow` being destroyed, when the host knows it. Lets a late destroy
         /// of a surface the window has already moved off be told apart from the live one.
         surface: Option<usize>,
@@ -457,7 +453,7 @@ fn render_thread(launch: Launch) {
                 } => {
                     on_surface_created(&platform, host, window, scale, &mut app);
                 }
-                Command::SurfaceDestroyed { host, surface } => {
+                Command::SurfaceDestroyed { host, surface, released } => {
                     // A host that shows one window through several `SurfaceView`s (one per
                     // page, the window following whichever page is on top) sees the new page's
                     // `surfaceCreated` *before* the old page's `surfaceDestroyed`: Android
@@ -468,7 +464,7 @@ fn render_thread(launch: Launch) {
                     let current = CURRENT_SURFACE.load(Ordering::SeqCst) as usize;
                     if surface.is_some_and(|gone| app.attached == Some(host) && gone != current) {
                         log::info!("gpui-main: host {host} lost a surface it had already left");
-                        DESTROYS_HANDLED.fetch_add(1, Ordering::SeqCst);
+                        let _ = released.send(());
                         continue;
                     }
                     if let Some(win) = app.windows.get(&host) {
@@ -479,7 +475,7 @@ fn render_thread(launch: Launch) {
                         app.attached = None;
                         CURRENT_SURFACE.store(std::ptr::null_mut(), Ordering::SeqCst);
                     }
-                    DESTROYS_HANDLED.fetch_add(1, Ordering::SeqCst);
+                    let _ = released.send(());
                 }
                 Command::HostDestroyed { host } => {
                     app.failed.remove(&host);
@@ -566,7 +562,7 @@ fn render_thread(launch: Launch) {
         // SAFETY: called only from the thread that owns this looper.
         unsafe {
             ndk_sys::ALooper_pollOnce(
-                timeout.as_millis().min(i32::MAX as u128) as i32,
+                timeout.map_or(-1, |delay| delay.as_millis() as i32),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -830,26 +826,14 @@ pub fn surface_destroyed_for(host: HostId, surface: *mut ndk_sys::ANativeWindow)
 }
 
 fn surface_destroyed_inner(host: HostId, surface: Option<usize>) {
-    // Commands are handled in order, so once the handled count reaches this request's
-    // number, this destroy has been handled. A single flag set here and cleared by
-    // `SurfaceCreated` could still read "released" from an earlier destroy while a
-    // `SurfaceCreated` posted before this one sits unhandled in the queue, letting the
-    // `Surface` go while the render thread is about to draw into it. Numbering relies
-    // on every caller being on the Java UI thread, as `SurfaceHolder.Callback` is.
-    let request = DESTROYS_REQUESTED.fetch_add(1, Ordering::SeqCst) + 1;
-    post(Command::SurfaceDestroyed { host, surface });
+    // Each acknowledgement belongs to exactly one surface destruction.
+    let (released, completion) = std::sync::mpsc::channel();
+    post(Command::SurfaceDestroyed { host, surface, released });
 
     // Bounded wait: a stuck render thread must not turn into an ANR. 2 s is far below
     // the 5 s input-dispatch timeout while being far above a worst-case frame.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while DESTROYS_HANDLED.load(Ordering::SeqCst) < request {
-        if std::time::Instant::now() >= deadline {
-            log::error!(
-                "gpui-main: timed out waiting for the render thread to release the surface"
-            );
-            return;
-        }
-        std::thread::sleep(Duration::from_micros(200));
+    if let Err(error) = completion.recv_timeout(Duration::from_secs(2)) {
+        log::error!("gpui-main: waiting for render thread to release surface: {error}");
     }
 }
 

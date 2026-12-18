@@ -29,6 +29,45 @@ pub struct CurrentLocation {
     pub verse: u16,
 }
 
+#[derive(Default)]
+pub struct IndexProgress {
+    pending: Mutex<HashSet<String>>,
+    changed: event_listener::Event,
+}
+
+impl IndexProgress {
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, HashSet<String>> {
+        self.pending.lock()
+    }
+
+    pub fn listen(&self) -> event_listener::EventListener {
+        self.changed.listen()
+    }
+
+    pub(crate) fn update(&self, edit: impl FnOnce(&mut HashSet<String>) -> bool) -> bool {
+        let changed = edit(&mut self.pending.lock());
+        if changed {
+            self.changed.notify(usize::MAX);
+        }
+        changed
+    }
+
+    pub async fn wait_for_completion(&self, modules: &[String]) {
+        loop {
+            // Subscribe before checking, including when a job finishes during a query.
+            let event = self.listen();
+            let waiting = {
+                let pending = self.lock();
+                !modules.is_empty() && modules.iter().all(|id| pending.contains(id))
+            };
+            if !waiting {
+                return;
+            }
+            event.await;
+        }
+    }
+}
+
 /// Все сервисы приложения. Создаётся один раз в main до открытия окна.
 pub struct AppServices {
     /// Настройки (settings.json). RwLock: экран настроек правит их на лету
@@ -52,7 +91,7 @@ pub struct AppServices {
     pub search_index: RwLock<Option<Arc<mybible::SearchIndex>>>,
     /// Модули, индекс которых прямо сейчас перестраивается (in-flight
     /// guard: два потока не строят один модуль одновременно).
-    pub index_building: Arc<Mutex<HashSet<String>>>,
+    pub index_building: Arc<IndexProgress>,
     /// Индекс заметок (notes_dir/notes.db). None — notes_dir не задан
     /// в настройках или индекс не открылся (ошибка в логе).
     /// Заменяется целиком при смене notes_dir в настройках.
@@ -125,7 +164,7 @@ impl AppServices {
             chains,
             tags,
             search_index: RwLock::new(search_index),
-            index_building: Arc::new(Mutex::new(HashSet::new())),
+            index_building: Default::default(),
             notes: RwLock::new(notes),
             _notes_watcher: Mutex::new(notes_watcher),
         }
@@ -642,8 +681,45 @@ impl RawVerseItem {
     }
 }
 
+/// References follow the UI language even when the text comes from a partial translation.
+pub(crate) fn book_labels(services: &AppServices) -> std::collections::HashMap<i64, String> {
+    let english =
+        services.settings.read().interface_language == crate::settings::InterfaceLanguage::English;
+    let mut labels = std::collections::HashMap::new();
+    for &(number, _) in bible_domain::book_aliases::BOOK_ALIASES {
+        if let Some((_, short)) = bible_domain::book_aliases::display_names(number, english) {
+            labels.insert(number, short.to_owned());
+        }
+    }
+    for entry in services.registry.lock().book_entries() {
+        if let Some((_, short)) = localized_names(entry, english) {
+            labels.insert(entry.book_number, short.to_owned());
+        } else if !entry.short_name.trim().is_empty() {
+            labels.insert(entry.book_number, entry.short_name.clone());
+        } else if !entry.long_name.trim().is_empty() {
+            labels.insert(entry.book_number, entry.long_name.clone());
+        }
+    }
+    labels
+}
+
+/// Some imports use a different book numbering. Trust the title only if
+/// both independent name fields resolve to the same book.
+pub fn localized_names(
+    entry: &crate::BookEntry,
+    english: bool,
+) -> Option<(&'static str, &'static str)> {
+    use bible_domain::book_aliases::{display_names, lookup};
+    let number = match (lookup(&entry.short_name), lookup(&entry.long_name)) {
+        (Some(short), Some(long)) if short == long => short,
+        _ => entry.book_number,
+    };
+    display_names(number, english)
+}
+
 fn book_names(
     registry: &mut ModuleRegistry,
+    english: bool,
     module: &ModuleId,
     book: BookNumber,
 ) -> (String, String) {
@@ -651,6 +727,13 @@ fn book_names(
         .books_of(module)
         .into_iter()
         .find(|entry| entry.book_number == book.0);
+    let names = match &book_entry {
+        Some(entry) => localized_names(entry, english),
+        None => bible_domain::book_aliases::display_names(book.0, english),
+    };
+    if let Some((full, short)) = names {
+        return (full.to_owned(), short.to_owned());
+    }
     let title = book_entry
         .as_ref()
         .map(|entry| entry.long_name.clone())
@@ -668,7 +751,9 @@ pub fn book_index(
     module: &ModuleId,
     book: BookNumber,
 ) -> Result<BookViewModel<(u16, u16)>> {
-    let (title, book_short) = book_names(&mut services.registry.lock(), module, book);
+    let english =
+        services.settings.read().interface_language == crate::settings::InterfaceLanguage::English;
+    let (title, book_short) = book_names(&mut services.registry.lock(), english, module, book);
     let items = services.registry.verse_index(module, book)?;
     anyhow::ensure!(
         !items.is_empty(),
@@ -691,9 +776,11 @@ pub fn open_raw_book(
     book: BookNumber,
 ) -> Result<BookViewModel<RawVerseItem>> {
     let options = services.parse_options();
+    let english =
+        services.settings.read().interface_language == crate::settings::InterfaceLanguage::English;
     let mut registry = services.registry.lock();
 
-    let (title, book_short) = book_names(&mut registry, module, book);
+    let (title, book_short) = book_names(&mut registry, english, module, book);
     let rows = registry.verses_of_book(module, book)?;
     anyhow::ensure!(
         !rows.is_empty(),
@@ -724,6 +811,24 @@ pub fn open_raw_book(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn index_notifications_wake_all_waiters_only_on_changes() {
+        use event_listener::Listener;
+        let progress = super::IndexProgress::default();
+        let first = progress.listen();
+        let second = progress.listen();
+        let timeout = std::time::Duration::from_secs(1);
+        progress.update(|set| set.insert("T".into()));
+        assert!(first.wait_timeout(timeout).is_some());
+        assert!(second.wait_timeout(timeout).is_some());
+        let unchanged = progress.listen();
+        progress.update(|set| set.insert("T".into()));
+        assert!(unchanged.wait_timeout(std::time::Duration::ZERO).is_none());
+        let done = progress.listen();
+        progress.update(|set| set.remove("T"));
+        assert!(done.wait_timeout(timeout).is_some());
+    }
+
     use super::*;
     use std::path::Path;
 
@@ -846,7 +951,7 @@ mod tests {
             chains: None,
             tags: None,
             search_index: Default::default(),
-            index_building: Arc::new(Mutex::new(HashSet::new())),
+            index_building: Default::default(),
             notes: RwLock::new(None),
             _notes_watcher: Mutex::new(None),
         }

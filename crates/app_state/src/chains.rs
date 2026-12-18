@@ -202,6 +202,21 @@ impl SqliteChainStore {
         source: Option<&str>,
         target: Option<&str>,
     ) -> Result<()> {
+        self.insert_placed(node, source, target, None, None)
+    }
+
+    pub fn insert_placed(
+        &self,
+        node: &ChainNode,
+        source: Option<&str>,
+        target: Option<&str>,
+        parallel: Option<&str>,
+        module: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            parallel.is_none() || (source.is_none() && target.is_none()),
+            "Параллельное свидетельство не может разрывать связь"
+        );
         self.db.with(|conn| conn.with_savepoint("insert_chain_node", || {
             let existing: Option<i64> =
                 conn.select_row_bound("SELECT 1 FROM chain_nodes WHERE id = ?")?(node.id.as_str())?;
@@ -219,7 +234,14 @@ impl SqliteChainStore {
                 ensure!(existing.is_some(), "Связь между узлами уже изменена.");
                 conn.exec_bound("DELETE FROM chain_edges WHERE source_node_id = ? AND target_node_id = ?")?((source, target))?;
             }
+            let group=if let Some(anchor)=parallel{
+                let key:Option<String>=conn.select_row_bound(
+                    "SELECT COALESCE(parallel_group,id) FROM chain_nodes WHERE id=? AND chain_id=?"
+                )?((anchor,node.chain_id.as_str()))?;
+                Some(key.ok_or_else(||anyhow::anyhow!("Основание не найдено"))?)
+            }else{None};
             Self::write_node(conn, node)?;
+            conn.exec_bound("UPDATE chain_nodes SET parallel_group=?,bible_module=? WHERE id=?")?((group.as_deref(),module,node.id.as_str()))?;
             let mut insert_edge = conn.exec_bound(
                 "INSERT INTO chain_edges (chain_id, source_node_id, target_node_id, created_at)
                  VALUES (?, ?, ?, ?)",
@@ -228,6 +250,67 @@ impl SqliteChainStore {
             for (from, to) in source.map(|source| (source, id)).into_iter().chain(target.map(|target| (id, target))) {
                 insert_edge((node.chain_id.as_str(), from, to, node.created_at))?;
             }
+            Ok(())
+        }))
+    }
+
+    pub fn snapshot(&self, id: &str) -> Result<crate::sync_data::Record> {
+        self.db
+            .with(|conn| crate::sync_data::chain_record(conn, id))
+    }
+
+    pub fn restore(
+        &self,
+        before: &crate::sync_data::Record,
+        after: &crate::sync_data::Record,
+    ) -> Result<()> {
+        ensure!(
+            before.key == after.key && before.key.kind == crate::sync_data::Kind::Chain,
+            "Другая цепочка"
+        );
+        ensure!(
+            self.db
+                .sync_replace(&before.key, Some(&after.value), Some(&before.value))?,
+            "Цепочка изменилась. Отмена недоступна."
+        );
+        Ok(())
+    }
+
+    pub fn parallel_groups(
+        &self,
+        chain: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        self.db.with(|conn|{
+            let rows: Vec<(String,String)>=conn.select_bound(
+                "SELECT id,parallel_group FROM chain_nodes WHERE chain_id=? AND parallel_group IS NOT NULL"
+            )?(chain)?;
+            Ok(rows.into_iter().collect())
+        })
+    }
+
+    pub fn insert_parallel(&self, node: &ChainNode, anchor: &str) -> Result<()> {
+        self.insert_placed(node, None, None, Some(anchor), None)
+    }
+
+    /// Check reachability on logical groups inside the same write transaction.
+    pub fn connect(&self, chain: &str, source: &str, target: &str) -> Result<()> {
+        self.db.with(|conn|conn.with_savepoint("chain_connect",||{
+            let allowed:Option<i64>=conn.select_row_bound(
+                "WITH RECURSIVE nodes AS (
+                    SELECT id,COALESCE(parallel_group,id) AS g FROM chain_nodes WHERE chain_id=?1
+                 ), links(a,b) AS (
+                    SELECT s.g,t.g FROM chain_edges e
+                    JOIN nodes s ON s.id=e.source_node_id JOIN nodes t ON t.id=e.target_node_id
+                 ), reachable(g) AS (
+                    SELECT g FROM nodes WHERE id=?3 UNION
+                    SELECT b FROM links JOIN reachable ON a=reachable.g
+                 )
+                 SELECT 1 FROM nodes s,nodes t WHERE s.id=?2 AND t.id=?3
+                 AND NOT EXISTS(SELECT 1 FROM reachable WHERE g=s.g)
+                 AND NOT EXISTS(SELECT 1 FROM links WHERE a=s.g AND b=t.g)"
+            )?((chain,source,target))?;
+            ensure!(allowed.is_some(),"Связь уже существует, образует цикл или узел недоступен.");
+            conn.exec_bound("INSERT INTO chain_edges(chain_id,source_node_id,target_node_id,created_at) VALUES(?,?,?,?)")?((chain,source,target,now_unix()))?;
             Ok(())
         }))
     }
@@ -316,6 +399,55 @@ mod tests {
             updated_at: 200,
             sort_key: 100,
         }
+    }
+
+    #[test]
+    fn group_survives_sync_and_undo_rejects_stale_snapshot() {
+        let db = store();
+        db.chain_upsert("g", "test").unwrap();
+        db.node_upsert(&sample_node("a", "g", vec![])).unwrap();
+        let before = db.snapshot("g").unwrap();
+        db.insert_parallel(&sample_node("b", "g", vec![]), "a")
+            .unwrap();
+        db.insert_node(&sample_node("c", "g", vec![]), Some("a"), None)
+            .unwrap();
+        let after = db.snapshot("g").unwrap();
+        let copy = store();
+        assert!(
+            copy.db
+                .sync_replace(&after.key, None, Some(&after.value))
+                .unwrap()
+        );
+        assert_eq!(copy.parallel_groups("g").unwrap()["b"], "a");
+        assert_eq!(copy.edges_for_chain("g").unwrap().len(), 1);
+        copy.restore(&before, &after).unwrap();
+        assert_eq!(copy.snapshot("g").unwrap(), before);
+        db.chain_upsert("g", "new title").unwrap();
+        assert!(db.restore(&before, &after).is_err());
+    }
+
+    #[test]
+    fn parallel_links_are_checked_as_a_group() {
+        let db = store();
+        db.chain_upsert("g", "test").unwrap();
+        for id in ["a", "c", "d"] {
+            db.node_upsert(&sample_node(id, "g", vec![])).unwrap();
+        }
+        db.insert_parallel(&sample_node("b", "g", vec![]), "a")
+            .unwrap();
+        assert_eq!(db.parallel_groups("g").unwrap()["b"], "a");
+        db.connect("g", "a", "c").unwrap();
+        db.connect("g", "c", "d").unwrap();
+        for (x, y) in [("b", "c"), ("a", "b"), ("d", "b"), ("c", "c")] {
+            assert!(db.connect("g", x, y).is_err());
+        }
+        assert!(
+            db.insert_parallel(&sample_node("z", "g", vec![]), "unknown")
+                .is_err()
+        );
+        assert!(db.node_get("z").unwrap().is_none());
+        db.edge_delete("a", "c").unwrap();
+        db.connect("g", "d", "b").unwrap();
     }
 
     #[test]

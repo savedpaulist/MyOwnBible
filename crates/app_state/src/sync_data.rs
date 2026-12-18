@@ -97,6 +97,7 @@ const NODES: Table = Table {
         "updated_at",
         "sort_key",
         "bible_module",
+        "parallel_group",
     ],
     key: &["id"],
 };
@@ -386,6 +387,14 @@ impl StateDb {
             .context("Неизвестный тип записи")?;
         self.with(|db| compare_and_replace(db, table, key, expected, target))
     }
+}
+
+pub(crate) fn chain_record(db: &Connection, id: &str) -> Result<Record> {
+    let key = serde_json::to_string(&[id])?;
+    let (key, value) = select_records(db, Kind::Chain, &CHAINS, Some(&key))?
+        .pop_first()
+        .context("Цепочка удалена")?;
+    Ok(Record { key, value })
 }
 
 pub(crate) fn question_record(db: &Connection, id: &str) -> Result<Option<Value>> {

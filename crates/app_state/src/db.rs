@@ -20,7 +20,7 @@ use crate::paths;
 
 /// Актуальная версия схемы. Поднимаем при изменении DDL; миграции —
 /// пронумерованные блоки в `SCHEMA`.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Миграция v1: аннотации и комментарии к стихам (§4.2.2).
 const MIGRATION_V1: &str = "
@@ -227,6 +227,7 @@ impl StateDb {
                 (4, MIGRATION_V4),
                 (5, MIGRATION_V5),
                 (6, MIGRATION_V6),
+                (7, "ALTER TABLE chain_nodes ADD COLUMN parallel_group TEXT"),
             ] {
                 if version < migration_version {
                     for statement in sql.split(';').map(str::trim).filter(|sql| !sql.is_empty()) {

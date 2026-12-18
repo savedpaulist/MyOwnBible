@@ -137,6 +137,8 @@ impl ReadingPlanPanel {
             self.plan.module = Some(module.0);
             if let Err(error) = shell::reading_plan::save(&self.plan) {
                 self.error = Some(format!("Не удалось сохранить модуль: {error:#}"));
+            } else {
+                crate::sync::local_edit(cx);
             }
         }
         cx.notify();
@@ -180,6 +182,7 @@ impl ReadingPlanPanel {
         }
         match shell::reading_plan::save(&draft) {
             Ok(()) => {
+                crate::sync::local_edit(cx);
                 self.plan = draft;
                 self.draft = None;
                 self.section_name_inputs.clear();
@@ -557,9 +560,9 @@ impl ReadingPlanPanel {
             for book in &section.books {
                 let book_number = *book;
                 let section_names = section_names.clone();
-                let label = labels
-                    .get(book)
-                    .cloned()
+                let label = crate::i18n::short_book(*book, cx)
+                    .map(str::to_owned)
+                    .or_else(|| labels.get(book).cloned())
                     .unwrap_or_else(|| format!("Книга {book}"));
                 let weak = cx.weak_entity();
                 books = books.child(

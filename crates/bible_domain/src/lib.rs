@@ -7,6 +7,7 @@
 pub mod annotations;
 pub mod book_aliases;
 pub mod chains;
+pub mod reasoning;
 pub mod content;
 pub mod ids;
 pub mod interlinear;

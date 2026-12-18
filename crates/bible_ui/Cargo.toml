@@ -11,6 +11,7 @@ eink = []
 
 [dependencies]
 async-channel = "2.5"
+notify = "8"
 gpui-kit = "0.10.0"
 shell.workspace = true
 bible_domain.workspace = true
@@ -25,3 +26,10 @@ chrono.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 gpui-mobile = { package = "gpui-pre-mobile", path = "../../vendor/gpui-mobile", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.6.1"
+core-foundation = "0.9.4"

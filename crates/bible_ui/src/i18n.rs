@@ -28,6 +28,11 @@ pub fn is_english(cx: &App) -> bool {
         == shell::settings::InterfaceLanguage::English
 }
 
+/// Book names in references follow the interface, even for an original-language module.
+pub fn short_book(number: i64, cx: &App) -> Option<&'static str> {
+    bible_domain::book_aliases::display_names(number, is_english(cx)).map(|(_, short)| short)
+}
+
 pub fn tr(cx: &App, russian: &'static str) -> SharedString {
     if !is_english(cx) {
         return russian.into();
@@ -247,6 +252,7 @@ fn english(russian: &str) -> &str {
         "Экспортировать…" => "Export…",
         "Импортировать…" => "Import…",
         "Google Drive подключён" => "Google Drive connected",
+        "Есть неотправленные изменения" => "Changes pending upload",
         "Выполняется…" => "Working…",
         "Google Drive отключён" => "Google Drive disconnected",
         "Подключить Google Drive" => "Connect Google Drive",
@@ -385,7 +391,9 @@ fn english(russian: &str) -> &str {
             "Export creates a folder with Markdown notes and bibleown.json. Google Drive is not required for export or import."
         }
         "Ширина колонки чтения" => "Reading column width",
-        "Межстрочный интервал" | "Межстрочное расстояние" => "Line spacing",
+        "Межстрочный интервал" | "Межстрочное расстояние" => {
+            "Line spacing"
+        }
         "Между столбиками" => "Column gap",
         "Семейство шрифта" => "Font family",
         "Размер шрифта" => "Font size",

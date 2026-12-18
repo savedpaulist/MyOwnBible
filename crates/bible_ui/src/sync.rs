@@ -12,14 +12,20 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use shell::sync::SyncService;
+use shell::sync::{SyncService, Trigger};
 
 use crate::{navigation, services::app_services};
+
+mod network;
 
 struct SyncUi {
     service: Arc<SyncService>,
     running: bool,
     message: Option<String>,
+    debounce: Option<Task<()>>,
+    pending: Option<Trigger>,
+    notes: Option<shell::notes::NotesSubscription>,
+    _network: network::Monitor,
 }
 
 impl Global for SyncUi {}
@@ -34,27 +40,61 @@ fn foreground() -> bool {
     true
 }
 
-fn auto_sync_delay(failures: u32) -> Duration {
-    let seconds = if cfg!(feature = "eink") { 180 } else { 45 };
-    Duration::from_secs((seconds << failures.min(5)).min(900))
+// A refresh also uploads local edits. Bursts during an in-flight operation
+// collapse into a single follow-up, preserving any explicit refresh.
+fn enqueue(pending: &mut Option<Trigger>, trigger: Trigger) {
+    if *pending != Some(Trigger::Refresh) {
+        *pending = Some(trigger);
+    }
 }
 
 #[core::prelude::v1::test]
-fn background_retry_delay_is_bounded() {
-    let base = auto_sync_delay(0);
-    assert_eq!(base.as_secs(), if cfg!(feature = "eink") { 180 } else { 45 });
-    assert_eq!(auto_sync_delay(1), base * 2);
-    assert_eq!(auto_sync_delay(100), Duration::from_secs(900));
+fn pending_edits_coalesce_and_cannot_cancel_a_refresh() {
+    let mut pending = None;
+    for _ in 0..10 {
+        enqueue(&mut pending, Trigger::LocalEdit);
+    }
+    assert_eq!(pending, Some(Trigger::LocalEdit));
+    enqueue(&mut pending, Trigger::Refresh);
+    enqueue(&mut pending, Trigger::LocalEdit);
+    assert_eq!(pending.take(), Some(Trigger::Refresh));
+    assert!(pending.is_none());
+    enqueue(&mut pending, Trigger::LocalEdit);
+    assert_eq!(pending.take(), Some(Trigger::LocalEdit));
 }
 
 pub(crate) fn init(cx: &mut App) {
     let data = app_services(cx);
     let service = SyncService::for_services(data);
+    let (monitor, restored) = network::watch();
     cx.set_global(SyncUi {
         service: service.clone(),
         running: true,
         message: None,
+        debounce: None,
+        pending: None,
+        notes: None,
+        _network: monitor,
     });
+    cx.spawn(async move |cx| {
+        while restored.recv().await.is_ok() {
+            cx.update(|cx| {
+                let status = cx.global::<SyncUi>().service.status();
+                if status.connected && status.pending_upload {
+                    // The local-edit path rechecks the journal before contacting
+                    // Drive if a running sync has already drained the queue.
+                    local_edit(cx);
+                }
+            });
+        }
+    })
+    .detach();
+    bind_notes(cx);
+    cx.subscribe(
+        &navigation::bus(cx),
+        |_, _: &navigation::ReadingPlanChanged, cx| local_edit(cx),
+    )
+    .detach();
     cx.spawn(async move |cx| {
         let initializer = service.clone();
         let result = cx
@@ -66,30 +106,102 @@ pub(crate) fn init(cx: &mut App) {
                 service.report_error(&error);
             }
             cx.global_mut::<SyncUi>().running = false;
-            if foreground() && service.status().connected {
-                sync_now(cx);
-            } else {
-                cx.refresh_windows();
-            }
+            sync_now(cx);
+            cx.refresh_windows();
         });
-        let mut failures = 0;
-        loop {
-            let status = service.status();
-            failures = if cfg!(target_os = "android") && status.connected && status.error.is_some()
-            {
-                failures + 1
-            } else {
-                0
-            };
-            cx.background_executor()
-                .timer(auto_sync_delay(failures))
-                .await;
-            if foreground() && service.status().connected {
-                cx.update(sync_now);
-            }
+    })
+    .detach();
+}
+
+pub(crate) fn bind_notes(cx: &mut App) {
+    let (sender, receiver) = async_channel::bounded(1);
+    let subscription = shell::notes::current(app_services(cx)).map(|notes| {
+        notes.subscribe(move |_| {
+            let _ = sender.try_send(());
+        })
+    });
+    cx.global_mut::<SyncUi>().notes = subscription;
+    // Replacing the subscription drops the old sender and ends its task.
+    cx.spawn(async move |cx| {
+        while receiver.recv().await.is_ok() {
+            cx.update(local_edit);
         }
     })
     .detach();
+}
+
+pub(crate) fn local_edit(cx: &mut App) {
+    request(Trigger::LocalEdit, cx);
+}
+
+fn request(trigger: Trigger, cx: &mut App) {
+    let Some(ui) = cx.try_global::<SyncUi>() else {
+        return;
+    };
+    if !ui.service.status().connected {
+        return;
+    }
+    enqueue(&mut cx.global_mut::<SyncUi>().pending, trigger);
+    schedule_pending(cx);
+}
+
+fn schedule_pending(cx: &mut App) {
+    let ui = cx.global_mut::<SyncUi>();
+    ui.debounce = None;
+    if !ui.service.status().connected {
+        ui.pending = None;
+        return;
+    }
+    if ui.running || !foreground() {
+        return;
+    }
+    match ui.pending {
+        None => (),
+        Some(Trigger::Refresh) => start_pending(cx),
+        Some(Trigger::LocalEdit | Trigger::SaveOffline) => {
+            // One trailing save after a burst. No clock runs between edits.
+            let task = cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                cx.update(start_pending);
+            });
+            cx.global_mut::<SyncUi>().debounce = Some(task);
+        }
+    }
+}
+
+fn start_pending(cx: &mut App) {
+    let ui = cx.global_mut::<SyncUi>();
+    if ui.running || !foreground() || !ui.service.status().connected {
+        return;
+    }
+    let Some(trigger) = ui.pending.take() else {
+        return;
+    };
+    run(cx, move |service, vault| {
+        let trigger = if trigger == Trigger::LocalEdit && network::offline() {
+            Trigger::SaveOffline
+        } else {
+            trigger
+        };
+        let result = service.run(vault, trigger)?;
+        Ok(Outcome {
+            changed: result.changed,
+            // Connectivity may have returned while the offline snapshot was
+            // being written, before the event could see the new journal.
+            sync_after: (result.pending_upload && !network::offline()).then_some(Trigger::LocalEdit),
+            ..Outcome::default()
+        })
+    });
+}
+
+pub(crate) fn activation_changed(active: bool, cx: &mut App) {
+    if active {
+        sync_now(cx);
+    } else if cfg!(target_os = "android") {
+        cx.global_mut::<SyncUi>().debounce = None;
+    }
 }
 
 pub(crate) fn page() -> SettingPage {
@@ -206,6 +318,9 @@ fn render_connection(cx: &App) -> AnyElement {
     v_flex().w_full().min_w_0().gap_2()
         .child(crate::i18n::tr_static("Заметки из выбранной папки и записи для изучения Библии синхронизируются напрямую с вашим Google Drive."))
         .child(div().text_color(theme.muted_foreground).child(state))
+        .when(status.connected && status.pending_upload && !running, |this| {
+            this.child(div().text_color(theme.muted_foreground).child(crate::i18n::tr_static("Есть неотправленные изменения")))
+        })
         .when_some(status.last_success.filter(|_| status.connected), |this, time| {
             let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs().saturating_sub(time));
             let label = match elapsed {
@@ -276,7 +391,7 @@ fn path_button(id: &'static str, label: &'static str, action: PathAction, cx: &A
                             }
                             PathAction::Import => {
                                 service.import(&path, vault)?;
-                                Ok(Outcome { message: Some("Импорт завершён. Разные версии одной записи доступны в разделе «Конфликты».".into()), changed: true, ..Outcome::default() })
+                                Ok(Outcome { message: Some("Импорт завершён. Разные версии одной записи доступны в разделе «Конфликты».".into()), changed: true, sync_after: Some(Trigger::LocalEdit) })
                             }
                         }));
                     }
@@ -294,7 +409,7 @@ fn path_button(id: &'static str, label: &'static str, action: PathAction, cx: &A
 struct Outcome {
     message: Option<String>,
     changed: bool,
-    sync_after: bool,
+    sync_after: Option<Trigger>,
 }
 
 fn run(
@@ -307,6 +422,7 @@ fn run(
         return;
     }
     ui.running = true;
+    ui.debounce = None;
     let service = ui.service.clone();
     cx.refresh_windows();
     cx.spawn(async move |cx| {
@@ -324,17 +440,21 @@ fn run(
                         ui.message = Some(message);
                     }
                     if outcome.changed {
-                        navigation::notify_annotations_changed(cx);
-                        navigation::notify_chains_changed(cx);
-                        navigation::notify_tags_changed(cx);
-                        navigation::bus(cx).update(cx, |_, cx| cx.emit(navigation::UserDataSynced));
+                        // Refresh views without reporting downloaded records as local edits.
+                        navigation::bus(cx).update(cx, |_, cx| {
+                            cx.emit(navigation::AnnotationsChanged);
+                            cx.emit(navigation::ChainsChanged);
+                            cx.emit(navigation::TagsChanged);
+                            cx.emit(navigation::UserDataSynced);
+                        });
                     }
-                    if outcome.sync_after && foreground() {
-                        sync_now(cx);
+                    if let Some(trigger) = outcome.sync_after {
+                        enqueue(&mut cx.global_mut::<SyncUi>().pending, trigger);
                     }
                 }
                 Err(error) => service.report_error(&error),
             }
+            schedule_pending(cx);
             cx.refresh_windows();
         });
     })
@@ -342,14 +462,7 @@ fn run(
 }
 
 fn sync_now(cx: &mut App) {
-    if cx.global::<SyncUi>().service.status().connected {
-        run(cx, |service, vault| {
-            Ok(Outcome {
-                changed: service.run(vault)?,
-                ..Outcome::default()
-            })
-        });
-    }
+    request(Trigger::Refresh, cx);
 }
 
 fn sign_in(cx: &mut App) {
@@ -362,7 +475,7 @@ fn sign_in(cx: &mut App) {
             run(cx, |service, _| {
                 service.complete_login(login)?;
                 Ok(Outcome {
-                    sync_after: true,
+                    sync_after: Some(Trigger::Refresh),
                     ..Outcome::default()
                 })
             });

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+event-listener = "5"
 bible_domain.workspace = true
 mybible.workspace = true
 notes_core.workspace = true

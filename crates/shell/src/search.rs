@@ -203,30 +203,14 @@ pub fn search_sources(
             .collect()
     };
 
-    let mut short_names: HashMap<(String, i64), String> = HashMap::new();
-    let mut fallback_book_names: HashMap<i64, String> = HashMap::new();
-    {
-        let mut registry = services.registry.lock();
-        for meta in &all_translations {
-            for entry in registry.books_of(&meta.id) {
-                short_names.insert(
-                    (meta.id.to_string(), entry.book_number),
-                    entry.short_name.clone(),
-                );
-                fallback_book_names
-                    .entry(entry.book_number)
-                    .or_insert(entry.short_name);
-            }
-        }
-    }
-
+    let fallback_book_names = crate::services::book_labels(services);
     let mut all_verse_hits = Vec::new();
     for meta in &translations {
         for row in index.search_module(meta, &query.match_expr, corpus.book_range())? {
-            let book_name = short_names
-                .get(&(row.module.to_string(), row.book.0))
+            let book_name = fallback_book_names
+                .get(&row.book.0)
                 .cloned()
-                .unwrap_or_else(|| format!("Кн{}", row.book.0));
+                .unwrap_or_else(|| "Неизвестная книга".to_owned());
             all_verse_hits.push(SearchHit {
                 label: format!("{book_name} {}:{}", row.chapter, row.verse),
                 text: strip_strong_tail(&row.text),
@@ -265,7 +249,7 @@ pub fn search_sources(
             let short = fallback_book_names
                 .get(&row.book.0)
                 .cloned()
-                .unwrap_or_else(|| format!("Кн{}", row.book.0));
+                .unwrap_or_else(|| "Неизвестная книга".to_owned());
             let range = match (row.chapter_to, row.verse_to) {
                 (Some(chapter), Some(verse))
                     if chapter != row.chapter_from || verse != row.verse_from =>
@@ -297,10 +281,10 @@ pub fn search_sources(
                 {
                     fuzzy_corrections.extend(corrections);
                     for row in index.search_module(meta, &expr, corpus.book_range())? {
-                        let book_name = short_names
-                            .get(&(row.module.to_string(), row.book.0))
+                        let book_name = fallback_book_names
+                            .get(&row.book.0)
                             .cloned()
-                            .unwrap_or_else(|| format!("Кн{}", row.book.0));
+                            .unwrap_or_else(|| "Неизвестная книга".to_owned());
                         all_verse_hits.push(SearchHit {
                             label: format!("{book_name} {}:{}", row.chapter, row.verse),
                             text: strip_strong_tail(&row.text),
@@ -339,7 +323,7 @@ pub fn search_sources(
                         let short = fallback_book_names
                             .get(&row.book.0)
                             .cloned()
-                            .unwrap_or_else(|| format!("Кн{}", row.book.0));
+                            .unwrap_or_else(|| "Неизвестная книга".to_owned());
                         let range = match (row.chapter_to, row.verse_to) {
                             (Some(chapter), Some(verse))
                                 if chapter != row.chapter_from || verse != row.verse_from =>
@@ -542,7 +526,7 @@ fn queue_indexes(
     let registry = services.registry.clone();
     let force = request == IndexRequest::Force;
     let pending = services.index_building.clone();
-    let jobs: Vec<_> = modules
+    let mut jobs: Vec<_> = modules
         .into_iter()
         .filter(|meta| {
             matches!(
@@ -553,9 +537,14 @@ fn queue_indexes(
                     | ModuleKind::Commentary
             ) && meta.path.starts_with(index.modules_dir())
                 && (force || index.needs_refresh(meta))
-                && (pending.lock().insert(meta.id.to_string()) || request != IndexRequest::Search)
         })
         .collect();
+    // One notification per batch, without holding the queue lock during disk I/O.
+    pending.update(|set| {
+        let before = set.len();
+        jobs.retain(|meta| set.insert(meta.id.to_string()) || request != IndexRequest::Search);
+        set.len() != before
+    });
     if jobs.is_empty() && request == IndexRequest::Search {
         return pending.lock().len();
     }
@@ -578,10 +567,10 @@ fn queue_indexes(
                     .module(&meta.id)
                     .is_none_or(|current| current.path != meta.path)
                 {
-                    worker_pending.lock().remove(meta.id.0.as_str());
+                    worker_pending.update(|set| set.remove(meta.id.0.as_str()));
                     continue;
                 }
-                worker_pending.lock().insert(meta.id.to_string());
+                worker_pending.update(|set| set.insert(meta.id.to_string()));
                 let result = if force {
                     index.force_refresh(&meta)
                 } else {
@@ -590,12 +579,16 @@ fn queue_indexes(
                 if let Err(error) = result {
                     log::warn!("index rebuild failed for {}: {error:#}", meta.id);
                 }
-                worker_pending.lock().remove(meta.id.0.as_str());
+                worker_pending.update(|set| set.remove(meta.id.0.as_str()));
             }
         })
     {
         log::error!("could not start index worker: {error:#}");
-        pending.lock().retain(|id| !ids.contains(id));
+        pending.update(|set| {
+            let before = set.len();
+            set.retain(|id| !ids.contains(id));
+            set.len() != before
+        });
     }
     total
 }
@@ -744,7 +737,7 @@ mod tests {
             search_index: parking_lot::RwLock::new(Some(
                 SearchIndex::open(&dir.join("index.db")).unwrap(),
             )),
-            index_building: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            index_building: Default::default(),
             notes: parking_lot::RwLock::new(None),
             _notes_watcher: Mutex::new(None),
         }

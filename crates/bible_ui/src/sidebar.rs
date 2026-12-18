@@ -919,6 +919,9 @@ impl SidebarView {
     }
 
     fn book_label(&self, book: BookNumber, cx: &App) -> String {
+        if let Some(short) = crate::i18n::short_book(book.0, cx) {
+            return short.to_owned();
+        }
         let services = app_services(cx);
         if let Some(module) = Self::preferred_bible_module(cx) {
             let entry = services

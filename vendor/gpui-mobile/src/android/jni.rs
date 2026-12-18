@@ -1265,18 +1265,19 @@ pub fn run_event_loop(app: &AndroidApp) {
         // `frame_source` posted for a wanted frame. The timeout only covers
         // the delayed dispatcher tasks `platform.tick()` has to release and
         // the clock fallback without a choreographer.
-        let timeout = if suspended {
-            // A drain at the end of the last iteration may already have
-            // consumed the command that must be handled below.
-            [ &INIT_WINDOW_PENDING, &TERM_WINDOW_PENDING, &WINDOW_RESIZED_PENDING,
-              &CONFIG_CHANGED_PENDING, &PAUSE_PENDING, &RESUME_PENDING ]
-                .iter().any(|flag| flag.load(Ordering::Relaxed))
-                .then_some(Duration::ZERO)
+        // The post-render drain may have consumed the lifecycle wake already.
+        let pending = [ &INIT_WINDOW_PENDING, &TERM_WINDOW_PENDING, &WINDOW_RESIZED_PENDING,
+                        &CONFIG_CHANGED_PENDING, &PAUSE_PENDING, &RESUME_PENDING, &BACK_PENDING ]
+            .iter().any(|flag| flag.load(Ordering::Relaxed));
+        let timeout = if pending {
+            Some(Duration::ZERO)
+        } else if suspended {
+            None
         } else {
-            Some(super::frame_source::poll_timeout(
+            super::frame_source::poll_timeout(
                 PLATFORM.get().and_then(|platform| platform.next_delayed_due()),
                 INIT_WINDOW_DONE.load(Ordering::Relaxed) && app_is_active,
-            ))
+            )
         };
         app.poll_events(timeout, |event| match event {
             PollEvent::Main(main_event) => {

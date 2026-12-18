@@ -1208,6 +1208,7 @@ impl SettingsPanel {
             return;
         }
         let count = shell::settings::rescan_modules(app_services(cx));
+        crate::module_events::wake(cx);
         let services = crate::services::app_services_arc(cx);
         cx.background_spawn(async move { shell::search::warm_indexes(&services) })
             .detach();
@@ -1239,6 +1240,8 @@ impl SettingsPanel {
             return;
         }
         let enabled = shell::settings::reinit_notes(app_services(cx));
+        crate::sync::bind_notes(cx);
+        crate::sync::local_edit(cx);
         self.status = Some(if enabled {
             "Папка заметок применена.".to_string()
         } else if path.is_empty() {

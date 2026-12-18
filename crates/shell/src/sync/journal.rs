@@ -212,6 +212,10 @@ pub struct Journal {
 }
 
 impl Journal {
+    pub(super) fn has_pending_upload(&self) -> bool {
+        self.upload.is_some() || !self.outgoing.is_empty()
+    }
+
     pub fn import_variant(&mut self, original: Revision) -> Result<()> {
         if self.history.revisions.contains_key(&original.id) {
             return Ok(());

@@ -163,6 +163,31 @@ pub const BOOK_ALIASES: &[(i64, &[&str])] = &[
     ),
 ];
 
+/// Standard labels for references, independent of the installed translation.
+/// The names in each row start with the English title and abbreviations;
+/// the first Cyrillic alias is the Russian title.
+pub fn display_names(number: i64, english: bool) -> Option<(&'static str, &'static str)> {
+    let (_, names) = BOOK_ALIASES.iter().find(|(n, _)| *n == number)?;
+    if english {
+        let full = names[0];
+        let short = names
+            .get(1)
+            .copied()
+            .filter(|name| name.is_ascii())
+            .unwrap_or(full);
+        return Some((full, short));
+    }
+    let mut russian = names
+        .iter()
+        .copied()
+        .filter(|name| name.chars().any(|ch| matches!(ch, 'А'..='я' | 'ё' | 'Ё')));
+    let full = russian.next()?;
+    let short = std::iter::once(full)
+        .chain(russian)
+        .min_by_key(|s| s.chars().count())?;
+    Some((full, short))
+}
+
 /// Pre-normalised alias index, built once on first use. The legacy
 /// implementation re-normalised every alias on every lookup — for ~280
 /// aliases that is ~560 string allocations per call. Hashing the normalised
@@ -196,6 +221,19 @@ pub fn lookup(name: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_names_round_trip_in_both_languages() {
+        assert_eq!(display_names(520, false), Some(("Римлянам", "Рим")));
+        assert_eq!(display_names(520, true), Some(("Romans", "Rom")));
+        for &(number, _) in BOOK_ALIASES {
+            for english in [false, true] {
+                let (_, short) = display_names(number, english).unwrap();
+                let parsed = crate::reference::parse(&format!("{short} 1:1"), |_| None).unwrap();
+                assert_eq!(parsed.book_number, number, "{short}");
+            }
+        }
+    }
 
     #[test]
     fn english_long_names() {

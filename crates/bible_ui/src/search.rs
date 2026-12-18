@@ -441,14 +441,7 @@ impl SearchPanel {
                     break;
                 }
                 first_result = false;
-                while {
-                    window
-                        .background_executor()
-                        .timer(std::time::Duration::from_millis(250))
-                        .await;
-                    let pending = services.index_building.lock();
-                    waiting.iter().all(|id| pending.contains(id))
-                } {}
+                services.index_building.wait_for_completion(&waiting).await;
             }
         }));
     }

@@ -126,7 +126,7 @@ mod tests {
     use super::*;
     use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
     use parking_lot::{Mutex, RwLock};
-    use std::{collections::HashSet, sync::Arc};
+    use std::sync::Arc;
 
     #[test]
     fn attach_range_preserves_answer_and_deduplicates_links_and_searches_comments() {
@@ -141,7 +141,7 @@ mod tests {
             chains: None,
             tags: None,
             search_index: Default::default(),
-            index_building: Arc::new(Mutex::new(HashSet::new())),
+            index_building: Default::default(),
             notes: RwLock::new(None),
             _notes_watcher: Mutex::new(None),
         };

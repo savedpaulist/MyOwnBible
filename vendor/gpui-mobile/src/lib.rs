@@ -168,7 +168,7 @@ pub(crate) fn mark_text_input_dirty() {
     #[cfg(target_os = "ios")]
     ios::ffi::wake_windows();
     #[cfg(target_os = "android")]
-    android::frame_source::wake();
+    android::frame_source::schedule_frame();
 }
 
 thread_local! {

@@ -444,6 +444,75 @@ mod reading_plan_tests {
     }
 
     #[test]
+    fn note_echo_skips_drive_but_edits_and_refresh_reach_the_client() {
+        use crate::sync::{SyncService, Trigger, journal::Journal};
+        let _lock = crate::settings::DATA_DIR_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        app_state::paths::set_data_dir_override(Some(root.to_owned()));
+        let _guard = DataDirGuard;
+        let vault = root.join("notes");
+        std::fs::create_dir(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        let note = vault.join("test.md");
+        std::fs::write(&note, "from Drive").unwrap();
+        let service = SyncService::new(
+            root.join("sync"),
+            Some(app_state::db::StateDb::open_at(&root.join("state.db")).unwrap()),
+            Some(app_state::user_cross_refs::UserCrossRefs::open(&root.join("refs.db")).unwrap()),
+        );
+        let mut journal = Journal {
+            enabled: true,
+            ..Journal::default()
+        };
+        service.bind_vault(&mut journal, Some(&vault)).unwrap();
+        journal
+            .capture(&service.snapshot(Some(&vault)).unwrap(), Some(&vault))
+            .unwrap();
+        journal.outgoing.clear();
+        service.save_journal(&journal).unwrap();
+        service.publish(&journal).unwrap();
+        let run = |trigger| service.run(Some(vault.clone()), trigger);
+        // No OAuth client is installed in this fixture. A call to drive()
+        // is observable without sending a network request.
+        let echo = run(Trigger::LocalEdit).unwrap();
+        assert!(!echo.changed && !echo.pending_upload);
+        assert!(!service.status().pending_upload);
+        assert!(
+            run(Trigger::Refresh)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("OAuth")
+        );
+        assert!(run(Trigger::LocalEdit).is_ok());
+        assert!(service.status().error.is_some());
+        std::fs::write(&note, "local edit").unwrap();
+        // Offline capture must not touch the OAuth client or create a
+        // second revision for a duplicate filesystem notification.
+        assert!(run(Trigger::SaveOffline).unwrap().pending_upload);
+        assert!(service.status().pending_upload);
+        assert!(run(Trigger::SaveOffline).unwrap().pending_upload);
+        assert_eq!(service.read_journal().unwrap().outgoing.len(), 1);
+        assert!(
+            run(Trigger::LocalEdit)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("OAuth")
+        );
+        assert_eq!(service.read_journal().unwrap().outgoing.len(), 1);
+        assert!(run(Trigger::LocalEdit).is_err());
+        assert_eq!(service.read_journal().unwrap().outgoing.len(), 1);
+        assert!(service.status().pending_upload);
+        let mut uploaded = service.read_journal().unwrap();
+        uploaded.outgoing.clear();
+        service.save_journal(&uploaded).unwrap();
+        assert!(!service.status().pending_upload);
+        assert!(!run(Trigger::LocalEdit).unwrap().pending_upload);
+    }
+
+    #[test]
     fn plan_settings_and_completed_days_are_independent_sync_records() {
         let _lock = crate::settings::DATA_DIR_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();

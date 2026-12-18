@@ -73,6 +73,8 @@ fn reference_hits(
         .filter(|meta| meta.kind == ModuleKind::BibleTranslation)
         .map(|meta| meta.id)
         .collect::<Vec<_>>();
+    let english =
+        services.settings.read().interface_language == shell::settings::InterfaceLanguage::English;
     let mut registry = services.registry.lock();
     let mut hits = Vec::new();
     for reference in references {
@@ -102,7 +104,12 @@ fn reference_hits(
                     chapter,
                     verse,
                     text,
-                    label: format!("{} {chapter}:{verse}", book.short_name),
+                    label: format!(
+                        "{} {chapter}:{verse}",
+                        shell::services::localized_names(&book, english)
+                            .map(|n| n.1)
+                            .unwrap_or(&book.short_name)
+                    ),
                 });
             }
         }
@@ -126,14 +133,18 @@ pub(crate) struct PickedVerse {
 
 impl PickedVerse {
     pub(crate) fn label(&self, cx: &App) -> String {
-        let book_label = app_services(cx)
-            .registry
-            .lock()
-            .books_of(&self.module)
-            .into_iter()
-            .find(|book| book.book_number == self.reference.book.0)
-            .map(|book| book.short_name)
-            .unwrap_or_else(|| format!("Кн. {}", self.reference.book.0));
+        let book_label = crate::i18n::short_book(self.reference.book.0, cx)
+            .map(str::to_owned)
+            .or_else(|| {
+                app_services(cx)
+                    .registry
+                    .lock()
+                    .books_of(&self.module)
+                    .into_iter()
+                    .find(|book| book.book_number == self.reference.book.0)
+                    .map(|book| book.short_name)
+            })
+            .unwrap_or_else(|| "Неизвестная книга".to_owned());
         format!(
             "{book_label} {}:{}{}",
             self.reference.chapter,
@@ -161,6 +172,7 @@ pub(crate) fn open(
         preferred,
         Rc::new(confirm),
         !crate::mobile::is_mobile_layout(),
+        None,
         window,
         cx,
     );
@@ -171,10 +183,15 @@ fn open_picker(
     preferred: Option<ModuleId>,
     confirm: Confirm,
     focus_search: bool,
+    assertion: Option<Entity<InputState>>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let picker = cx.new(|cx| VersePicker::new(preferred, confirm, window, cx));
+    let picker = cx.new(|cx| {
+        let mut picker = VersePicker::new(preferred, confirm, window, cx);
+        picker.assertion = assertion;
+        picker
+    });
     let initial_focus = Cell::new(focus_search);
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
@@ -219,6 +236,32 @@ pub(crate) fn open_for_personal_cross_ref(
             Ok(())
         }),
         false,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Uses the same results, book grid, range validation and preview as personal references.
+pub(crate) fn open_for_graph(
+    title: &'static str,
+    preferred: Option<ModuleId>,
+    confirm: impl Fn(PickedVerse, String, &mut App) -> anyhow::Result<()> + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let thought =
+        cx.new(|cx| InputState::new(window, cx).placeholder("Мысль к стиху (необязательно)"));
+    let value = thought.clone();
+    open_picker(
+        title,
+        preferred,
+        Rc::new(move |picked, _, cx| {
+            let text = value.read(cx).value().trim().to_owned();
+            confirm(picked, text, cx)
+        }),
+        false,
+        Some(thought),
         window,
         cx,
     );
@@ -239,7 +282,7 @@ pub(crate) fn append_to_field(
                 book_number: picked.reference.book.0,
                 chapter: picked.reference.chapter,
                 verse: Some(picked.reference.verse),
-                end_verse: None,
+                end_verse: picked.reference.end_verse,
             };
             let label = picked.label(cx);
             let address = if crate::chains::parse_refs_input(app_services(cx), &label)
@@ -333,6 +376,7 @@ struct VersePicker {
     preview_task: Option<Task<()>>,
     pending: Option<PreviewRow>,
     range_end: Entity<InputState>,
+    assertion: Option<Entity<InputState>>,
     selected: Option<PickedVerse>,
     hits: Rc<Vec<PickerHit>>,
     reference_hits: Rc<Vec<PickerHit>>,
@@ -423,6 +467,7 @@ impl VersePicker {
             preview_cache: None,
             preview_task: None,
             pending: None,
+            assertion: None,
             range_end: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("По стих включительно (необязательно)")
             }),
@@ -501,12 +546,7 @@ impl VersePicker {
                 {
                     break;
                 }
-                while pending
-                    .iter()
-                    .all(|id| services.index_building.lock().contains(id))
-                {
-                    executor.timer(Duration::from_millis(250)).await;
-                }
+                services.index_building.wait_for_completion(&pending).await;
             }
         }));
     }
@@ -900,6 +940,7 @@ impl VersePicker {
             .size_full()
             .gap_2()
             .child(Input::new(&self.range_end))
+            .children(self.assertion.as_ref().map(Input::new))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1069,7 +1110,17 @@ impl VersePicker {
                                 cx.notify();
                             })),
                     )
-                    .child(div().min_w_0().truncate().child(book.long_name.clone())),
+                    .child(
+                        div().min_w_0().truncate().child(
+                            bible_domain::book_aliases::display_names(
+                                book.book_number,
+                                crate::i18n::is_english(cx),
+                            )
+                            .map(|(full, _)| full)
+                            .unwrap_or(&book.long_name)
+                            .to_owned(),
+                        ),
+                    ),
             );
         } else {
             for (title, new_testament) in [("Ветхий Завет", false), ("Новый Завет", true)]
@@ -1315,7 +1366,10 @@ impl Render for VersePicker {
 pub(crate) fn book_cell(book: &BookEntry, cx: &App) -> Stateful<Div> {
     grid_cell(
         book.book_number as usize,
-        book.short_name.clone(),
+        shell::services::localized_names(book, crate::i18n::is_english(cx))
+            .map(|n| n.1)
+            .unwrap_or(&book.short_name)
+            .to_owned(),
         book_tint(BookNumber(book.book_number), cx),
         px(52.),
     )

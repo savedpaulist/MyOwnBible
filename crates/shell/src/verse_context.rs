@@ -181,16 +181,14 @@ pub fn verse_context(services: &AppServices, location: &CurrentLocation) -> Vers
 /// Module parallel references, shared by the reader, context panel and articles.
 pub fn module_cross_refs(services: &AppServices, location: &CurrentLocation) -> Vec<CrossRefGroup> {
     let modules = services.registry.modules();
-    let mut registry = services.registry.lock();
-    // Имена книг для подписей — из активного перевода.
-    let books = registry.books_of(&location.module);
-    let book_name = |book_number: i64| -> String {
-        books
-            .iter()
-            .find(|book| book.book_number == book_number)
-            .map(|book| book.short_name.clone())
-            .unwrap_or_else(|| format!("Кн. {book_number}"))
+    let labels = crate::services::book_labels(services);
+    let book_name = |number: i64| {
+        labels
+            .get(&number)
+            .map(String::as_str)
+            .unwrap_or("Неизвестная книга")
     };
+    let mut registry = services.registry.lock();
 
     // Параллельные ссылки всех модулей, группами по модулю (без дедупликации,
     // как в форке: пользователь сворачивает источники сам).
@@ -253,17 +251,14 @@ pub fn user_cross_refs(services: &AppServices, location: &CurrentLocation) -> Ve
     if references.is_empty() {
         return Vec::new();
     }
-    let mut registry = services.registry.lock();
-    let preferred = registry.books_of(&location.module);
+    let labels = crate::services::book_labels(services);
     references
         .into_iter()
         .map(|reference| {
-            let book = preferred
-                .iter()
-                .chain(registry.book_entries())
-                .find(|book| book.book_number == reference.book.0)
-                .map(|book| book.short_name.clone())
-                .unwrap_or_else(|| format!("Кн. {}", reference.book.0));
+            let book = labels
+                .get(&reference.book.0)
+                .map(String::as_str)
+                .unwrap_or("Неизвестная книга");
             let verses = reference.end_verse.map_or_else(
                 || reference.verse.to_string(),
                 |end| format!("{}–{end}", reference.verse),

@@ -746,6 +746,10 @@ pub struct ModuleWatcher {
 }
 
 impl ModuleWatcher {
+    pub fn needs_confirmation(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn poll(&mut self, registry: &SharedRegistry) -> Result<bool> {
         let (dir, previous) = {
             let current = registry.lock();
@@ -763,6 +767,7 @@ impl ModuleWatcher {
         // Do the expensive SQLite reads off the registry lock.
         let next = ModuleRegistry::scan(&dir);
         if next.snapshot.as_deref() != Some(&files) || module_files(&dir)? != files {
+            self.pending = Some(files);
             return Ok(false);
         }
         let mut current = registry.lock();

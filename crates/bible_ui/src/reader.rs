@@ -137,6 +137,12 @@ pub(crate) fn format_bible_selection(copy: TextSelectionCopy, cx: &App) -> Strin
     let (last_book, last_chapter, last_verse) = refs[refs.len() - 1];
     let books = app_services(cx).registry.lock().books_of(&location.module);
     let short = |book: BookNumber| {
+        if let Some((_, short)) = bible_domain::book_aliases::display_names(
+            book.0,
+            settings.interface_language == shell::settings::InterfaceLanguage::English,
+        ) {
+            return short.to_owned();
+        }
         books
             .iter()
             .find(|entry| entry.book_number == book.0)
@@ -484,13 +490,10 @@ impl ReadingCursor {
     }
 }
 
-/// Состояние модального пикера «стих → цепочка» (этап 23, упрощение
-/// chains_picker форка): выбор/создание цепочки, refs предзаполнены
-/// местом, поле утверждения; placement v1 — в конец цепочки (append
-/// ко всем листьям, shell::chains::append_to_chain).
+/// Место вставки задаётся явно, включая добавление независимого корня.
 struct ChainPicker {
     chosen: Option<shell::chains::ChainView>,
-    insertion: Option<(Option<String>, Option<String>)>,
+    insertion: Option<crate::chains::Placement>,
     /// Стих, который добавляется в цепочку (модуль-независимая ссылка).
     reference: VerseRef,
     chains: Vec<shell::chains::ChainSummary>,
@@ -1134,6 +1137,7 @@ impl ReaderPanel {
                 cx.notify();
                 return;
             }
+            crate::sync::local_edit(cx);
             self.load_reading_plan(date, window, cx);
         } else if let Some(book) = self.book {
             let (chapter, verse) = self.current_position();
@@ -1935,11 +1939,13 @@ impl ReaderPanel {
         ));
         // Refs предзаполнены местом стиха — тот же текстовый формат, что
         // разбирает parse_refs_input (короткое имя книги реестра).
-        let book = if self.book_short.is_empty() {
-            &self.book_title
-        } else {
-            &self.book_short
-        };
+        let book = crate::i18n::short_book(reference.book.0, cx).unwrap_or(
+            if self.book_short.is_empty() {
+                &self.book_title
+            } else {
+                &self.book_short
+            },
+        );
         let refs_value = format!(
             "{book} {}:{}{}",
             reference.chapter,
@@ -1983,7 +1989,7 @@ impl ReaderPanel {
         cx.notify();
     }
 
-    /// Разобрать форму и дописать узел в конец выбранной цепочки.
+    /// Сохранить стих в выбранном месте графа.
     fn chain_picker_save(&mut self, chain_id: String, cx: &mut Context<Self>) {
         let Some(picker) = &self.chain_picker else {
             return;
@@ -2008,18 +2014,11 @@ impl ReaderPanel {
             cx.notify();
             return;
         }
-        let result = if let Some((source, target)) = &picker.insertion {
-            shell::chains::insert_node(
-                services,
-                &chain_id,
-                source.as_deref(),
-                target.as_deref(),
-                refs,
-                assertion,
-            )
-        } else {
-            shell::chains::append_to_chain(services, &chain_id, refs, assertion)
-        };
+        let result = picker
+            .insertion
+            .as_ref()
+            .unwrap_or(&crate::chains::Placement::Root)
+            .save(services, &chain_id, refs, assertion);
         match result {
             Ok(_) => {
                 navigation::verse_action_done(cx);
@@ -2049,43 +2048,6 @@ impl ReaderPanel {
             }
         }
         cx.notify();
-    }
-
-    fn chain_picker_save_at(
-        &mut self,
-        chain_id: String,
-        node: String,
-        before: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(picker) = &mut self.chain_picker {
-            let neighbors = picker
-                .chosen
-                .as_ref()
-                .map(|chain| {
-                    chain
-                        .edges
-                        .iter()
-                        .filter_map(|edge| {
-                            if before && edge.target_node_id == node {
-                                Some(edge.source_node_id.clone())
-                            } else if !before && edge.source_node_id == node {
-                                Some(edge.target_node_id.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let neighbor = (neighbors.len() == 1).then(|| neighbors[0].clone());
-            picker.insertion = Some(if before {
-                (neighbor, Some(node))
-            } else {
-                (Some(node), neighbor)
-            });
-        }
-        self.chain_picker_save(chain_id, cx);
     }
 
     fn chain_picker_create_and_save(&mut self, cx: &mut Context<Self>) {
@@ -4682,11 +4644,13 @@ impl ReaderPanel {
         };
         let reference = picker.references[0];
         let end_verse = picker.references.last().map(|reference| reference.verse);
-        let book = if self.book_short.is_empty() {
-            &self.book_title
-        } else {
-            &self.book_short
-        };
+        let book = crate::i18n::short_book(reference.book.0, cx).unwrap_or(
+            if self.book_short.is_empty() {
+                &self.book_title
+            } else {
+                &self.book_short
+            },
+        );
         let filter = picker.filter_input.read(cx).value().trim().to_string();
         let exact_match = picker
             .tags
@@ -4893,19 +4857,19 @@ impl ReaderPanel {
             .into_any_element()
     }
 
-    /// Модалка «стих → цепочка» (этап 23): выбор/создание цепочки, refs,
-    /// утверждение. Клик по цепочке сразу сохраняет (placement v1 — в
-    /// конец цепочки), как pick_chain → save в форке, но без стадий.
+    /// Добавление из читалки с явным выбором роли стиха и места в графе.
     fn render_chain_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(picker) = &self.chain_picker else {
             return div().into_any_element();
         };
         let reference = picker.reference;
-        let book = if self.book_short.is_empty() {
-            &self.book_title
-        } else {
-            &self.book_short
-        };
+        let book = crate::i18n::short_book(reference.book.0, cx).unwrap_or(
+            if self.book_short.is_empty() {
+                &self.book_title
+            } else {
+                &self.book_short
+            },
+        );
         let filter = picker.filter_input.read(cx).value().trim().to_string();
         let exact_match = picker
             .chains
@@ -4992,7 +4956,7 @@ impl ReaderPanel {
                 .child(
                     Button::new("chain-append")
                         .small()
-                        .label("В конец цепочки")
+                        .label("Отдельный узел")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(picker) = &mut this.chain_picker {
                                 picker.insertion = None;
@@ -5000,19 +4964,79 @@ impl ReaderPanel {
                             this.chain_picker_save(chain_id.clone(), cx);
                         })),
                 );
+            use crate::chains::Placement;
             for (index, node) in chain.nodes.iter().enumerate() {
-                let before_chain = chain.id.clone();
-                let after_chain = chain.id.clone();
-                let before_node = node.node.id.clone();
-                let after_node = node.node.id.clone();
-                let label = node
+                let id = &node.node.id;
+                let group = &chain.reasoning.group[id];
+                let labels = node
                     .labels
                     .iter()
-                    .map(|reference| reference.label.as_str())
+                    .map(|r| r.label.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let before_branch = node.parents > 1;
-                let after_branch = node.children > 1;
+                let mut actions = h_flex().flex_wrap().gap_1();
+                for (kind, label, placement) in [
+                    (
+                        "parallel",
+                        "= Параллель",
+                        Placement::Parallel { anchor: id.clone() },
+                    ),
+                    (
+                        "part",
+                        if chain.reasoning.graph.parents.contains_key(group) {
+                            "+ Часть вывода"
+                        } else {
+                            "↑ Основание"
+                        },
+                        Placement::Before { target: id.clone() },
+                    ),
+                    (
+                        "next",
+                        "↓ Следствие",
+                        Placement::Conclusion { parent: id.clone() },
+                    ),
+                ] {
+                    let chain_id = chain.id.clone();
+                    actions =
+                        actions.child(Button::new((kind, index)).small().label(label).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(picker) = &mut this.chain_picker {
+                                    picker.insertion = Some(placement.clone());
+                                }
+                                this.chain_picker_save(chain_id.clone(), cx);
+                            }),
+                        ));
+                }
+                for edge in chain.edges.iter().filter(|e| e.source_node_id == *id) {
+                    let target = &edge.target_node_id;
+                    let Some(to) = chain.nodes.iter().find(|v| v.node.id == *target) else {
+                        continue;
+                    };
+                    let name = to
+                        .labels
+                        .first()
+                        .map(|r| r.label.as_str())
+                        .unwrap_or(to.node.assertion.as_str());
+                    let placement = Placement::Between {
+                        source: id.clone(),
+                        target: target.clone(),
+                    };
+                    let chain_id = chain.id.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("between-{id}-{target}")))
+                            .small()
+                            .label(format!(
+                                "Вставить перед {}",
+                                name.chars().take(24).collect::<String>()
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(picker) = &mut this.chain_picker {
+                                    picker.insertion = Some(placement.clone());
+                                }
+                                this.chain_picker_save(chain_id.clone(), cx);
+                            })),
+                    );
+                }
                 rows = rows.child(
                     v_flex()
                         .id(("chain-position", index))
@@ -5024,47 +5048,10 @@ impl ReaderPanel {
                         .child(div().text_sm().child(format!(
                             "{}. {} {}",
                             index + 1,
-                            label,
+                            labels,
                             node.node.assertion
                         )))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(("chain-before", index))
-                                        .small()
-                                        .label(if before_branch {
-                                            "До · новая ветвь"
-                                        } else {
-                                            "До"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.chain_picker_save_at(
-                                                before_chain.clone(),
-                                                before_node.clone(),
-                                                true,
-                                                cx,
-                                            )
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("chain-after", index))
-                                        .small()
-                                        .label(if after_branch {
-                                            "После · новая ветвь"
-                                        } else {
-                                            "После"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.chain_picker_save_at(
-                                                after_chain.clone(),
-                                                after_node.clone(),
-                                                false,
-                                                cx,
-                                            )
-                                        })),
-                                ),
-                        ),
+                        .child(actions),
                 );
             }
         }
@@ -5123,7 +5110,9 @@ impl ReaderPanel {
                     .w_full()
                     .p_3()
                     .gap_2()
-                    .child(Input::new(&picker.filter_input))
+                    .when(picker.chosen.is_none(), |el| {
+                        el.child(Input::new(&picker.filter_input))
+                    })
                     .child(Input::new(&picker.refs_input))
                     .child(
                         Button::new("chain-picker-add-verse")
@@ -5215,14 +5204,18 @@ impl ReaderPanel {
             .end_verse
             .filter(|end| *end != composer.reference.verse)
             .map_or_else(String::new, |end| format!("–{end}"));
-        let book = app_services(cx)
-            .registry
-            .lock()
-            .books_of(&composer.module)
-            .into_iter()
-            .find(|book| book.book_number == composer.reference.book.0)
-            .map(|book| book.short_name)
-            .unwrap_or_else(|| format!("Книга {}", composer.reference.book.0));
+        let book = crate::i18n::short_book(composer.reference.book.0, cx)
+            .map(str::to_owned)
+            .or_else(|| {
+                app_services(cx)
+                    .registry
+                    .lock()
+                    .books_of(&composer.module)
+                    .into_iter()
+                    .find(|book| book.book_number == composer.reference.book.0)
+                    .map(|book| book.short_name)
+            })
+            .unwrap_or_else(|| "Неизвестная книга".to_owned());
         let place = format!(
             "{book} {}:{}{end}",
             composer.reference.chapter, composer.reference.verse
@@ -5494,7 +5487,9 @@ impl ReaderPanel {
                     let tint = crate::verse_picker::book_tint(BookNumber(book.book_number), cx);
                     crate::verse_picker::grid_cell(
                         book.book_number as usize,
-                        book.short_name.clone(),
+                        crate::i18n::short_book(book.book_number, cx)
+                            .unwrap_or(&book.short_name)
+                            .to_owned(),
                         tint,
                         cell_size,
                     )
@@ -5519,7 +5514,15 @@ impl ReaderPanel {
             return div().into_any_element();
         };
         let title = match &navigator.picked_book {
-            Some(book) => format!("{} · выбор главы", book.long_name),
+            Some(book) => format!(
+                "{} · выбор главы",
+                bible_domain::book_aliases::display_names(
+                    book.book_number,
+                    crate::i18n::is_english(cx)
+                )
+                .map(|n| n.0)
+                .unwrap_or(&book.long_name)
+            ),
             None => crate::i18n::tr_static("Выбор главы").to_string(),
         };
         let grid = self.render_number_grid(
@@ -5555,7 +5558,15 @@ impl ReaderPanel {
         };
         let title = match (&navigator.picked_book, navigator.picked_chapter) {
             (Some(book), Some(chapter)) => {
-                format!("{} {chapter} · выбор стиха", book.long_name)
+                format!(
+                    "{} {chapter} · выбор стиха",
+                    bible_domain::book_aliases::display_names(
+                        book.book_number,
+                        crate::i18n::is_english(cx)
+                    )
+                    .map(|n| n.0)
+                    .unwrap_or(&book.long_name)
+                )
             }
             _ => crate::i18n::tr_static("Выбор стиха").to_string(),
         };
