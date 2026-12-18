@@ -25,6 +25,8 @@ impl Port {
 }
 
 pub(super) struct Target {
+    pub group: String,
+    pub origin: (f32, f32),
     pub id: String,
     pub x: f32,
     pub y: f32,
@@ -57,7 +59,13 @@ pub(super) enum Gesture {
         moved: bool,
     },
 }
-fn dragged(delta: Point<Pixels>) -> bool {
+pub(super) fn translated(origin: (f32, f32), delta: Point<Pixels>) -> (f32, f32) {
+    (
+        (origin.0 + f32::from(delta.x)).max(12. - PAD),
+        (origin.1 + f32::from(delta.y)).max(12. - PAD),
+    )
+}
+pub(super) fn dragged(delta: Point<Pixels>) -> bool {
     delta.x.abs().max(delta.y.abs()) > px(6.)
 }
 
@@ -88,9 +96,8 @@ impl GraphState {
                     return false;
                 }
                 *moved = true;
-                let x = (origin.0 + f32::from(delta.x)).max(12. - PAD);
-                let y = (origin.1 + f32::from(delta.y)).max(12. - PAD);
-                self.positions.insert(group.clone(), (x, y));
+                self.positions
+                    .insert(group.clone(), translated(*origin, delta));
             }
             Some(Gesture::Wire {
                 start, at, moved, ..
@@ -369,6 +376,8 @@ mod tests {
         assert!(
             Target {
                 id: "b".into(),
+                group: "b".into(),
+                origin: (150., 210.),
                 x: 150.,
                 y: 210.,
                 w: 128.

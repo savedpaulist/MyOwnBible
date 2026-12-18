@@ -274,6 +274,7 @@ impl ChainsPanel {
                                 Some(format!("Не удалось загрузить расположение графа — {e:#}"))
                         }
                     }
+                    open.graph.cancel_missing_drag(&view.reasoning);
                     open.view = view;
                     self.load_texts(cx);
                 }
