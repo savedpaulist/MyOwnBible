@@ -188,8 +188,7 @@ fn launch(cx: &mut App, mobile_host: bool) {
 
     if !mobile_host
         && !services::app_services_arc(cx)
-            .settings
-            .read()
+            .settings()
             .initial_setup_completed
     {
         settings::open_settings_window(cx);
@@ -198,3 +197,5 @@ fn launch(cx: &mut App, mobile_host: bool) {
     cx.activate(true);
     module_events::init(cx);
 }
+
+mod panel_window;

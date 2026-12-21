@@ -12,17 +12,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use shell::questions::{QuestionSummary, QuestionVerse};
+use shell::questions::QuestionSummary;
 
 use crate::{services::app_services, verse_picker, verse_preview};
 
 struct Draft {
-    id: String,
-    version: Option<serde_json::Value>,
-    created: Option<String>,
-    answered: Option<String>,
-    answered_at: Option<i64>,
-    links: Vec<QuestionVerse>,
+    data: shell::questions::Draft,
     editing_comment: Option<usize>,
     editing_question: bool,
     editing_answer: bool,
@@ -43,8 +38,10 @@ pub(crate) struct QuestionsPanel {
 
 impl QuestionsPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по вопросам и ответам…"));
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr_static("Поиск по вопросам и ответам…"))
+        });
         let filter_subscription = cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify());
         let services = app_services(cx);
         let available = shell::questions::available(services);
@@ -152,42 +149,16 @@ impl QuestionsPanel {
         let existing = id
             .map(|id| {
                 shell::questions::get(app_services(cx), id)?
-                    .ok_or_else(|| anyhow::anyhow!("Вопрос не найден."))
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::tr_static("Вопрос не найден.")))
             })
             .transpose()?;
-        let (question, answer, draft) = if let Some(existing) = existing {
-            let summary = existing.summary;
-            (
-                summary.question,
-                existing.answer,
-                Draft {
-                    id: summary.id,
-                    version: Some(existing.version),
-                    created: Some(summary.created),
-                    answered_at: existing.answered_at,
-                    answered: summary.answered,
-                    links: existing.links,
-                    editing_comment: None,
-                    editing_question: false,
-                    editing_answer: true,
-                },
-            )
-        } else {
-            (
-                String::new(),
-                String::new(),
-                Draft {
-                    id: bible_domain::chains::new_id(),
-                    version: None,
-                    created: None,
-                    answered: None,
-                    answered_at: None,
-                    links: Vec::new(),
-                    editing_comment: None,
-                    editing_question: true,
-                    editing_answer: true,
-                },
-            )
+        let editing_question = existing.is_none();
+        let (question, answer, data) = shell::questions::Draft::open(existing);
+        let draft = Draft {
+            data,
+            editing_question,
+            editing_comment: None,
+            editing_answer: true,
         };
         self.question
             .update(cx, |input, cx| input.set_value(question, window, cx));
@@ -207,31 +178,15 @@ impl QuestionsPanel {
     /// form that needs separate Save/Cancel buttons.
     fn save_in_place(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.finish_comment(cx);
-        let Some(draft) = &self.draft else {
+        let Some(draft) = &mut self.draft else {
             return Ok(());
         };
-        let id = draft.id.clone();
-        let question = self.question.read(cx).value();
-        let answer = self.answer.read(cx).value();
-        let answered_at = draft.answered_at;
-        let links = draft.links.clone();
-        let version = draft.version.clone();
-        shell::questions::save_if_current(
+        if !draft.data.save(
             app_services(cx),
-            &id,
-            &question,
-            &answer,
-            answered_at,
-            &links,
-            version.as_ref(),
-        )?;
-        let saved = shell::questions::get(app_services(cx), &id)?
-            .ok_or_else(|| anyhow::anyhow!("Сохранённый вопрос не найден."))?;
-        if let Some(draft) = &mut self.draft {
-            draft.version = Some(saved.version);
-            draft.created = Some(saved.summary.created);
-            draft.answered = saved.summary.answered;
-            draft.answered_at = saved.answered_at;
+            &self.question.read(cx).value(),
+            &self.answer.read(cx).value(),
+        )? {
+            anyhow::bail!(crate::i18n::tr_static("Сохранённый вопрос не найден."));
         }
         self.questions = shell::questions::list(app_services(cx))?;
         crate::navigation::notify_questions_changed(cx);
@@ -242,7 +197,7 @@ impl QuestionsPanel {
 
     fn back_to_list(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let is_unsaved_empty = self.draft.as_ref().is_some_and(|draft| {
-            draft.version.is_none() && self.question.read(cx).value().trim().is_empty()
+            draft.data.version.is_none() && self.question.read(cx).value().trim().is_empty()
         });
         if !is_unsaved_empty {
             self.save_in_place(cx)?;
@@ -256,7 +211,7 @@ impl QuestionsPanel {
     fn finish_comment(&mut self, cx: &App) {
         if let Some(draft) = &mut self.draft
             && let Some(index) = draft.editing_comment.take()
-            && let Some(link) = draft.links.get_mut(index)
+            && let Some(link) = draft.data.links.get_mut(index)
         {
             link.comment = self.comment.read(cx).value().trim().to_owned();
         }
@@ -265,7 +220,7 @@ impl QuestionsPanel {
     fn edit_comment(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_comment(cx);
         if let Some(draft) = &mut self.draft {
-            let value = draft.links[index].comment.clone();
+            let value = draft.data.links[index].comment.clone();
             draft.editing_comment = Some(index);
             self.comment.update(cx, |input, cx| {
                 input.set_value(value, window, cx);
@@ -278,21 +233,18 @@ impl QuestionsPanel {
     fn add_verse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_comment(cx);
         let Some(draft) = &self.draft else { return };
-        let id = draft.id.clone();
+        let id = draft.data.id.clone();
         let owner = cx.weak_entity();
         verse_picker::open(
-            "Добавить ссылку на стих",
+            crate::i18n::tr_static("Добавить ссылку на стих"),
             None,
             move |picked, _, cx| {
                 owner.update(cx, |this, cx| {
-                    let Some(draft) = this.draft.as_mut().filter(|draft| draft.id == id) else {
-                        anyhow::bail!("Этот вопрос уже закрыт.");
+                    let Some(draft) = this.draft.as_mut().filter(|draft| draft.data.id == id)
+                    else {
+                        anyhow::bail!(crate::i18n::tr_static("Этот вопрос уже закрыт."));
                     };
-                    draft.links.push(QuestionVerse {
-                        module: picked.module,
-                        reference: picked.reference,
-                        comment: String::new(),
-                    });
+                    draft.data.attach(picked.module, picked.reference);
                     this.save_in_place(cx)?;
                     Ok(())
                 })?
@@ -330,9 +282,9 @@ impl QuestionsPanel {
                     .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
                     .text_color(muted)
                     .child(if self.filter.read(cx).value().trim().is_empty() {
-                        "Вопросов пока нет."
+                        crate::i18n::tr_static("Вопросов пока нет.")
                     } else {
-                        "Ничего не найдено."
+                        crate::i18n::tr_static("Ничего не найдено.")
                     })
             }))
             .children(filtered.iter().enumerate().map(|(index, summary)| {
@@ -368,7 +320,7 @@ impl QuestionsPanel {
                         div()
                             .text_size(px(crate::ui_scale::left_font_size(cx, 12.)))
                             .text_color(cx.theme().success)
-                            .child(format!("Ответ получен {date}"))
+                            .child(crate::i18n::message("Ответ получен {}", &date))
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Err(error) = this.open(Some(&id), window, cx) {
@@ -410,11 +362,9 @@ impl QuestionsPanel {
                                                         this.questions = shell::questions::list(
                                                             app_services(cx),
                                                         )?;
-                                                        if this
-                                                            .draft
-                                                            .as_ref()
-                                                            .is_some_and(|draft| draft.id == id)
-                                                        {
+                                                        if this.draft.as_ref().is_some_and(
+                                                            |draft| draft.data.id == id,
+                                                        ) {
                                                             this.draft = None;
                                                         }
                                                         this.error = None;
@@ -442,9 +392,9 @@ impl QuestionsPanel {
 
     fn render_field(&self, question: bool, editing: bool, cx: &mut Context<Self>) -> AnyElement {
         let (id, label, input) = if question {
-            ("question", "Вопрос", &self.question)
+            ("question", crate::i18n::tr_static("Вопрос"), &self.question)
         } else {
-            ("answer", "Ответ", &self.answer)
+            ("answer", crate::i18n::tr_static("Ответ"), &self.answer)
         };
         let input_to_focus = input.clone();
         let value = input.read(cx).value();
@@ -452,7 +402,7 @@ impl QuestionsPanel {
             && self
                 .draft
                 .as_ref()
-                .is_some_and(|draft| draft.answered_at.is_some())
+                .is_some_and(|draft| draft.data.answered_at.is_some())
         {
             cx.theme().success
         } else {
@@ -537,11 +487,11 @@ impl QuestionsPanel {
                         })),
                 ),
             )
-            .children(draft.created.as_ref().map(|date| {
+            .children(draft.data.created.as_ref().map(|date| {
                 div()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 12.)))
                     .text_color(muted)
-                    .child(format!("Создан {date}"))
+                    .child(crate::i18n::message("Создан {}", &date))
             }))
             .child(self.render_field(true, draft.editing_question, cx))
             .child(self.render_field(false, draft.editing_answer, cx))
@@ -552,16 +502,11 @@ impl QuestionsPanel {
                     .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
                     .child(
                         Switch::new("question-answered")
-                            .checked(draft.answered_at.is_some())
+                            .checked(draft.data.answered_at.is_some())
                             .accessibility_label(crate::i18n::tr_static("Ответ получен"))
                             .on_click(cx.listener(|this, value: &bool, _, cx| {
                                 if let Some(draft) = &mut this.draft {
-                                    draft.answered_at = value.then(|| {
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map_or(0, |elapsed| elapsed.as_secs() as i64)
-                                    });
-                                    draft.answered = None;
+                                    draft.data.set_answered(*value);
                                 }
                                 if let Err(error) = this.save_in_place(cx) {
                                     this.error = Some(error.to_string());
@@ -571,11 +516,11 @@ impl QuestionsPanel {
                     )
                     .child(crate::i18n::tr_static("Ответ получен")),
             )
-            .children(draft.answered.as_ref().map(|date| {
+            .children(draft.data.answered.as_ref().map(|date| {
                 div()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 12.)))
                     .text_color(muted)
-                    .child(format!("Отмечен {date}"))
+                    .child(crate::i18n::message("Отмечен {}", &date))
             }))
             .child(
                 Button::new("add-question-verse")
@@ -587,22 +532,17 @@ impl QuestionsPanel {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.add_verse(window, cx))),
             );
-        let book_labels = if draft.links.is_empty() {
+        let book_labels = if draft.data.links.is_empty() {
             std::collections::HashMap::new()
         } else {
-            let registry = app_services(cx).registry.lock();
-            registry
-                .book_entries()
-                .iter()
-                .map(|book| (book.book_number, book.short_name.clone()))
-                .collect()
+            shell::services::book_labels(app_services(cx))
         };
-        for (index, link) in draft.links.iter().enumerate() {
+        for (index, link) in draft.data.links.iter().enumerate() {
             let reference = link.reference;
             let label = crate::i18n::short_book(reference.book.0, cx)
                 .map(str::to_owned)
                 .or_else(|| book_labels.get(&reference.book.0).cloned())
-                .unwrap_or_else(|| format!("Кн. {}", reference.book.0));
+                .unwrap_or_else(|| crate::i18n::message("Кн. {}", reference.book.0));
             let label = format!("{label} {}:{}", reference.chapter, reference.verse);
             let row = h_flex()
                 .gap_1()
@@ -637,7 +577,7 @@ impl QuestionsPanel {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.finish_comment(cx);
                             if let Some(draft) = &mut this.draft {
-                                draft.links.remove(index);
+                                draft.data.links.remove(index);
                             }
                             if let Err(error) = this.save_in_place(cx) {
                                 this.error = Some(error.to_string());
@@ -696,7 +636,7 @@ impl Render for QuestionsPanel {
                 div()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
                     .text_color(cx.theme().danger)
-                    .child(error.clone())
+                    .child(crate::i18n::error_message(error))
             }))
             .child(match &self.draft {
                 Some(draft) => self.render_draft(draft, cx),

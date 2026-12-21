@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fuzzy_search.workspace = true
 event-listener = "5"
 bible_domain.workspace = true
 mybible.workspace = true
@@ -26,7 +27,9 @@ url = "2"
 getrandom = "0.4"
 
 [target.'cfg(target_os = "android")'.dependencies]
-reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = ["blocking", "rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt", "time"] }
+reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 sqlez.workspace = true
+mybible = { workspace = true, features = ["test-support"] }

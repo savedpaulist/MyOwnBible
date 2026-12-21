@@ -56,6 +56,94 @@ pub fn search(services: &AppServices, query: &str) -> Result<Vec<QuestionSummary
     Ok(found)
 }
 
+pub struct Draft {
+    pub id: String,
+    pub version: Option<serde_json::Value>,
+    pub created: Option<String>,
+    pub answered: Option<String>,
+    pub answered_at: Option<i64>,
+    pub links: Vec<QuestionVerse>,
+}
+impl Draft {
+    pub fn open(existing: Option<Question>) -> (String, String, Self) {
+        if let Some(existing) = existing {
+            let summary = existing.summary;
+            (
+                summary.question,
+                existing.answer,
+                Draft {
+                    id: summary.id,
+                    version: Some(existing.version),
+                    created: Some(summary.created),
+                    answered_at: existing.answered_at,
+                    answered: summary.answered,
+                    links: existing.links,
+                },
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                Draft {
+                    id: bible_domain::chains::new_id(),
+                    version: None,
+                    created: None,
+                    answered: None,
+                    answered_at: None,
+                    links: Vec::new(),
+                },
+            )
+        }
+    }
+    pub fn set_answered(&mut self, answered: bool) {
+        self.answered_at = answered.then(app_state::now_unix);
+        self.answered = None;
+    }
+    pub fn attach(
+        &mut self,
+        module: bible_domain::ids::ModuleId,
+        reference: bible_domain::ids::VerseRef,
+    ) {
+        attach(&mut self.links, module, reference)
+    }
+    pub fn save(&mut self, services: &AppServices, question: &str, answer: &str) -> Result<bool> {
+        save_if_current(
+            services,
+            &self.id,
+            question,
+            answer,
+            self.answered_at,
+            &self.links,
+            self.version.as_ref(),
+        )?;
+        let Some(saved) = get(services, &self.id)? else {
+            return Ok(false);
+        };
+        self.version = Some(saved.version);
+        self.created = Some(saved.summary.created);
+        self.answered = saved.summary.answered;
+        self.answered_at = saved.answered_at;
+        Ok(true)
+    }
+}
+fn attach(
+    links: &mut Vec<QuestionVerse>,
+    module: bible_domain::ids::ModuleId,
+    reference: bible_domain::ids::VerseRef,
+) {
+    for reference in reference.singles() {
+        if !links
+            .iter()
+            .any(|link| link.module == module && link.reference == reference)
+        {
+            links.push(QuestionVerse {
+                module: module.clone(),
+                reference,
+                comment: String::new(),
+            });
+        }
+    }
+}
 pub fn attach_verses(
     services: &AppServices,
     id: &str,
@@ -63,21 +151,7 @@ pub fn attach_verses(
     reference: bible_domain::ids::VerseRef,
 ) -> Result<()> {
     let mut question = get(services, id)?.context("Вопрос удалён")?;
-    for verse in reference.verse..=reference.end_verse.unwrap_or(reference.verse) {
-        let reference =
-            bible_domain::ids::VerseRef::single(reference.book, reference.chapter, verse);
-        if !question
-            .links
-            .iter()
-            .any(|link| link.module == module && link.reference == reference)
-        {
-            question.links.push(QuestionVerse {
-                module: module.clone(),
-                reference,
-                comment: String::new(),
-            });
-        }
-    }
+    attach(&mut question.links, module, reference);
     save_if_current(
         services,
         id,
@@ -125,25 +199,13 @@ pub fn save_if_current(
 mod tests {
     use super::*;
     use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
-    use parking_lot::{Mutex, RwLock};
-    use std::sync::Arc;
 
     #[test]
     fn attach_range_preserves_answer_and_deduplicates_links_and_searches_comments() {
         let directory = tempfile::tempdir().unwrap();
         let services = AppServices {
-            settings: RwLock::new(app_state::settings::Settings::default()),
-            registry: mybible::SharedRegistry::new(mybible::ModuleRegistry::scan(directory.path())),
-            current_location: Arc::new(Mutex::new(None)),
             state_db: Some(app_state::db::StateDb::in_memory().unwrap()),
-            user_cross_refs: None,
-            annotations: None,
-            chains: None,
-            tags: None,
-            search_index: Default::default(),
-            index_building: Default::default(),
-            notes: RwLock::new(None),
-            _notes_watcher: Mutex::new(None),
+            ..crate::fixtures::services(directory.path())
         };
         let first = QuestionVerse {
             module: ModuleId("T".into()),
@@ -177,4 +239,39 @@ mod tests {
         assert_eq!(search(&services, "сохранить ответ").unwrap().len(), 1);
         assert!(search(&services, "нет совпадений").unwrap().is_empty());
     }
+}
+
+#[test]
+fn draft_and_reader_links_follow_the_same_range_rules() {
+    let (_, _, mut draft) = Draft::open(None);
+    let mut address =
+        bible_domain::ids::VerseRef::single(bible_domain::ids::BookNumber(500), 3, 16);
+    address.end_verse = Some(18);
+    for _ in 0..2 {
+        draft.attach(bible_domain::ids::ModuleId("T".into()), address);
+    }
+    assert_eq!(draft.links.len(), 3);
+    draft.set_answered(true);
+    assert!(draft.answered_at.is_some());
+    draft.set_answered(false);
+    assert!(draft.answered_at.is_none());
+}
+
+pub fn create_with_reference(
+    services: &AppServices,
+    question: &str,
+    module: bible_domain::ids::ModuleId,
+    reference: bible_domain::ids::VerseRef,
+) -> Result<()> {
+    let mut links = Vec::new();
+    attach(&mut links, module, reference);
+    save_if_current(
+        services,
+        &bible_domain::chains::new_id(),
+        question,
+        "",
+        None,
+        &links,
+        None,
+    )
 }

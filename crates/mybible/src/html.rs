@@ -266,14 +266,7 @@ impl<'a> Parser<'a> {
             "li" => {
                 // Новый пункт: предыдущий накоплен в inlines.
                 if self.list.is_some() {
-                    self.flush_pending();
-                    if !self.inlines.is_empty() {
-                        trim_inlines(&mut self.inlines);
-                        let item = std::mem::take(&mut self.inlines);
-                        if let Some(list) = &mut self.list {
-                            list.items.push(item);
-                        }
-                    }
+                    self.flush_list_item();
                 } else {
                     // <li> вне списка — просто абзац.
                     self.flush_paragraph();
@@ -331,18 +324,7 @@ impl<'a> Parser<'a> {
                 self.flush_paragraph();
             }
             "ul" | "ol" => self.finish_list(),
-            "li" => {
-                if self.list.is_some() {
-                    self.flush_pending();
-                    if !self.inlines.is_empty() {
-                        trim_inlines(&mut self.inlines);
-                        let item = std::mem::take(&mut self.inlines);
-                        if let Some(list) = &mut self.list {
-                            list.items.push(item);
-                        }
-                    }
-                }
-            }
+            "li" => self.flush_list_item(),
             "blockquote" => self.finish_quote(),
             "th" | "td" => self.close_table_cell(),
             "tr" => {
@@ -448,8 +430,7 @@ impl<'a> Parser<'a> {
 
     // --- Блочные завершители ----------------------------------------------
 
-    fn finish_list(&mut self) {
-        // Пункт без закрывающего </li>.
+    fn flush_list_item(&mut self) {
         if self.list.is_some() {
             self.flush_pending();
             if !self.inlines.is_empty() {
@@ -460,6 +441,10 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+    fn finish_list(&mut self) {
+        // Пункт без закрывающего </li>.
+        self.flush_list_item();
         if let Some(list) = self.list.take() {
             if !list.items.is_empty() {
                 self.blocks.push(ContentBlock::List {
@@ -823,40 +808,7 @@ fn decode_numeric_entity(entity: &str) -> Option<String> {
     Some(char::from_u32(code)?.to_string())
 }
 
-/// Минимальный %xx-декодер для href (как в форке).
-fn decode_percent(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (hi, lo) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
-
-fn utf8_char_len(first_byte: u8) -> usize {
-    if first_byte < 0x80 {
-        1
-    } else if first_byte < 0xC0 {
-        1
-    } else if first_byte < 0xE0 {
-        2
-    } else if first_byte < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
+use bible_domain::encoding::{decode_percent, utf8_char_len};
 
 #[cfg(test)]
 mod tests {

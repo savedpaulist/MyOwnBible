@@ -37,12 +37,7 @@ fn word_index_from_db(value: i64) -> Option<u32> {
     (value != WHOLE_VERSE).then_some(value as u32)
 }
 
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
+use crate::now_unix;
 
 type AnnotationRow = (String, i64, i64, i64, i64, String, String, i64);
 

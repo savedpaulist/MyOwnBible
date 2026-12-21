@@ -1107,28 +1107,9 @@ mod tests {
     /// Модуль-фикстура: verses + books — классифицируется как перевод,
     /// имя книги попадает в сводный индекс (merge_books_from).
     fn write_module(dir: &Path, name: &str, book_number: i64) {
-        let path = dir.join(format!("{name}.sqlite3"));
-        let connection = sqlez::connection::Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::bible(dir, name);
         connection
             .exec("INSERT INTO info VALUES('language', 'ru')")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE verses(\
-                   book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE books(\
-                   book_number INTEGER, short_name TEXT, long_name TEXT)",
-            )
             .unwrap()()
         .unwrap();
         connection
@@ -1167,25 +1148,8 @@ mod tests {
     /// Модуль-словарь: богатый — со всеми необязательными колонками,
     /// бедный — только topic/definition (обе схемы встречаются в MyBible).
     fn write_dictionary(dir: &Path, name: &str, rich: bool) {
-        let path = dir.join(format!("{name}.dictionary.sqlite3"));
-        let connection = sqlez::connection::Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec("INSERT INTO info VALUES('is_strong', 'true')")
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::dictionary(dir, name, rich);
         if rich {
-            connection
-                .exec(
-                    "CREATE TABLE dictionary(\
-                       topic TEXT, definition TEXT, lexeme TEXT, \
-                       transliteration TEXT, pronunciation TEXT, short_definition TEXT)",
-                )
-                .unwrap()()
-            .unwrap();
             connection
                 .exec(
                     "INSERT INTO dictionary VALUES(\
@@ -1195,10 +1159,6 @@ mod tests {
                 .unwrap()()
             .unwrap();
         } else {
-            connection
-                .exec("CREATE TABLE dictionary(topic TEXT, definition TEXT)")
-                .unwrap()()
-            .unwrap();
             connection
                 .exec("INSERT INTO dictionary VALUES('G25', 'любить')")
                 .unwrap()()

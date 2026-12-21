@@ -4,7 +4,7 @@
 //! оформление, отдельная страница типографики, чтение и переходы.
 //! Изменения интерфейса применяются сразу; каталоги — по явной кнопке.
 
-use std::path::PathBuf;
+use shell::settings::{Directory, DirectoryChange, DirectoryError};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -89,18 +89,14 @@ impl SettingsWindow {
         .detach();
         Self {
             panel: cx.new(|cx| SettingsPanel::new(window, cx)),
-            initial_setup: !app_services(cx).settings.read().initial_setup_completed,
+            initial_setup: !app_services(cx).settings().initial_setup_completed,
         }
     }
 }
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = app_services(cx)
-            .settings
-            .read()
-            .interface_scale
-            .clamp(0.8, 1.6);
+        let scale = app_services(cx).settings().interface_scale.clamp(0.8, 1.6);
         window.set_rem_size(px(16.0 * scale));
         let initial_setup = self.initial_setup;
         let mobile = crate::mobile::is_mobile_layout();
@@ -121,31 +117,14 @@ impl Render for SettingsWindow {
                         .items_center()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(if initial_setup {
-                            if crate::i18n::is_english(cx) {
-                                "Initial setup".to_string()
-                            } else {
-                                "Первоначальная настройка".to_string()
-                            }
+                            crate::i18n::tr_static("Первоначальная настройка").to_string()
                         } else {
                             crate::i18n::tr(cx, "Настройки").to_string()
                         }),
                 )
             }))
             .children(mobile.then(|| {
-                h_flex()
-                    .h(px(crate::design::TOOLBAR_HEIGHT))
-                    .w_full()
-                    .flex_shrink_0()
-                    .items_center()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::i18n::tr(cx, "Настройки").to_string()),
-                    )
+crate::panel_window::toolbar(crate::i18n::tr(cx,"Настройки"),cx)
                     .child(
                         Button::new("close-mobile-settings")
                             .ghost()
@@ -165,11 +144,7 @@ impl Render for SettingsWindow {
                         .border_1()
                         .border_color(cx.theme().border)
                         .bg(cx.theme().sidebar)
-                        .child(if crate::i18n::is_english(cx) {
-                            "Choose the interface language and module/notes folders on General, then choose a theme and scale on Appearance. Modules must be downloaded, unpacked from their archives into one folder, and that folder selected here."
-                        } else {
-                            "Выберите язык и папки модулей/заметок на странице «Общие», затем тему и масштаб на странице «Внешний вид». Модули нужно скачать, распаковать из архивов в одну папку и указать эту папку здесь."
-                        })
+                        .child(crate::i18n::tr_static("Выберите язык и папки модулей/заметок на странице «Общие», затем тему и масштаб на странице «Внешний вид». Модули нужно скачать, распаковать из архивов в одну папку и указать эту папку здесь."))
                         .child(
                             h_flex()
                                 .w_full()
@@ -178,22 +153,14 @@ impl Render for SettingsWindow {
                                 .child(
                                     Button::new("first-run-download-modules")
                                         .small()
-                                        .label(if crate::i18n::is_english(cx) {
-                                            "Where to download modules"
-                                        } else {
-                                            "Где скачать модули"
-                                        })
+                                        .label(crate::i18n::tr_static("Где скачать модули"))
                                         .on_click(|_, _, cx| cx.open_url("https://www.ph4.ru/b4_1.php")),
                                 )
                                 .child(
                                     Button::new("finish-first-run")
                                         .primary()
                                         .small()
-                                        .label(if crate::i18n::is_english(cx) {
-                                            "Finish setup"
-                                        } else {
-                                            "Завершить настройку"
-                                        })
+                                        .label(crate::i18n::tr_static("Завершить настройку"))
                                         .on_click(|_, window, cx| {
                                             match shell::settings::update(app_services(cx), |settings| {
                                                 settings.initial_setup_completed = true;
@@ -234,25 +201,12 @@ pub fn open_settings_window(cx: &mut App) {
     }
 
     cx.defer(|cx| {
-        let mut window_size = size(px(980.0), px(720.0));
-        if let Some(display) = cx.primary_display() {
-            let available = display.bounds().size;
-            window_size.width = window_size.width.min(available.width * 0.9);
-            window_size.height = window_size.height.min(available.height * 0.9);
-        }
-        let bounds = Bounds::centered(None, window_size, cx);
-        let options = if crate::mobile::is_mobile_layout() {
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            }
-        } else {
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.0), px(480.0))),
-                ..TitleBar::window_options()
-            }
-        };
+        let options = crate::panel_window::options(
+            cx,
+            size(px(980.), px(720.)),
+            size(px(720.), px(480.)),
+            0.9,
+        );
         let result = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| SettingsWindow::new(window, cx))
         });
@@ -288,7 +242,7 @@ impl SettingsPanel {
                 .unwrap_or_else(|| hsla(0.43, 0.12, 0.18, 1.0));
         let theme_name_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Моя тема")
+                .placeholder(crate::i18n::tr_static("Моя тема"))
                 .default_value(settings.theme_generator_name.clone())
         });
         let theme_background_picker =
@@ -326,12 +280,12 @@ impl SettingsPanel {
                     return;
                 };
                 if this.theme_before_preview.is_none() {
-                    this.theme_before_preview =
-                        Some(app_services(cx).settings.read().theme.clone());
+                    this.theme_before_preview = Some(app_services(cx).settings().theme.clone());
                 }
                 let color = crate::annotations::to_hex(*color);
                 if let Err(error) = crate::theme::preview_analogous(&color, cx) {
-                    this.status = Some(format!("Не удалось показать тему: {error}"));
+                    this.status =
+                        Some(crate::i18n::message("Не удалось показать тему: {}", &error));
                 }
                 cx.refresh_windows();
             },
@@ -345,12 +299,12 @@ impl SettingsPanel {
                         return;
                     };
                     if this.theme_before_preview.is_none() {
-                        this.theme_before_preview =
-                            Some(app_services(cx).settings.read().theme.clone());
+                        this.theme_before_preview = Some(app_services(cx).settings().theme.clone());
                     }
                     let colors = this.custom_palette(cx);
                     if let Err(error) = crate::theme::preview_custom_theme(&colors, cx) {
-                        this.status = Some(format!("Не удалось показать тему: {error}"));
+                        this.status =
+                            Some(crate::i18n::message("Не удалось показать тему: {}", &error));
                     }
                     this.pages = None;
                     cx.refresh_windows();
@@ -380,7 +334,7 @@ impl SettingsPanel {
         let theme = self
             .theme_before_preview
             .take()
-            .unwrap_or_else(|| app_services(cx).settings.read().theme.clone());
+            .unwrap_or_else(|| app_services(cx).settings().theme.clone());
         crate::theme::apply(&theme, cx);
         self.status = Some(crate::i18n::tr(cx, "Предпросмотр отменён").to_string());
         cx.refresh_windows();
@@ -436,7 +390,7 @@ impl SettingsPanel {
             let capturing = panel
                 .upgrade()
                 .is_some_and(|panel| panel.read(cx).capturing_hotkey == Some(target));
-            let settings = app_services(cx).settings.read();
+            let settings = app_services(cx).settings();
             let assigned = match target {
                 HotkeyTarget::ScrollUp => settings.scroll_up_hotkey.as_deref(),
                 HotkeyTarget::ScrollDown => settings.scroll_down_hotkey.as_deref(),
@@ -554,7 +508,7 @@ impl SettingsPanel {
         SettingItem::new(
             crate::i18n::tr_static("Цветовая тема"),
             SettingField::render(move |_options, _window, cx| {
-                let current = app_services(cx).settings.read().theme.clone();
+                let current = app_services(cx).settings().theme.clone();
                 let previewing = panel
                     .upgrade()
                     .is_some_and(|panel| panel.read(cx).theme_before_preview.is_some());
@@ -691,19 +645,22 @@ impl SettingsPanel {
                         match result {
                             Ok(names) => {
                                 this.theme_before_preview = None;
-                                this.status = Some(format!(
+                                this.status = Some(crate::i18n::pair(
                                     "Создано {} вариантов USER+{}. Выбрана аналоговая тема.",
                                     names.len(),
                                     if name.is_empty() {
                                         "Моя тема"
                                     } else {
                                         &name
-                                    }
+                                    },
                                 ));
                                 navigation::notify_settings_changed(cx);
                             }
                             Err(error) => {
-                                this.status = Some(format!("Не удалось собрать тему: {error}"));
+                                this.status = Some(crate::i18n::message(
+                                    "Не удалось собрать тему: {}",
+                                    &error,
+                                ));
                             }
                         }
                         cx.notify();
@@ -1121,9 +1078,14 @@ impl SettingsPanel {
                         this.status = Some(match result {
                             Ok(()) => {
                                 this.theme_before_preview = None;
-                                "Текущая редакция сохранена отдельной темой «Моя тема».".to_string()
+                                crate::i18n::tr_static(
+                                    "Текущая редакция сохранена отдельной темой «Моя тема».",
+                                )
+                                .to_string()
                             }
-                            Err(error) => format!("Не удалось сохранить тему: {error}"),
+                            Err(error) => {
+                                crate::i18n::message("Не удалось сохранить тему: {}", &error)
+                            }
                         });
                         this.pages = None;
                         navigation::notify_settings_changed(cx);
@@ -1171,12 +1133,16 @@ impl SettingsPanel {
         match shell::settings::update(app_services(cx), patch) {
             Ok(()) => {
                 set_save_status(
-                    "Последнее изменение успешно записано в settings.json.".to_string(),
+                    crate::i18n::tr_static("Последнее изменение успешно записано в settings.json.")
+                        .to_string(),
                 );
                 true
             }
             Err(error) => {
-                let message = format!("Не удалось сохранить settings.json: {error:#}");
+                let message = crate::i18n::message(
+                    "Не удалось сохранить settings.json: {}",
+                    format_args!("{error:#}"),
+                );
                 log::error!("{message}");
                 set_save_status(message);
                 // Notify even on failure so the settings page can display the
@@ -1187,69 +1153,56 @@ impl SettingsPanel {
         }
     }
 
-    fn apply_modules_dir(&mut self, cx: &mut Context<Self>) {
-        let path = self.modules_dir_input.read(cx).value().trim().to_string();
-        if path.is_empty() {
-            self.status = Some("Укажите папку с модулями MyBible.".to_string());
-            cx.notify();
-            return;
+    fn apply_dir(&mut self, kind: Directory, cx: &mut Context<Self>) {
+        let input = match kind {
+            Directory::Modules => &self.modules_dir_input,
+            Directory::Notes => &self.notes_dir_input,
         }
-        let dir = PathBuf::from(&path);
-        if !dir.is_dir() {
-            self.status = Some(format!("Папка не найдена: {}", dir.display()));
-            cx.notify();
-            return;
-        }
-        if let Err(error) = shell::settings::update(app_services(cx), move |s| {
-            s.modules_dir = dir;
-        }) {
-            self.status = Some(format!("Не удалось сохранить настройки: {error:#}"));
-            cx.notify();
-            return;
-        }
-        let count = shell::settings::rescan_modules(app_services(cx));
-        crate::module_events::wake(cx);
-        let services = crate::services::app_services_arc(cx);
-        cx.background_spawn(async move { shell::search::warm_indexes(&services) })
-            .detach();
-        self.status = Some(format!(
-            "Каталог модулей применён. Найдено модулей: {count}."
-        ));
-        navigation::notify_settings_changed(cx);
-        cx.notify();
-    }
-
-    fn apply_notes_dir(&mut self, cx: &mut Context<Self>) {
-        let path = self.notes_dir_input.read(cx).value().trim().to_string();
-        let dir = if path.is_empty() {
-            None
-        } else {
-            let candidate = PathBuf::from(&path);
-            if !candidate.is_dir() {
-                self.status = Some(format!("Папка заметок не найдена: {}", candidate.display()));
-                cx.notify();
-                return;
+        .read(cx)
+        .value();
+        let result = shell::settings::change_directory(app_services(cx), kind, &input);
+        let changed = result.is_ok();
+        self.status = Some(match result {
+            Err(DirectoryError::Missing) => {
+                crate::i18n::tr_static("Укажите папку с модулями MyBible.").to_owned()
             }
-            Some(candidate)
-        };
-        if let Err(error) = shell::settings::update(app_services(cx), move |s| {
-            s.notes_dir = dir;
-        }) {
-            self.status = Some(format!("Не удалось сохранить настройки: {error:#}"));
-            cx.notify();
-            return;
-        }
-        let enabled = shell::settings::reinit_notes(app_services(cx));
-        crate::sync::bind_notes(cx);
-        crate::sync::local_edit(cx);
-        self.status = Some(if enabled {
-            "Папка заметок применена.".to_string()
-        } else if path.is_empty() {
-            "Хранилище заметок отключено.".to_string()
-        } else {
-            "Не удалось открыть хранилище заметок. Подробности — в журнале.".to_string()
+            Err(DirectoryError::NotFound(dir)) => crate::i18n::message(
+                if kind == Directory::Notes {
+                    "Папка заметок не найдена: {}"
+                } else {
+                    "Папка не найдена: {}"
+                },
+                dir.display(),
+            ),
+            Err(DirectoryError::Save(error)) => crate::i18n::message(
+                "Не удалось сохранить настройки: {}",
+                format_args!("{error:#}"),
+            ),
+            Ok(DirectoryChange::Modules(count)) => {
+                crate::module_events::wake(cx);
+                let services = crate::services::app_services_arc(cx);
+                cx.background_spawn(async move { shell::search::warm_indexes(&services) })
+                    .detach();
+                crate::i18n::message("Каталог модулей применён. Найдено модулей: {}.", count)
+            }
+            Ok(DirectoryChange::Notes { enabled, disabled }) => {
+                crate::sync::bind_notes(cx);
+                crate::sync::local_edit(cx);
+                if enabled {
+                    crate::i18n::tr_static("Папка заметок применена.").to_string()
+                } else if disabled {
+                    crate::i18n::tr_static("Хранилище заметок отключено.").to_string()
+                } else {
+                    crate::i18n::tr_static(
+                        "Не удалось открыть хранилище заметок. Подробности — в журнале.",
+                    )
+                    .to_string()
+                }
+            }
         });
-        navigation::notify_settings_changed(cx);
+        if changed {
+            navigation::notify_settings_changed(cx);
+        }
         cx.notify();
     }
 
@@ -1258,10 +1211,10 @@ impl SettingsPanel {
     fn path_item(
         panel: &WeakEntity<Self>,
         input: &Entity<InputState>,
-        is_notes: bool,
+        kind: Directory,
         apply_id: &'static str,
-        apply: fn(&mut Self, &mut Context<Self>),
     ) -> SettingItem {
+        let is_notes = kind == Directory::Notes;
         let input = input.clone();
         let panel_for_apply = panel.clone();
         let panel_for_browse = panel.clone();
@@ -1286,9 +1239,9 @@ impl SettingsPanel {
             .on_click(move |_, window, cx| {
                 let _ = picker_panel.update(cx, |this, cx| {
                     let prompt = if is_notes {
-                        "Выберите папку для хранилища заметок"
+                        crate::i18n::tr_static("Выберите папку для хранилища заметок")
                     } else {
-                        "Выберите папку с модулями MyBible"
+                        crate::i18n::tr_static("Выберите папку с модулями MyBible")
                     };
                     let receiver = cx.prompt_for_paths(PathPromptOptions {
                         files: false,
@@ -1296,7 +1249,7 @@ impl SettingsPanel {
                         multiple: false,
                         prompt: Some(prompt.into()),
                     });
-                    this.status = Some("Ожидаю выбор папки…".to_string());
+                    this.status = Some(crate::i18n::tr_static("Ожидаю выбор папки…").to_string());
                     cx.notify();
                     cx.spawn_in(window, async move |this, window| {
                         let result = receiver.await;
@@ -1313,25 +1266,30 @@ impl SettingsPanel {
                                         target.update(cx, |state, cx| {
                                             state.set_value(value, window, cx);
                                         });
-                                        if is_notes {
-                                            this.apply_notes_dir(cx);
-                                        } else {
-                                            this.apply_modules_dir(cx);
-                                        }
+                                        this.apply_dir(kind, cx);
                                     } else {
-                                        this.status = Some("Папка не выбрана.".to_string());
+                                        this.status = Some(
+                                            crate::i18n::tr_static("Папка не выбрана.").to_string(),
+                                        );
                                     }
                                 }
                                 Ok(Ok(None)) => {
-                                    this.status = Some("Выбор папки отменён.".to_string());
+                                    this.status = Some(
+                                        crate::i18n::tr_static("Выбор папки отменён.").to_string(),
+                                    );
                                 }
                                 Ok(Err(error)) => {
-                                    this.status =
-                                        Some(format!("Не удалось открыть проводник: {error:#}"));
+                                    this.status = Some(crate::i18n::message(
+                                        "Не удалось открыть проводник: {}",
+                                        format_args!("{error:#}"),
+                                    ));
                                 }
                                 Err(_) => {
                                     this.status = Some(
-                                        "Диалог выбора папки закрылся без результата.".to_string(),
+                                        crate::i18n::tr_static(
+                                            "Диалог выбора папки закрылся без результата.",
+                                        )
+                                        .to_string(),
                                     );
                                 }
                             }
@@ -1346,7 +1304,7 @@ impl SettingsPanel {
                 .when(mobile, |button| button.w_full().h(px(44.)))
                 .label(crate::i18n::tr(_cx, "Применить"))
                 .on_click(move |_, _window, cx| {
-                    let _ = panel.update(cx, |this, cx| apply(this, cx));
+                    let _ = panel.update(cx, |this, cx| this.apply_dir(kind, cx));
                 });
             if mobile {
                 v_flex()
@@ -1376,7 +1334,7 @@ impl SettingsPanel {
         if !selected.is_empty() && !fonts.iter().any(|font| font.eq_ignore_ascii_case(selected)) {
             options.push((
                 selected.into(),
-                format!("{selected} (не найден сейчас)").into(),
+                crate::i18n::message("{} (не найден сейчас)", &selected).into(),
             ));
         }
         options.extend(fonts.iter().map(|font| {
@@ -1390,12 +1348,12 @@ impl SettingsPanel {
         SettingItem::render(move |_options, _window, cx| {
             let mobile = crate::mobile::is_mobile_layout();
             let (family, font_size, profile_title) = {
-                let settings = app_services(cx).settings.read();
+                let settings = app_services(cx).settings();
                 match target {
                     FontPreviewTarget::Interface => (
                         settings.ui_font_family.clone(),
                         settings.ui_font_size,
-                        "Предпросмотр интерфейса",
+                        crate::i18n::tr_static("Предпросмотр интерфейса"),
                     ),
                     FontPreviewTarget::Bible => (
                         settings.reading_font_family.clone(),
@@ -1404,12 +1362,12 @@ impl SettingsPanel {
                         } else {
                             settings.ui_font_size
                         },
-                        "Предпросмотр текста Библии",
+                        crate::i18n::tr_static("Предпросмотр текста Библии"),
                     ),
                     FontPreviewTarget::SidePanels => (
                         settings.side_panel_font_family.clone(),
                         settings.side_panel_font_size,
-                        "Предпросмотр боковых панелей",
+                        crate::i18n::tr_static("Предпросмотр боковых панелей"),
                     ),
                 }
             };
@@ -1420,7 +1378,7 @@ impl SettingsPanel {
             };
             let muted = cx.theme().muted_foreground;
             let font_label = if family.is_empty() {
-                "Системный шрифт (по умолчанию)".to_string()
+                crate::i18n::tr_static("Системный шрифт (по умолчанию)").to_string()
             } else {
                 family.clone()
             };
@@ -1512,7 +1470,7 @@ impl SettingsPanel {
                             .child(div().text_xs().text_color(muted).child(crate::i18n::tr_static("1:1 · Образец текста Писания"))),
                     );
                     [
-                        ("Греческий", "Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν.", false),
+                        (crate::i18n::tr_static("Греческий"), "Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν.", false),
                         ("English", "In the beginning was the Word, and the Word was with God.", false),
                         ("Русский", "В начале было Слово, и Слово было у Бога.", false),
                         ("עברית", "בְּרֵאשִׁית בָּרָא אֱלֹהִים אֵת הַשָּׁמַיִם וְאֵת הָאָרֶץ", true),
@@ -1642,7 +1600,7 @@ impl SettingsPanel {
                     .into_iter()
                     .map(|n| (n.to_string().into(), format!("{n}%").into()))
                     .collect::<Vec<_>>(),
-                move |cx| format!("{:.0}", 100. * get(&app_services(cx).settings.read())).into(),
+                move |cx| format!("{:.0}", 100. * get(&app_services(cx).settings())).into(),
                 move |value, cx| {
                     let scale =
                         crate::ui_scale::line_scale(value.parse::<f32>().unwrap_or(100.) / 100.);
@@ -1668,7 +1626,7 @@ impl SettingsPanel {
                 crate::i18n::tr(cx, "Семейство шрифта"),
                 SettingField::scrollable_dropdown(
                     fonts,
-                    move |cx| family(&app_services(cx).settings.read()).clone().into(),
+                    move |cx| family(&app_services(cx).settings()).clone().into(),
                     move |value, cx| {
                         let value = value.to_string();
                         if Self::persist_settings(cx, move |settings| set_family(settings, value)) {
@@ -1682,7 +1640,7 @@ impl SettingsPanel {
                 SettingField::dropdown(
                     Self::font_size_options(true),
                     move |cx| {
-                        let size = size(&app_services(cx).settings.read());
+                        let size = size(&app_services(cx).settings());
                         if size > 0. {
                             (size.round() as u32).to_string().into()
                         } else {
@@ -1707,25 +1665,18 @@ impl SettingsPanel {
         ))
         .chain(std::iter::once((
             "current_module".into(),
-            crate::i18n::tr_static("Текущий модуль").into(),
+            crate::i18n::tr_static("Текущий перевод").into(),
         )))
-        .chain(
-            app_services(cx)
-                .registry
-                .modules()
-                .into_iter()
-                .filter(|module| module.kind == ModuleKind::BibleTranslation)
-                .map(|module| {
-                    let label = module
-                        .description
-                        .clone()
-                        .unwrap_or_else(|| module.id.to_string());
-                    (
-                        SharedString::from(module.id.to_string()),
-                        SharedString::from(label),
-                    )
-                }),
-        )
+        .chain(app_services(cx).translations().map(|module| {
+            let label = module
+                .description
+                .clone()
+                .unwrap_or_else(|| module.id.to_string());
+            (
+                SharedString::from(module.id.to_string()),
+                SharedString::from(label),
+            )
+        }))
         .collect();
 
         let panel = cx.entity().downgrade();
@@ -1756,8 +1707,7 @@ impl SettingsPanel {
                                     ("english".into(), "English".into()),
                                 ],
                                 |cx: &App| match app_services(cx)
-                                    .settings
-                                    .read()
+                                    .settings()
                                     .interface_language
                                 {
                                     shell::settings::InterfaceLanguage::Russian => "russian".into(),
@@ -1802,32 +1752,12 @@ impl SettingsPanel {
                                     .on_click(|_, _, cx| {
                                         cx.open_url("https://www.ph4.ru/b4_1.php")
                                     });
-                                if mobile {
-                                    v_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .child(description)
-                                        .child(button)
-                                        .into_any_element()
-                                } else {
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(description)
-                                        .child(button)
-                                        .into_any_element()
-                                }
+action_row(mobile,description,button)
                             }),
                             Self::path_item(
                                 &panel,
                                 &self.modules_dir_input,
-                                false,
-                                "apply-modules-dir",
-                                Self::apply_modules_dir,
+Directory::Modules,"apply-modules-dir",
                             )
                             .description(
                                 crate::i18n::tr(cx, "Папка с базами модулей MyBible (*.sqlite3). Выберите её через проводник или вставьте путь вручную."),
@@ -1835,9 +1765,7 @@ impl SettingsPanel {
                             Self::path_item(
                                 &panel,
                                 &self.notes_dir_input,
-                                true,
-                                "apply-notes-dir",
-                                Self::apply_notes_dir,
+Directory::Notes,"apply-notes-dir",
                             )
                             .description(
                                 crate::i18n::tr(cx, "Папка Markdown-хранилища (например, Obsidian). Пустое значение отключает заметки."),
@@ -1848,7 +1776,7 @@ impl SettingsPanel {
                         .items([SettingItem::render(|_options, _window, cx| {
                             let mobile = crate::mobile::is_mobile_layout();
                             let total = REINDEX_TOTAL.load(Ordering::Acquire);
-                            let pending = app_services(cx).index_building.lock().len().min(total);
+                            let pending = app_services(cx).indexing().pending_count().min(total);
                             let complete = total.saturating_sub(pending);
                             let fraction = if total == 0 { 0. } else { complete as f32 / total as f32 };
                             let description = div()
@@ -1869,25 +1797,7 @@ impl SettingsPanel {
                                     REINDEX_TOTAL.store(total, Ordering::Release);
                                     cx.refresh_windows();
                                 });
-                            let actions = if mobile {
-                                v_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .child(description)
-                                    .child(button)
-                                    .into_any_element()
-                            } else {
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(description)
-                                    .child(button)
-                                    .into_any_element()
-                            };
+let actions=action_row(mobile,description,button);
                             v_flex()
                                 .w_full()
                                 .min_w_0()
@@ -1927,7 +1837,7 @@ impl SettingsPanel {
                         .items([SettingItem::new(
                             crate::i18n::tr(cx, "Показывать подсказки функций"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().show_feature_hints,
+                                |cx: &App| app_services(cx).settings().show_feature_hints,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| s.show_feature_hints = value) {
                                         navigation::notify_settings_changed(cx);
@@ -1939,7 +1849,7 @@ impl SettingsPanel {
                     SettingGroup::new().title(crate::i18n::tr(cx, "Файл настроек")).items([
                         SettingItem::render(|_options, _window, _cx| {
                             let status = last_save_status()
-                                .unwrap_or_else(|| "Ожидает первого изменения настроек.".to_string());
+                                .unwrap_or_else(|| crate::i18n::tr_static("Ожидает первого изменения настроек.").to_string());
                             v_flex()
                                 .w_full()
                                 .gap_1()
@@ -1955,41 +1865,6 @@ impl SettingsPanel {
                                         .child(shell::settings::file_path().display().to_string()),
                                 )
                         }),
-                    ]),
-                    SettingGroup::new().title(crate::i18n::tr(cx, "По умолчанию")).items([
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Перевод для новых вкладок"),
-                            SettingField::dropdown(
-                                translations,
-                                |cx: &App| {
-                                    let services = app_services(cx);
-                                    let settings = services.settings.read();
-                                    if settings.new_tabs_use_current_module {
-                                        return "current_module".into();
-                                    }
-                                    let configured = settings.default_translation.clone();
-                                    drop(settings);
-                                    configured
-                                        .filter(|value| services.registry
-                                            .module(&bible_domain::ids::ModuleId(value.clone()))
-                                            .is_some_and(|meta| meta.kind == ModuleKind::BibleTranslation))
-                                        .unwrap_or_default()
-                                        .into()
-                                },
-                                |value, cx| {
-                                    let value = value.to_string();
-                                    if Self::persist_settings(cx, move |s| {
-                                        s.new_tabs_use_current_module = value == "current_module";
-                                        if !s.new_tabs_use_current_module {
-                                            s.default_translation = (!value.is_empty()).then_some(value);
-                                        }
-                                    }) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        )
-                        .description(crate::i18n::tr(cx, "Перевод, который будет выбран при открытии нового окна чтения.")),
                     ]),
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Внешний вид")).groups([
@@ -2026,9 +1901,9 @@ impl SettingsPanel {
                                     ("1.5".into(), "150 %".into()),
                                     ("1.6".into(), "160 %".into()),
                                 ],
-                                |cx: &App| format!("{:.1}", app_services(cx).settings.read().interface_scale).into(),
+                                |cx: &App| format!("{:.1}", app_services(cx).settings().interface_scale).into(),
                                 |value, cx| {
-                                    let scale = value.parse::<f32>().unwrap_or(1.0).clamp(0.8, 1.6);
+                                    let scale = shell::settings::number(value.as_ref(),1.0,0.8,1.6);
                                     if Self::persist_settings(cx, move |s| {
                                         s.interface_scale = scale;
                                     }) {
@@ -2048,7 +1923,7 @@ impl SettingsPanel {
                                 ],
                                 |cx: &App| {
                                     use shell::settings::TabSize;
-                                    match app_services(cx).settings.read().tab_size {
+                                    match app_services(cx).settings().tab_size {
                                         TabSize::Compact => "compact",
                                         TabSize::Normal => "normal",
                                         TabSize::Large => "large",
@@ -2070,7 +1945,7 @@ impl SettingsPanel {
                         SettingItem::new(crate::i18n::tr(cx, "Размер иконок"), SettingField::dropdown(
                             [12, 14, 16, 18, 20, 22, 24].into_iter()
                                 .map(|size| (size.to_string().into(), format!("{size} px").into())).collect(),
-                            |cx| (app_services(cx).settings.read().icon_size.round() as u32).to_string().into(),
+                            |cx| (app_services(cx).settings().icon_size.round() as u32).to_string().into(),
                             |value, cx| {
                                 let size = value.parse::<f32>().unwrap_or(18.);
                                 if Self::persist_settings(cx, move |settings| settings.icon_size = size) {
@@ -2083,14 +1958,14 @@ impl SettingsPanel {
                             SettingField::dropdown(
                                 vec![
                                     ("0".into(), crate::i18n::tr_static("Автоматически").into()),
-                                    ("720".into(), if crate::i18n::is_english(cx) { "720 px — compact" } else { "720 px — компактно" }.into()),
-                                    ("880".into(), if crate::i18n::is_english(cx) { "880 px — standard" } else { "880 px — стандарт" }.into()),
-                                    ("1040".into(), if crate::i18n::is_english(cx) { "1040 px — wide" } else { "1040 px — широко" }.into()),
-                                    ("1200".into(), if crate::i18n::is_english(cx) { "1200 px — very wide" } else { "1200 px — очень широко" }.into()),
+                                    ("720".into(), crate::i18n::tr_static("720 px — компактно").into()),
+                                    ("880".into(), crate::i18n::tr_static("880 px — стандарт").into()),
+                                    ("1040".into(), crate::i18n::tr_static("1040 px — широко").into()),
+                                    ("1200".into(), crate::i18n::tr_static("1200 px — очень широко").into()),
                                 ],
-                                |cx: &App| format!("{}", app_services(cx).settings.read().reading_column_width as u32).into(),
+                                |cx: &App| format!("{}", app_services(cx).settings().reading_column_width as u32).into(),
                                 |value, cx| {
-                                    let width = value.parse::<f32>().unwrap_or(0.0).clamp(0.0, 1600.0);
+                                    let width = shell::settings::number(value.as_ref(),0.0,0.0,1600.0);
                                     if Self::persist_settings(cx, move |s| {
                                         s.reading_column_width = width;
                                     }) {
@@ -2110,9 +1985,9 @@ impl SettingsPanel {
                                     ("1.25".into(), crate::i18n::tr_static("Свободно").into()),
                                     ("1.50".into(), crate::i18n::tr_static("Очень свободно").into()),
                                 ],
-                                |cx: &App| format!("{:.2}", app_services(cx).settings.read().reading_line_spacing).into(),
+                                |cx: &App| format!("{:.2}", app_services(cx).settings().reading_line_spacing).into(),
                                 |value, cx| {
-                                    let spacing = value.parse::<f32>().unwrap_or(1.0).clamp(0.6, 1.8);
+                                    let spacing = shell::settings::number(value.as_ref(),1.0,0.6,1.8);
                                     if Self::persist_settings(cx, move |s| {
                                         s.reading_line_spacing = spacing;
                                     }) {
@@ -2187,7 +2062,7 @@ impl SettingsPanel {
                             crate::i18n::tr(cx, "Семейство шрифта"),
                             SettingField::scrollable_dropdown(
                                 ui_fonts,
-                                |cx: &App| app_services(cx).settings.read().ui_font_family.clone().into(),
+                                |cx: &App| app_services(cx).settings().ui_font_family.clone().into(),
                                 |value, cx| {
                                     let family = value.to_string();
                                     if Self::persist_settings(cx, move |s| {
@@ -2205,9 +2080,9 @@ impl SettingsPanel {
                             crate::i18n::tr(cx, "Размер шрифта интерфейса"),
                             SettingField::dropdown(
                                 Self::font_size_options(false),
-                                |cx: &App| format!("{}", app_services(cx).settings.read().ui_font_size.round() as u32).into(),
+                                |cx: &App| format!("{}", app_services(cx).settings().ui_font_size.round() as u32).into(),
                                 |value, cx| {
-                                    let size = value.parse::<f32>().unwrap_or(16.0).clamp(10.0, 32.0);
+                                    let size = shell::settings::number(value.as_ref(),16.0,10.0,32.0);
                                     if Self::persist_settings(cx, move |s| s.ui_font_size = size) {
                                         crate::theme::refresh_typography(cx);
                                         navigation::notify_settings_changed(cx);
@@ -2222,7 +2097,7 @@ impl SettingsPanel {
                             crate::i18n::tr(cx, "Семейство шрифта"),
                             SettingField::scrollable_dropdown(
                                 bible_fonts,
-                                |cx: &App| app_services(cx).settings.read().reading_font_family.clone().into(),
+                                |cx: &App| app_services(cx).settings().reading_font_family.clone().into(),
                                 |value, cx| {
                                     let family = value.to_string();
                                     if Self::persist_settings(cx, move |s| s.reading_font_family = family) {
@@ -2238,11 +2113,11 @@ impl SettingsPanel {
                             SettingField::dropdown(
                                 Self::font_size_options(true),
                                 |cx: &App| {
-                                    let size = app_services(cx).settings.read().reading_font_size;
+                                    let size = app_services(cx).settings().reading_font_size;
                                     if size > 0.0 { format!("{}", size.round() as u32).into() } else { "".into() }
                                 },
                                 |value, cx| {
-                                    let size = value.parse::<f32>().unwrap_or(0.0).clamp(0.0, 40.0);
+                                    let size = shell::settings::number(value.as_ref(),0.0,0.0,40.0);
                                     if Self::persist_settings(cx, move |s| s.reading_font_size = size) {
                                         navigation::notify_settings_changed(cx);
                                     }
@@ -2250,17 +2125,41 @@ impl SettingsPanel {
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Размер основного текста иврита, греческого и переводов Библии.")),
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Масштаб текста иврита"),
+                            SettingField::dropdown(
+                                vec![
+                                    ("1.00".into(), "100 %".into()),
+                                    ("1.05".into(), "105 %".into()),
+                                    ("1.10".into(), "110 %".into()),
+                                    ("1.15".into(), "115 %".into()),
+                                    ("1.20".into(), "120 %".into()),
+                                    ("1.25".into(), "125 %".into()),
+                                    ("1.30".into(), "130 %".into()),
+                                    ("1.40".into(), "140 %".into()),
+                                    ("1.50".into(), "150 %".into()),
+                                ],
+                                |cx: &App| format!("{:.2}", app_services(cx).settings().hebrew_font_scale.clamp(1.0, 2.0)).into(),
+                                |value, cx| {
+                                    let scale = shell::settings::number(value.as_ref(),1.15,1.0,2.0);
+                                    if Self::persist_settings(cx, move |s| s.hebrew_font_scale = scale) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .description(crate::i18n::tr(cx, "Положительный коэффициент для увеличения текста в еврейских модулях.")),
                         Self::line_spacing_item(cx,|s|s.reading_line_scale,|s,v|s.reading_line_scale=v),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Размер номера стиха"),
                             SettingField::dropdown(
                                 Self::font_size_options(true),
                                 |cx: &App| {
-                                    let size = app_services(cx).settings.read().verse_number_font_size;
+                                    let size = app_services(cx).settings().verse_number_font_size;
                                     if size > 0.0 { format!("{}", size.round() as u32).into() } else { "".into() }
                                 },
                                 |value, cx| {
-                                    let size = value.parse::<f32>().unwrap_or(0.0).clamp(0.0, 40.0);
+                                    let size = shell::settings::number(value.as_ref(),0.0,0.0,40.0);
                                     if Self::persist_settings(cx, move |s| s.verse_number_font_size = size) {
                                         navigation::notify_settings_changed(cx);
                                     }
@@ -2273,7 +2172,7 @@ impl SettingsPanel {
                             crate::i18n::tr(cx, "Семейство шрифта"),
                             SettingField::scrollable_dropdown(
                                 usage_chart_fonts,
-                                |cx: &App| app_services(cx).settings.read().usage_chart_font_family.clone().into(),
+                                |cx: &App| app_services(cx).settings().usage_chart_font_family.clone().into(),
                                 |value, cx| {
                                     let family = value.to_string();
                                     if Self::persist_settings(cx, move |s| s.usage_chart_font_family = family) {
@@ -2288,11 +2187,11 @@ impl SettingsPanel {
                             SettingField::dropdown(
                                 Self::font_size_options(true),
                                 |cx: &App| {
-                                    let size = app_services(cx).settings.read().usage_chart_font_size;
+                                    let size = app_services(cx).settings().usage_chart_font_size;
                                     if size > 0.0 { format!("{}", size.round() as u32).into() } else { "".into() }
                                 },
                                 |value, cx| {
-                                    let size = value.parse::<f32>().unwrap_or(0.0).clamp(0.0, 40.0);
+                                    let size = shell::settings::number(value.as_ref(),0.0,0.0,40.0);
                                     if Self::persist_settings(cx, move |s| s.usage_chart_font_size = size) {
                                         navigation::notify_settings_changed(cx);
                                     }
@@ -2317,7 +2216,7 @@ impl SettingsPanel {
                             crate::i18n::tr(cx, "Семейство шрифта"),
                             SettingField::scrollable_dropdown(
                                 panel_fonts,
-                                |cx: &App| app_services(cx).settings.read().side_panel_font_family.clone().into(),
+                                |cx: &App| app_services(cx).settings().side_panel_font_family.clone().into(),
                                 |value, cx| {
                                     let family = value.to_string();
                                     if Self::persist_settings(cx, move |s| s.side_panel_font_family = family) {
@@ -2332,9 +2231,9 @@ impl SettingsPanel {
                             crate::i18n::tr(cx, "Размер текста правой панели"),
                             SettingField::dropdown(
                                 Self::font_size_options(false),
-                                |cx: &App| format!("{}", app_services(cx).settings.read().side_panel_font_size.round() as u32).into(),
+                                |cx: &App| format!("{}", app_services(cx).settings().side_panel_font_size.round() as u32).into(),
                                 |value, cx| {
-                                    let size = value.parse::<f32>().unwrap_or(14.0).clamp(10.0, 32.0);
+                                    let size = shell::settings::number(value.as_ref(),14.0,10.0,32.0);
                                     if Self::persist_settings(cx, move |s| s.side_panel_font_size = size) {
                                         navigation::notify_settings_changed(cx);
                                     }
@@ -2352,9 +2251,9 @@ impl SettingsPanel {
                                     ("1.4".into(), "140 %".into()), ("1.5".into(), "150 %".into()),
                                     ("1.6".into(), "160 %".into()),
                                 ],
-                                |cx: &App| format!("{:.1}", app_services(cx).settings.read().side_panel_font_scale).into(),
+                                |cx: &App| format!("{:.1}", app_services(cx).settings().side_panel_font_scale).into(),
                                 |value, cx| {
-                                    let scale = value.parse::<f32>().unwrap_or(1.0).clamp(0.8, 1.6);
+                                    let scale = shell::settings::number(value.as_ref(),1.0,0.8,1.6);
                                     if Self::persist_settings(cx, move |s| s.side_panel_font_scale = scale) {
                                         navigation::notify_settings_changed(cx);
                                     }
@@ -2369,7 +2268,7 @@ impl SettingsPanel {
                         SettingItem::new(
                             crate::i18n::tr(cx, "Отображать курсор"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().show_reading_cursor,
+                                |cx: &App| app_services(cx).settings().show_reading_cursor,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| s.show_reading_cursor = value) {
                                         navigation::notify_settings_changed(cx);
@@ -2377,38 +2276,48 @@ impl SettingsPanel {
                                 },
                             ),
                         )
-                        .description(crate::i18n::tr(cx, "Показывать блочный курсор в стиле VIM на выбранном слове.")),
+                        .description(crate::i18n::tr(cx, "Показывать курсор на выбранном слове.")),
                         SettingItem::new(
-                            crate::i18n::tr(cx, "Масштаб текста иврита"),
+                            crate::i18n::tr(cx, "Форма курсора"),
                             SettingField::dropdown(
-                                vec![
-                                    ("1.00".into(), "100 %".into()),
-                                    ("1.05".into(), "105 %".into()),
-                                    ("1.10".into(), "110 %".into()),
-                                    ("1.15".into(), "115 %".into()),
-                                    ("1.20".into(), "120 %".into()),
-                                    ("1.25".into(), "125 %".into()),
-                                    ("1.30".into(), "130 %".into()),
-                                    ("1.40".into(), "140 %".into()),
-                                    ("1.50".into(), "150 %".into()),
-                                ],
-                                |cx: &App| format!("{:.2}", app_services(cx).settings.read().hebrew_font_scale.clamp(1.0, 2.0)).into(),
+                                vec![("block".into(), crate::i18n::tr(cx,"Блок")),
+                                     ("narrow".into(), crate::i18n::tr(cx,"Узкий блок")),
+                                     ("bar".into(), crate::i18n::tr(cx,"Палочка"))],
+                                |cx: &App| {
+                                    use shell::settings::ReadingCursorShape::*;
+                                    match app_services(cx).settings().reading_cursor_shape {
+                                        Block => "block", Narrow => "narrow", Bar => "bar",
+                                    }.into()
+                                },
                                 |value, cx| {
-                                    let scale = value.parse::<f32>().unwrap_or(1.15).clamp(1.0, 2.0);
-                                    if Self::persist_settings(cx, move |s| s.hebrew_font_scale = scale) {
+                                    use shell::settings::ReadingCursorShape::*;
+                                    let shape = match value.as_ref() {
+                                        "narrow" => Narrow, "bar" => Bar, _ => Block,
+                                    };
+                                    if Self::persist_settings(cx, move |s| s.reading_cursor_shape = shape) {
                                         navigation::notify_settings_changed(cx);
                                     }
                                 },
                             ),
-                        )
-                        .description(crate::i18n::tr(cx, "Положительный коэффициент для увеличения текста в еврейских модулях.")),
+                        ),
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Мигание курсора"),
+                            SettingField::checkbox(
+                                |cx: &App| app_services(cx).settings().reading_cursor_blink,
+                                |value, cx| {
+                                    if Self::persist_settings(cx, move |s| s.reading_cursor_blink = value) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        ),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Подсветка морфологии"),
                             SettingField::dropdown(
                                 vec![("off".into(), crate::i18n::tr_static("Выкл").into()), ("parts_of_speech".into(), crate::i18n::tr_static("По частям речи").into())],
                                 |cx: &App| {
                                     use shell::settings::MorphologyColorScheme::*;
-                                    match app_services(cx).settings.read().morphology_color_scheme {
+                                    match app_services(cx).settings().morphology_color_scheme {
                                         Off => "off".into(),
                                         PartsOfSpeech => "parts_of_speech".into(),
                                     }
@@ -2433,9 +2342,9 @@ impl SettingsPanel {
                                     ("1.20".into(), "120 %".into()),
                                     ("1.40".into(), "140 %".into()),
                                 ],
-                                |cx: &App| format!("{:.2}", app_services(cx).settings.read().morphology_color_contrast.clamp(0.6, 1.4)).into(),
+                                |cx: &App| format!("{:.2}", app_services(cx).settings().morphology_color_contrast.clamp(0.6, 1.4)).into(),
                                 |value, cx| {
-                                    let contrast = value.parse::<f32>().unwrap_or(1.0).clamp(0.6, 1.4);
+                                    let contrast = shell::settings::number(value.as_ref(),1.0,0.6,1.4);
                                     if Self::persist_settings(cx, move |s| s.morphology_color_contrast = contrast) {
                                         navigation::notify_settings_changed(cx);
                                     }
@@ -2446,7 +2355,7 @@ impl SettingsPanel {
                         SettingItem::new(
                             crate::i18n::tr(cx, "Критический аппарат"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().show_critical_text,
+                                |cx: &App| app_services(cx).settings().show_critical_text,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| {
                                         s.show_critical_text = value;
@@ -2460,7 +2369,7 @@ impl SettingsPanel {
                         SettingItem::new(
                             crate::i18n::tr(cx, "Номера стихов"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().show_verse_numbers,
+                                |cx: &App| app_services(cx).settings().show_verse_numbers,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| {
                                         s.show_verse_numbers = value;
@@ -2482,7 +2391,7 @@ impl SettingsPanel {
                                 crate::i18n::tr(cx, "Скролл вверх по"),
                                 SettingField::dropdown(
                                     vec![("verse".into(), crate::i18n::tr_static("Стиху").into()), ("page".into(), crate::i18n::tr_static("Странице").into())],
-                                    |cx: &App| match app_services(cx).settings.read().scroll_up_mode {
+                                    |cx: &App| match app_services(cx).settings().scroll_up_mode {
                                         shell::settings::HotkeyScrollMode::Verse => "verse".into(),
                                         shell::settings::HotkeyScrollMode::Page => "page".into(),
                                     },
@@ -2497,7 +2406,7 @@ impl SettingsPanel {
                                 crate::i18n::tr(cx, "Скролл вниз по"),
                                 SettingField::dropdown(
                                     vec![("verse".into(), crate::i18n::tr_static("Стиху").into()), ("page".into(), crate::i18n::tr_static("Странице").into())],
-                                    |cx: &App| match app_services(cx).settings.read().scroll_down_mode {
+                                    |cx: &App| match app_services(cx).settings().scroll_down_mode {
                                         shell::settings::HotkeyScrollMode::Verse => "verse".into(),
                                         shell::settings::HotkeyScrollMode::Page => "page".into(),
                                     },
@@ -2514,7 +2423,7 @@ impl SettingsPanel {
                         SettingItem::new(
                             crate::i18n::tr(cx, "Библия: вставлять ссылку"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().copy_bible_include_reference,
+                                |cx: &App| app_services(cx).settings().copy_bible_include_reference,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| s.copy_bible_include_reference = value) {
                                         navigation::notify_settings_changed(cx);
@@ -2525,7 +2434,7 @@ impl SettingsPanel {
                         SettingItem::new(
                             crate::i18n::tr(cx, "Библия: брать текст в кавычки"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().copy_bible_quote_text,
+                                |cx: &App| app_services(cx).settings().copy_bible_quote_text,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| s.copy_bible_quote_text = value) {
                                         navigation::notify_settings_changed(cx);
@@ -2536,7 +2445,7 @@ impl SettingsPanel {
                         SettingItem::new(
                             crate::i18n::tr(cx, "Словари: вставлять ссылку на модуль"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().copy_dictionary_include_reference,
+                                |cx: &App| app_services(cx).settings().copy_dictionary_include_reference,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| s.copy_dictionary_include_reference = value) {
                                         navigation::notify_settings_changed(cx);
@@ -2547,7 +2456,7 @@ impl SettingsPanel {
                         SettingItem::new(
                             crate::i18n::tr(cx, "Комментарии: вставлять ссылку на модуль"),
                             SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings.read().copy_commentary_include_reference,
+                                |cx: &App| app_services(cx).settings().copy_commentary_include_reference,
                                 |value, cx| {
                                     if Self::persist_settings(cx, move |s| s.copy_commentary_include_reference = value) {
                                         navigation::notify_settings_changed(cx);
@@ -2562,7 +2471,7 @@ impl SettingsPanel {
                                     ("start".into(), crate::i18n::tr_static("В начале").into()),
                                     ("end".into(), crate::i18n::tr_static("В конце").into()),
                                 ],
-                                |cx: &App| match app_services(cx).settings.read().copy_reference_position {
+                                |cx: &App| match app_services(cx).settings().copy_reference_position {
                                     shell::settings::CopyReferencePosition::Start => "start".into(),
                                     shell::settings::CopyReferencePosition::End => "end".into(),
                                 },
@@ -2581,7 +2490,42 @@ impl SettingsPanel {
                     ]),
                 ]),
                 crate::sync::page(),
-                SettingPage::new(crate::i18n::tr(cx, "Переходы")).groups([SettingGroup::new()
+                SettingPage::new(crate::i18n::tr(cx, "Переходы")).groups([
+                    SettingGroup::new().title(crate::i18n::tr(cx, "По умолчанию")).items([
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Перевод для новых вкладок"),
+                            SettingField::dropdown(
+                                translations,
+                                |cx: &App| {
+                                    let services = app_services(cx);
+                                    let settings = services.settings();
+                                    if settings.new_tabs_use_current_module {
+                                        return "current_module".into();
+                                    }
+                                    let configured = settings.default_translation.clone();
+                                    drop(settings);
+                                    configured
+                                        .filter(|value| services.module(&bible_domain::ids::ModuleId(value.clone()))
+                                            .is_some_and(|meta| meta.kind == ModuleKind::BibleTranslation))
+                                        .unwrap_or_default()
+                                        .into()
+                                },
+                                |value, cx| {
+                                    let value = value.to_string();
+                                    if Self::persist_settings(cx, move |s| {
+                                        s.new_tabs_use_current_module = value == "current_module";
+                                        if !s.new_tabs_use_current_module {
+                                            s.default_translation = (!value.is_empty()).then_some(value);
+                                        }
+                                    }) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .description(crate::i18n::tr(cx, "Перевод, который будет выбран при открытии нового окна чтения.")),
+                    ]),
+                    SettingGroup::new()
                     .title(crate::i18n::tr(cx, "Библейские ссылки"))
                     .items([SettingItem::new(
                         crate::i18n::tr(cx, "Открывать места Писания"),
@@ -2590,7 +2534,7 @@ impl SettingsPanel {
                                 ("reuse_current".into(), crate::i18n::tr_static("В текущей вкладке").into()),
                                 ("new_tab".into(), crate::i18n::tr_static("В новой вкладке").into()),
                             ],
-                            |cx: &App| match app_services(cx).settings.read().link_open_mode {
+                            |cx: &App| match app_services(cx).settings().link_open_mode {
                                 shell::settings::LinkOpenMode::ReuseCurrent => "reuse_current".into(),
                                 shell::settings::LinkOpenMode::NewTab => "new_tab".into(),
                             },
@@ -2748,5 +2692,27 @@ impl Render for SettingsPanel {
                 )
             })
             .child(div().w_full().flex_1().min_w_0().min_h_0().child(settings))
+    }
+}
+
+fn action_row(mobile: bool, description: impl IntoElement, button: impl IntoElement) -> AnyElement {
+    if mobile {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(description)
+            .child(button)
+            .into_any_element()
+    } else {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(description)
+            .child(button)
+            .into_any_element()
     }
 }

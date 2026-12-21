@@ -53,12 +53,7 @@ fn edge_from_row(row: EdgeRowTuple) -> ChainEdge {
     }
 }
 
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
+use crate::now_unix;
 
 pub(crate) fn write_positions(
     conn: &sqlez::connection::Connection,
@@ -450,6 +445,35 @@ mod tests {
     use super::*;
     use bible_domain::reference::Reference;
 
+    fn two_nodes(start: u16, end: u16) -> SqliteChainStore {
+        let store = store();
+        store.chain_upsert("c1", "Цепочка").unwrap();
+        store
+            .node_upsert(&sample_node(
+                "n1",
+                "c1",
+                vec![Reference {
+                    book_number: 500,
+                    chapter: 3,
+                    verse: Some(16),
+                    end_verse: None,
+                }],
+            ))
+            .unwrap();
+        store
+            .node_upsert(&sample_node(
+                "n2",
+                "c1",
+                vec![Reference {
+                    book_number: 500,
+                    chapter: 3,
+                    verse: Some(start),
+                    end_verse: Some(end),
+                }],
+            ))
+            .unwrap();
+        store
+    }
     fn store() -> SqliteChainStore {
         SqliteChainStore::new(StateDb::in_memory().unwrap())
     }
@@ -665,32 +689,7 @@ mod tests {
 
     #[test]
     fn node_and_edge_crud_with_cascade() {
-        let store = store();
-        store.chain_upsert("c1", "Цепочка").unwrap();
-        store
-            .node_upsert(&sample_node(
-                "n1",
-                "c1",
-                vec![Reference {
-                    book_number: 500,
-                    chapter: 3,
-                    verse: Some(16),
-                    end_verse: None,
-                }],
-            ))
-            .unwrap();
-        store
-            .node_upsert(&sample_node(
-                "n2",
-                "c1",
-                vec![Reference {
-                    book_number: 500,
-                    chapter: 3,
-                    verse: Some(14),
-                    end_verse: Some(18),
-                }],
-            ))
-            .unwrap();
+        let store = two_nodes(14, 18);
         store
             .edge_insert(&ChainEdge {
                 chain_id: "c1".into(),
@@ -723,32 +722,7 @@ mod tests {
 
     #[test]
     fn referencing_chapter_finds_exact_and_range() {
-        let store = store();
-        store.chain_upsert("c1", "Цепочка").unwrap();
-        store
-            .node_upsert(&sample_node(
-                "n1",
-                "c1",
-                vec![Reference {
-                    book_number: 500,
-                    chapter: 3,
-                    verse: Some(16),
-                    end_verse: None,
-                }],
-            ))
-            .unwrap();
-        store
-            .node_upsert(&sample_node(
-                "n2",
-                "c1",
-                vec![Reference {
-                    book_number: 500,
-                    chapter: 3,
-                    verse: Some(1),
-                    end_verse: Some(5),
-                }],
-            ))
-            .unwrap();
+        let store = two_nodes(1, 5);
         store
             .node_upsert(&sample_node(
                 "n3",

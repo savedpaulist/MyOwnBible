@@ -67,6 +67,22 @@ pub struct Status {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<std::sync::atomic::AtomicBool>);
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled(), "Синхронизация прервана");
+        Ok(())
+    }
+}
+
 pub struct SyncService {
     directory: PathBuf,
     db: Option<Arc<StateDb>>,
@@ -244,12 +260,22 @@ impl SyncService {
     }
 
     pub fn run(&self, vault: Option<PathBuf>, trigger: Trigger) -> Result<SyncResult> {
+        self.run_cancellable(vault, trigger, Cancellation::default())
+    }
+
+    pub fn run_cancellable(
+        &self,
+        vault: Option<PathBuf>,
+        trigger: Trigger,
+        stop: Cancellation,
+    ) -> Result<SyncResult> {
+        stop.check()?;
         let _operation = self.lock_journal()?;
         if !self.status.read().connected {
             return Ok(SyncResult::default());
         }
         self.status.write().busy = true;
-        let result = self.sync(vault, trigger);
+        let result = self.sync(vault, trigger, &stop);
         {
             let mut status = self.status.write();
             status.busy = false;
@@ -262,7 +288,12 @@ impl SyncService {
         result
     }
 
-    fn sync(&self, vault: Option<PathBuf>, trigger: Trigger) -> Result<SyncResult> {
+    fn sync(
+        &self,
+        vault: Option<PathBuf>,
+        trigger: Trigger,
+        stop: &Cancellation,
+    ) -> Result<SyncResult> {
         let mut journal = self.read_journal()?;
         if !journal.enabled {
             return Ok(SyncResult::default());
@@ -292,8 +323,10 @@ impl SyncService {
                 pending_upload: false,
             });
         }
-        let drive = self.drive()?;
+        stop.check()?;
+        let drive = self.drive(stop)?;
         let (cursor, batches) = drive.download(journal.cursor.as_deref())?;
+        stop.check()?;
         let cursor_changed = journal.cursor.as_deref() != Some(&cursor) || !batches.is_empty();
         for batch in batches {
             ensure!(
@@ -312,6 +345,7 @@ impl SyncService {
         let mut changed = recovered | self.materialize(&mut journal, root.as_deref())?;
 
         while journal.upload.is_some() || !journal.outgoing.is_empty() {
+            stop.check()?;
             if journal.upload.is_none() {
                 let mut revisions = Vec::new();
                 let mut bytes = 0;
@@ -357,10 +391,10 @@ impl SyncService {
         })
     }
 
-    fn drive(&self) -> Result<Drive> {
+    fn drive(&self, stop: &Cancellation) -> Result<Drive> {
         let mut access = self.access.lock();
         if let Some(drive) = access.as_ref().filter(|drive| drive.is_fresh()) {
-            return Ok(drive.clone());
+            return Ok(drive.clone().with_cancel(stop.clone()));
         }
         let client = self
             .client
@@ -369,7 +403,7 @@ impl SyncService {
             .context("Добавьте файл OAuth-клиента Google")?;
         let token =
             credentials::load(&self.credential_id())?.context("Подключите Google Drive заново")?;
-        let drive = client.refresh(&token)?;
+        let drive = client.refresh(&token, stop.clone())?;
         *access = Some(drive.clone());
         Ok(drive)
     }
@@ -469,4 +503,25 @@ impl SyncService {
         status.error = None;
         Ok(())
     }
+}
+
+pub fn enqueue(pending: &mut Option<Trigger>, trigger: Trigger) {
+    if *pending != Some(Trigger::Refresh) {
+        *pending = Some(trigger);
+    }
+}
+
+#[core::prelude::v1::test]
+fn pending_edits_coalesce_and_cannot_cancel_a_refresh() {
+    let mut pending = None;
+    for _ in 0..10 {
+        enqueue(&mut pending, Trigger::LocalEdit);
+    }
+    assert_eq!(pending, Some(Trigger::LocalEdit));
+    enqueue(&mut pending, Trigger::Refresh);
+    enqueue(&mut pending, Trigger::LocalEdit);
+    assert_eq!(pending.take(), Some(Trigger::Refresh));
+    assert!(pending.is_none());
+    enqueue(&mut pending, Trigger::LocalEdit);
+    assert_eq!(pending.take(), Some(Trigger::LocalEdit));
 }

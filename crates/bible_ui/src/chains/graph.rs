@@ -1,5 +1,7 @@
 use super::*;
 mod interaction;
+mod layout;
+mod touch;
 use gpui_kit::base::ElementExt as _;
 use interaction::{Gesture, Target};
 // Leave room to pan above and to the left of the automatic origin.
@@ -23,10 +25,15 @@ pub(super) struct GraphState {
     pub reveal: Cell<bool>,
     mode: Mode,
     hide_details: bool,
+    detailed: bool,
+    folded: HashSet<String>,
+    heights: HashMap<String, f32>,
     width: f32,
     zoom: i32,
     pinch: f32,
     gesture: Option<Gesture>,
+    move_mode: bool,
+    touch: Option<touch::CardDrag>,
     positions: HashMap<String, (f32, f32)>,
     undo: Option<(shell::chains::Snapshot, shell::chains::Snapshot)>,
     scroll: ScrollHandle,
@@ -43,6 +50,18 @@ impl GraphState {
         state.reveal.set(!state.positions.is_empty());
         state
     }
+    pub(super) fn cancel_missing_drag(&mut self, model: &bible_domain::reasoning::Reasoning) {
+        if self
+            .touch
+            .as_ref()
+            .is_some_and(|drag| !model.members.contains_key(&drag.group))
+        {
+            self.touch = None;
+        }
+        if model.members.is_empty() {
+            self.move_mode = false;
+        }
+    }
     pub(super) fn refresh_positions(&mut self, mut positions: HashMap<String, (f32, f32)>) {
         // Keep the card under the pointer if a sync completes mid-drag.
         if let Some(Gesture::Card {
@@ -54,7 +73,8 @@ impl GraphState {
         }
         if self.positions != positions {
             self.positions = positions;
-            self.reveal.set(self.gesture.is_none());
+            self.reveal
+                .set(self.gesture.is_none() && self.touch.is_none());
         }
     }
 
@@ -189,173 +209,15 @@ impl<'a> Layout<'a> {
         .size_full()
         .into_any_element()
     }
-
-    fn new(
-        model: &'a bible_domain::reasoning::Reasoning,
-        state: &GraphState,
-        selected: Option<&str>,
-        available: f32,
-    ) -> Self {
-        let rows = model.levels(if state.mode == Mode::Focus {
-            selected
-        } else {
-            None
-        });
-        let vertical = available < 520.;
-        let card = ((if vertical { 128. } else { 146. }) + state.zoom as f32 * 16.).max(
-            if crate::mobile::is_mobile_layout() {
-                124.
-            } else {
-                104.
-            },
-        );
-        let mut layout = Self {
-            boxes: HashMap::new(),
-            width: available,
-            height: 12.,
-            card,
-            vertical,
-            wires: vec![],
-            joins: vec![],
-        };
-        let mut widths = Vec::new();
-        for (row, ids) in rows.iter().enumerate() {
-            let mut x = 0f32;
-            let mut tallest = 0f32;
-            for &id in ids {
-                let count = model.members[id].len();
-                let expanded = count > 1 && state.expanded.contains(id);
-                let extra = if expanded { (count - 1) as f32 } else { 0. };
-                let w = card + if vertical { 0. } else { extra * (card + 20.) };
-                let h = 54.
-                    + if vertical { extra * 70. } else { 0. }
-                    + if count > 1 { 44. } else { 0. };
-                layout.boxes.insert(
-                    id,
-                    BoxAt {
-                        x,
-                        y: layout.height,
-                        w,
-                        h,
-                        row,
-                    },
-                );
-                x += w + 14.;
-                tallest = tallest.max(h);
-            }
-            widths.push(x - 14.);
-            layout.width = layout.width.max(x + 10.);
-            layout.height += tallest
-                + if crate::mobile::is_mobile_layout() {
-                    112.
-                } else {
-                    96.
-                };
-        }
-        for b in layout.boxes.values_mut() {
-            b.x += (layout.width - widths[b.row]) / 2.;
-        }
-        for (&id, b) in &mut layout.boxes {
-            if let Some(&(x, y)) = state.positions.get(id) {
-                b.x = x;
-                b.y = y;
-            }
-            b.x += PAD;
-            b.y += PAD;
-            layout.width = layout.width.max(b.x + b.w + 16. - PAD);
-        }
-        let mut gutter = layout.width + PAD;
-        for (row, ids) in rows.iter().enumerate() {
-            for &target in ids {
-                let Some(parents) = model.graph.parents.get(target) else {
-                    continue;
-                };
-                let b = layout.boxes[target];
-                let manual = !state.positions.is_empty();
-                let mut normal = (0., -1.);
-                if manual {
-                    let mut delta = (0., 0.);
-                    for p in parents {
-                        if let Some(a) = layout.boxes.get(p.as_str()) {
-                            delta.0 += a.center() - b.center();
-                            delta.1 += a.y + a.h / 2. - b.y - b.h / 2.;
-                        }
-                    }
-                    normal = b.side(delta.0, delta.1);
-                }
-                let (x, y) = b.anchor(normal);
-                let to = (x + 32. * normal.0, y + 32. * normal.1);
-                let mut visible = false;
-                for parent in parents {
-                    let Some(&a) = layout.boxes.get(parent.as_str()) else {
-                        continue;
-                    };
-                    visible = true;
-                    let detour = if !manual && row > a.row + 1 {
-                        let turn = layout.boxes[rows[a.row + 1][0]].y - 26.;
-                        let lane = gutter;
-                        gutter += 12.;
-                        Some((lane, turn))
-                    } else {
-                        None
-                    };
-                    layout.wires.push(Route {
-                        from: if manual {
-                            a.anchor(a.side(to.0 - a.center(), to.1 - a.y - a.h / 2.))
-                        } else {
-                            (a.center(), a.y + a.h)
-                        },
-                        to,
-                        source: parent,
-                        target,
-                        detour,
-                    });
-                }
-                if visible {
-                    layout.joins.push((x, y, parents.len() > 1, target, normal));
-                }
-            }
-        }
-        layout.width = gutter + PAD;
-        layout.height = layout
-            .boxes
-            .values()
-            .map(|b| b.y + b.h + 60. + PAD)
-            .fold(0., f32::max);
-        layout
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{GraphState, HashMap, Layout, Mode};
-    use bible_domain::{
-        chains::{ChainEdge, ChainGraph, ChainNode},
-        reasoning::Reasoning,
-    };
+    use bible_domain::reasoning::{Reasoning, graph};
     #[test]
     fn phone_and_desktop_layout_keep_parallel_evidence_in_one_vertex() {
-        let nodes = ["a", "b", "c", "d", "e"]
-            .into_iter()
-            .map(|id| ChainNode {
-                id: id.into(),
-                chain_id: "g".into(),
-                refs: vec![],
-                assertion: id.into(),
-                sort_key: 0,
-                created_at: 0,
-                updated_at: 0,
-            })
-            .collect();
-        let edges = [("a", "d"), ("c", "d"), ("d", "e"), ("b", "e")]
-            .into_iter()
-            .map(|(a, b)| ChainEdge {
-                chain_id: "g".into(),
-                source_node_id: a.into(),
-                target_node_id: b.into(),
-            })
-            .collect();
-        let graph = ChainGraph::build("g".into(), nodes, edges).unwrap();
+        let graph = graph(&[("a", "d"), ("c", "d"), ("d", "e"), ("b", "e")]);
         let model = Reasoning::build(&graph, HashMap::from([("b".into(), "a".into())])).unwrap();
         let mut state = GraphState::default();
         for width in [320., 390., 900.] {
@@ -381,6 +243,22 @@ mod tests {
                 }
             }
         }
+        state.heights.insert("a".into(), 214.);
+        state.heights.insert("b".into(), 316.);
+        let phone = Layout::new(&model, &state, None, 320.);
+        assert_eq!(phone.boxes["a"].h, 214. + 316. + 20. + 44.);
+        assert!(phone.boxes["d"].y > phone.boxes["a"].y + phone.boxes["a"].h);
+        let desktop = Layout::new(&model, &state, None, 900.);
+        assert_eq!(desktop.boxes["a"].h, 316. + 44.);
+        state.expanded.clear();
+        let folded = Layout::new(&model, &state, Some("b"), 900.);
+        assert_eq!(folded.boxes["a"].h, 316. + 44.);
+        state.positions = HashMap::from([("a".into(), (20., 20.)), ("d".into(), (20., 110.))]);
+        let manual = Layout::new(&model, &state, Some("b"), 900.);
+        assert!(manual.boxes["d"].y > manual.boxes["a"].y + manual.boxes["a"].h);
+        assert_eq!(state.positions["d"], (20., 110.));
+        state.heights.clear();
+        state.expanded.insert("a".to_owned());
         state.positions = HashMap::from([
             ("d".into(), (300., -320.)),
             ("a".into(), (300., 200.)),
@@ -423,7 +301,7 @@ impl ChainsPanel {
         let open = self
             .open
             .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Цепочка закрыта"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::tr_static("Цепочка закрыта")))?;
         let services = app_services(cx);
         let before = shell::chains::snapshot(services, &open.view.id)?;
         let result = apply(services)?;
@@ -493,7 +371,9 @@ impl ChainsPanel {
             .iter()
             .map(|edge| (model.group[&edge.target_node_id].as_str(), edge))
             .collect();
-        for &(x, y, joint, target, (nx, ny)) in &layout.joins {
+        let moving = state.touch.as_ref().map(|t| t.group.as_str());
+        let arranging = state.move_mode || moving.is_some();
+        for &(x, y, joint, target, (nx, ny)) in layout.joins.iter().filter(|_| !arranging) {
             // A joint denotes an additional required premise. A single line
             // can be split without guessing which parent the user meant.
             let placement = if joint {
@@ -515,9 +395,9 @@ impl ChainsPanel {
             let mobile = crate::mobile::is_mobile_layout();
             let hit = if mobile { 44. } else { 30. };
             let tip = if joint {
-                "Добавить недостающую часть"
+                crate::i18n::tr_static("Добавить недостающую часть")
             } else {
-                "Вставить стих в связь"
+                crate::i18n::tr_static("Вставить стих в связь")
             };
             surface = surface.child(
                 h_flex()
@@ -557,7 +437,11 @@ impl ChainsPanel {
             .iter()
             .map(|n| (n.node.id.as_str(), n))
             .collect();
-        for group in &model.graph.topo_order {
+        let mut order = model.graph.topo_order.iter().collect::<Vec<_>>();
+        if let Some(lifted) = moving {
+            order.sort_by_key(|g| g.as_str() == lifted);
+        }
+        for group in order {
             let Some(&b) = layout.boxes.get(group.as_str()) else {
                 continue;
             };
@@ -572,12 +456,11 @@ impl ChainsPanel {
                 .rounded_md()
                 .bg(bg);
             let current = selected.filter(|id| model.group[*id] == *group);
-            let visible: Vec<&str> = if expanded {
-                ids.iter().map(String::as_str).collect()
-            } else {
-                vec![current.unwrap_or(&ids[0])]
-            };
-            for (i, id) in visible.into_iter().enumerate() {
+            let visible = state.visible_members(group, ids, selected);
+            let mut next_y = 0.;
+            let mut focus_y = b.y;
+            for (i, member) in visible.iter().enumerate() {
+                let id = member.as_str();
                 let v = nodes[id];
                 let active = selected == Some(id);
                 let x = if layout.vertical {
@@ -585,7 +468,14 @@ impl ChainsPanel {
                 } else {
                     i as f32 * (layout.card + 20.)
                 };
-                let y = if layout.vertical { i as f32 * 70. } else { 0. };
+                let y = next_y;
+                let height = state.height(id);
+                if active {
+                    focus_y = b.y + y;
+                }
+                if layout.vertical {
+                    next_y += height + 20.;
+                }
                 if i > 0 {
                     block = block.child(
                         div()
@@ -603,31 +493,99 @@ impl ChainsPanel {
                     );
                 }
                 let target = Target {
+                    group: group.clone(),
+                    origin: (b.x - PAD, b.y - PAD),
                     id: id.to_owned(),
                     x: b.x + x,
                     y: b.y + y,
                     w: layout.card,
+                    h: height,
                 };
-                let hovered = pointer.is_some_and(|p| target.contains(p));
+                let hovered =
+                    moving == Some(group.as_str()) || pointer.is_some_and(|p| target.contains(p));
                 targets.push(target);
                 let key = id.to_owned();
                 let group_key = group.clone();
                 let origin = (b.x - PAD, b.y - PAD);
-                let title = caption(v);
-                let subtitle = if v.labels.len() > 1 {
-                    format!("+{} ссылок", v.labels.len() - 1)
-                } else if !v.labels.is_empty() && v.node.assertion.trim().is_empty() {
-                    open.texts
-                        .get(id)
-                        .and_then(|texts| texts.first())
-                        .and_then(Option::as_ref)
-                        .map(|verse| verse.text.chars().take(80).collect())
-                        .unwrap_or_default()
-                } else if !v.labels.is_empty() {
-                    v.node.assertion.clone()
-                } else {
-                    String::new()
-                };
+                let measured_id = id.to_owned();
+                let owner = cx.weak_entity();
+                let mut content = v_flex()
+                    .flex_none()
+                    .w_full()
+                    .gap_1()
+                    .p_2()
+                    .text_size(px(13. + state.zoom as f32))
+                    .line_height(px(19. + state.zoom as f32))
+                    .text_color(fg)
+                    .whitespace_normal()
+                    .on_prepaint(move |bounds, window, cx| {
+                        let actual = (f32::from(bounds.size.height).ceil() + 4.).max(42.);
+                        if (actual - height).abs() < 0.5 {
+                            return;
+                        }
+                        window.defer(cx, move |_, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                if let Some(o) = this.open.as_mut() {
+                                    if o.graph.selected.as_ref() == Some(&measured_id)
+                                        && o.graph.gesture.is_none()
+                                        && !o.graph.move_mode
+                                    {
+                                        o.graph.reveal.set(true);
+                                    }
+                                    o.graph.heights.insert(measured_id, actual);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    });
+                for (index, label) in v.labels.iter().enumerate() {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label.label.clone()),
+                    );
+                    if state.detailed {
+                        let text = open.reference_text(id, index);
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .when(crate::bidi::is_hebrew_paragraph(text), |d| d.text_right())
+                                .child(text.to_owned()),
+                        );
+                    }
+                }
+                if !v.node.assertion.trim().is_empty() {
+                    let folded = state.folded.contains(id);
+                    if !v.labels.is_empty() {
+                        let fold_id = id.to_owned();
+                        content = content.child(
+                            div()
+                                .id(SharedString::from(format!("fold-{id}")))
+                                .w_full()
+                                .text_color(accent)
+                                .cursor_pointer()
+                                .child(crate::i18n::tr_static(if folded {
+                                    "▸ Комментарий"
+                                } else {
+                                    "▾ Комментарий"
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(o) = this.open.as_mut() {
+                                        if !o.graph.folded.remove(&fold_id) {
+                                            o.graph.folded.insert(fold_id.clone());
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
+                    if !folded || v.labels.is_empty() {
+                        content = content.child(div().w_full().child(v.node.assertion.clone()));
+                    }
+                }
                 block = block.child(
                     v_flex()
                         .id(SharedString::from(format!("graph-{id}")))
@@ -635,38 +593,18 @@ impl ChainsPanel {
                         .left(px(x))
                         .top(px(y))
                         .w(px(layout.card))
-                        .h(px(54.))
-                        .justify_center()
-                        .items_center()
-                        .px_1()
+                        .h(px(height))
+                        .overflow_hidden()
                         .cursor_pointer()
                         .rounded_md()
-                        .border_1()
+                        .border_2()
                         .border_color(if hovered || active { accent } else { border })
-                        .when(active || hovered, |el| el.border_2())
                         .bg(if active || hovered {
                             accent.opacity(if hovered { 0.25 } else { 0.12 })
                         } else {
                             wire.opacity(0.05)
                         })
-                        .child(
-                            div()
-                                .max_w_full()
-                                .truncate()
-                                .text_color(fg)
-                                .text_size(px(13. + state.zoom as f32))
-                                .child(title),
-                        )
-                        .when(!subtitle.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_color(wire)
-                                    .text_size(px(11.))
-                                    .child(subtitle),
-                            )
-                        })
+                        .child(content)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -698,7 +636,7 @@ impl ChainsPanel {
                             .cursor_pointer()
                             .text_sm()
                             .child(if expanded {
-                                "Свернуть".to_owned()
+                                crate::i18n::tr_static("Свернуть").to_owned()
                             } else {
                                 format!("= +{}", ids.len() - 1)
                             })
@@ -720,7 +658,7 @@ impl ChainsPanel {
                     );
             }
             surface = surface.child(block);
-            if let Some(id) = current.filter(|_| state.linking.is_none()) {
+            if let Some(id) = current.filter(|_| state.linking.is_none() && !arranging) {
                 let index = if expanded {
                     ids.iter().position(|v| v == id).unwrap_or(0)
                 } else {
@@ -753,7 +691,9 @@ impl ChainsPanel {
                     ),
                 );
             }
-            if current.is_some() && state.reveal.replace(false) {
+            if let Some(focused) = current
+                && state.reveal.replace(false)
+            {
                 let bounds = state.scroll.bounds().size;
                 let initial = f32::from(bounds.height) == 0.;
                 let pos = if expanded {
@@ -768,19 +708,20 @@ impl ChainsPanel {
                 } else {
                     b.x + layout.card / 2. + pos * (layout.card + 20.)
                 };
-                let focus_y = b.y + 27. + if layout.vertical { pos * 70. } else { 0. };
                 let offset = if initial {
                     // Preserve the automatic origin for cards still in view.
                     let x = (focus_x - PAD).clamp(
                         layout.card / 2. + 8.,
                         (width - layout.card / 2. - 8.).max(layout.card / 2. + 8.),
                     );
-                    let y = (focus_y - PAD).clamp(39., 200.);
+                    let y = (focus_y - PAD).clamp(12., 160.);
                     point(px(x - focus_x), px(y - focus_y))
                 } else {
                     point(
                         px((width / 2. - focus_x).min(0.)),
-                        px((f32::from(bounds.height) / 2. - focus_y).min(0.)),
+                        px(((f32::from(bounds.height) - state.height(focused)) / 2.)
+                            .clamp(12., 96.)
+                            - focus_y),
                     )
                 };
                 state.scroll.set_offset(offset);
@@ -790,6 +731,10 @@ impl ChainsPanel {
             if let Some(preview) = gesture.preview(accent) {
                 surface = surface.child(preview);
             }
+        }
+        let targets = std::rc::Rc::new(targets);
+        if crate::mobile::is_mobile_layout() {
+            surface = surface.child(touch::layer(targets.clone(), state.move_mode, cx));
         }
         div()
             .id("reasoning-canvas")
@@ -874,7 +819,7 @@ impl ChainsPanel {
             .or_else(|| view.nodes.first());
         let width = if state.width > 0. { state.width } else { 320. };
         let narrow = width < 720.;
-        let detail_width = if narrow || state.hide_details {
+        let detail_width = if narrow || state.hide_details || state.move_mode {
             0.
         } else {
             278.
@@ -897,12 +842,14 @@ impl ChainsPanel {
         );
         if let Some(form) = &open.form {
             let title = match &form.placement {
-                Placement::Root => "Новый узел",
-                Placement::Parallel { .. } => "Параллельное свидетельство",
-                Placement::Before { .. } => "Основание для выбранного вывода",
-                Placement::Conclusion { .. } => "Следствие",
-                Placement::Between { .. } => "Вставка между узлами",
-                Placement::Edit { .. } => "Изменить узел",
+                Placement::Root => crate::i18n::tr_static("Новый узел"),
+                Placement::Parallel { .. } => crate::i18n::tr_static("Параллельное свидетельство"),
+                Placement::Before { .. } => {
+                    crate::i18n::tr_static("Основание для выбранного вывода")
+                }
+                Placement::Conclusion { .. } => crate::i18n::tr_static("Следствие"),
+                Placement::Between { .. } => crate::i18n::tr_static("Вставка между узлами"),
+                Placement::Edit { .. } => crate::i18n::tr_static("Изменить узел"),
             };
             return body
                 .child(
@@ -925,111 +872,162 @@ impl ChainsPanel {
             .p_1()
             .border_b_1()
             .border_color(cx.theme().border);
-        for (i, (mode, name)) in [
-            (Mode::Graph, "Граф"),
-            (Mode::Focus, "Фокус"),
-            (Mode::Read, "Чтение"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            bar = bar.child(
-                Button::new(("chain-mode", i))
-                    .small()
-                    .label(name)
-                    .when(state.mode != mode, |b| b.ghost())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(o) = this.open.as_mut() {
-                            o.graph.mode = mode;
-                            o.graph.linking = None;
-                            o.graph.reveal.set(true);
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        bar = bar.child(Button::new("graph-root").small().label("+ Стих").on_click(
-            cx.listener(|this, _, window, cx| this.start_form(Placement::Root, window, cx)),
-        ));
-        bar =
-            bar.child(
-                Button::new("graph-thought")
-                    .small()
-                    .ghost()
-                    .label("+ Мысль")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.manual_form(Placement::Root, window, cx)
-                    })),
-            );
-        if state.undo.is_some() {
-            bar = bar.child(
-                Button::new("undo-chain")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Undo2)
-                    .tooltip("Отменить изменение")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some((before, after)) =
-                            this.open.as_mut().and_then(|o| o.graph.undo.take())
-                        {
-                            match shell::chains::restore(app_services(cx), &before, &after) {
-                                Ok(()) => {
-                                    this.error = None;
-                                    navigation::notify_chains_changed(cx);
-                                }
-                                Err(e) => {
-                                    this.error = Some(e.to_string());
-                                    cx.notify();
-                                }
-                            }
-                        }
-                    })),
-            );
-        }
-        if state.mode != Mode::Read {
-            bar = bar.child(
-                Button::new("chain-details")
-                    .small()
-                    .ghost()
-                    .icon(if narrow {
-                        IconName::PanelBottom
-                    } else {
-                        IconName::PanelRight
-                    })
-                    .tooltip(if state.hide_details {
-                        "Детали"
-                    } else {
-                        "Скрыть детали"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(o) = this.open.as_mut() {
-                            o.graph.hide_details = !o.graph.hide_details;
-                            o.graph.reveal.set(true);
-                            o.graph.linking = None;
-                            cx.notify();
-                        }
-                    })),
-            );
-            if !state.positions.is_empty() {
+        if !state.move_mode {
+            for (i, (mode, name)) in [
+                (Mode::Graph, crate::i18n::tr_static("Граф")),
+                (Mode::Focus, crate::i18n::tr_static("Фокус")),
+                (Mode::Read, crate::i18n::tr_static("Чтение")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 bar = bar.child(
-                    Button::new("graph-arrange")
+                    Button::new(("chain-mode", i))
                         .small()
-                        .ghost()
-                        .icon(IconName::LayoutGrid)
-                        .tooltip("Упорядочить")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .label(name)
+                        .when(state.mode != mode, |b| b.ghost())
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(o) = this.open.as_mut() {
-                                o.graph.positions.clear();
+                                o.graph.touch = None;
+                                o.graph.mode = mode;
+                                o.graph.linking = None;
                                 o.graph.reveal.set(true);
-                                this.persist_positions(cx);
                                 cx.notify();
                             }
                         })),
                 );
             }
+        }
+        if crate::mobile::is_mobile_layout() && state.mode != Mode::Read && selected.is_some() {
+            bar = bar.child(
+                Button::new("graph-move-mode")
+                    .small()
+                    .label(if state.move_mode {
+                        crate::i18n::tr_static("✓ Готово")
+                    } else {
+                        crate::i18n::tr_static("Перемещение")
+                    })
+                    .when(state.move_mode, |b| b.primary())
+                    .when(!state.move_mode, |b| b.ghost())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(o) = this.open.as_mut() {
+                            o.graph.move_mode = !o.graph.move_mode;
+                            o.graph.touch = None;
+                            o.graph.gesture = None;
+                            o.graph.linking = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if !state.move_mode {
+            bar = bar.child(
+                Button::new("graph-root")
+                    .small()
+                    .label(crate::i18n::tr_static("+ Стих"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start_form(Placement::Root, window, cx)
+                    })),
+            );
+            bar = bar.child(
+                Button::new("graph-thought")
+                    .small()
+                    .ghost()
+                    .label(crate::i18n::tr_static("+ Мысль"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.manual_form(Placement::Root, window, cx)
+                    })),
+            );
+            if state.undo.is_some() {
+                bar = bar.child(
+                    Button::new("undo-chain")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Undo2)
+                        .tooltip(crate::i18n::tr_static("Отменить изменение"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some((before, after)) =
+                                this.open.as_mut().and_then(|o| o.graph.undo.take())
+                            {
+                                match shell::chains::restore(app_services(cx), &before, &after) {
+                                    Ok(()) => {
+                                        this.error = None;
+                                        navigation::notify_chains_changed(cx);
+                                    }
+                                    Err(e) => {
+                                        this.error = Some(e.to_string());
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        })),
+                );
+            }
+            if state.mode != Mode::Read {
+                bar = bar.child(
+                    Button::new("chain-details")
+                        .small()
+                        .ghost()
+                        .icon(if narrow {
+                            IconName::PanelBottom
+                        } else {
+                            IconName::PanelRight
+                        })
+                        .tooltip(if state.hide_details {
+                            crate::i18n::tr_static("Детали")
+                        } else {
+                            crate::i18n::tr_static("Скрыть детали")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(o) = this.open.as_mut() {
+                                o.graph.hide_details = !o.graph.hide_details;
+                                o.graph.reveal.set(true);
+                                o.graph.linking = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+                if !state.positions.is_empty() {
+                    bar = bar.child(
+                        Button::new("graph-arrange")
+                            .small()
+                            .ghost()
+                            .icon(IconName::LayoutGrid)
+                            .tooltip(crate::i18n::tr_static("Упорядочить"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(o) = this.open.as_mut() {
+                                    o.graph.positions.clear();
+                                    o.graph.reveal.set(true);
+                                    this.persist_positions(cx);
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+            }
+        }
+        if state.mode != Mode::Read {
+            let mut density = h_flex().flex_none().gap_1();
+            for (detailed, label) in [(false, "Кратко"), (true, "Подробно")] {
+                density = density.child(
+                    Button::new(("graph-density", detailed as usize))
+                        .small()
+                        .w(px(84.))
+                        .label(crate::i18n::tr(cx, label))
+                        .when(state.detailed != detailed, |b| b.ghost())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(o) = this.open.as_mut() {
+                                o.graph.detailed = detailed;
+                                o.graph.reveal.set(true);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            bar = bar.child(density);
             for (name, step, icon) in [
-                ("Уменьшить", -1, IconName::ZoomOut),
-                ("Увеличить", 1, IconName::ZoomIn),
+                (crate::i18n::tr_static("Уменьшить"), -1, IconName::ZoomOut),
+                (crate::i18n::tr_static("Увеличить"), 1, IconName::ZoomIn),
             ] {
                 bar = bar.child(
                     Button::new(name)
@@ -1050,13 +1048,16 @@ impl ChainsPanel {
         body = body.child(bar);
         let Some(node) = selected else {
             return body
-                .child(
-                    div().p_3().text_sm().child(
-                        "Добавьте первый стих через «+ Стих» или начните с собственной мысли.",
-                    ),
-                )
+                .child(div().p_3().text_sm().child(crate::i18n::tr_static(
+                    "Добавьте первый стих через «+ Стих» или начните с собственной мысли.",
+                )))
                 .into_any_element();
         };
+        if state.move_mode {
+            return body
+                .child(self.diagram(open, Some(&node.node.id), width, cx))
+                .into_any_element();
+        }
         let model = &view.reasoning;
         if state.mode == Mode::Read {
             let lookup: HashMap<_, _> = view.nodes.iter().map(|n| (&n.node.id, n)).collect();
@@ -1075,7 +1076,7 @@ impl ChainsPanel {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("Из {text} ↓")),
+                            .child(crate::i18n::message("Из {} ↓", &text)),
                     );
                 }
                 for (i, id) in model.members[group].iter().enumerate() {
@@ -1084,7 +1085,7 @@ impl ChainsPanel {
                             div()
                                 .text_center()
                                 .text_sm()
-                                .child("= Параллельное свидетельство"),
+                                .child(crate::i18n::tr_static("= Параллельное свидетельство")),
                         )
                     }
                     list = list.child(self.render_node(lookup[id], true, cx));
@@ -1104,16 +1105,18 @@ impl ChainsPanel {
         let id = &node.node.id;
         let mut details = v_flex().gap_1().p_2();
         if state.linking.is_some() {
-            details = details.child("Выберите вывод на графе").child(
-                Button::new("cancel-link")
-                    .label("Отмена")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(o) = this.open.as_mut() {
-                            o.graph.linking = None;
-                            cx.notify();
-                        }
-                    })),
-            );
+            details = details
+                .child(crate::i18n::tr_static("Выберите вывод на графе"))
+                .child(
+                    Button::new("cancel-link")
+                        .label(crate::i18n::tr_static("Отмена"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(o) = this.open.as_mut() {
+                                o.graph.linking = None;
+                                cx.notify();
+                            }
+                        })),
+                );
         } else {
             let source = id.clone();
             details = details
@@ -1135,7 +1138,7 @@ impl ChainsPanel {
                                 .small()
                                 .ghost()
                                 .icon(IconName::Link2)
-                                .label("Связать")
+                                .label(crate::i18n::tr_static("Связать"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(o) = this.open.as_mut() {
                                         o.graph.linking = Some(source.clone());

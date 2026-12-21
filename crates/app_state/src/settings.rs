@@ -132,6 +132,8 @@ pub struct Settings {
     pub verse_number_font_size: f32,
     /// Показывать блочный курсор на последнем выбранном слове в чтении.
     pub show_reading_cursor: bool,
+    pub reading_cursor_shape: ReadingCursorShape,
+    pub reading_cursor_blink: bool,
     /// Дополнительный положительный масштаб текста в еврейских модулях.
     pub hebrew_font_scale: f32,
     /// Independent typography for Markdown note editor and preview.
@@ -209,6 +211,15 @@ pub enum HotkeyScrollMode {
     Page,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingCursorShape {
+    #[default]
+    Block,
+    Narrow,
+    Bar,
+}
+
 /// Режим открытия библейских ссылок (architecture.md §5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -236,7 +247,7 @@ impl Default for Settings {
             modules_dir: default_modules_dir(),
             notes_dir: None,
             default_translation: None,
-            new_tabs_use_current_module: false,
+            new_tabs_use_current_module: true,
             tab_size: TabSize::Normal,
             show_critical_text: false,
             verse_preview_module: None,
@@ -264,7 +275,9 @@ impl Default for Settings {
             reading_font_size: 0.0,
             reading_line_scale: 1.0,
             verse_number_font_size: 0.0,
-            show_reading_cursor: true,
+            show_reading_cursor: false,
+            reading_cursor_shape: ReadingCursorShape::Block,
+            reading_cursor_blink: true,
             hebrew_font_scale: 1.15,
             notes_font_family: String::new(),
             notes_font_size: 16.0,
@@ -675,7 +688,8 @@ mod tests {
         assert_eq!(settings.side_panel_font_scale, 1.3);
         assert_eq!(settings.reading_font_family, "");
         assert_eq!(settings.reading_font_size, 0.0);
-        assert!(settings.show_reading_cursor);
+        assert!(!settings.show_reading_cursor);
+        assert!(settings.new_tabs_use_current_module);
         assert_eq!(settings.hebrew_font_scale, 1.15);
         assert_eq!(settings.notes_font_family, "");
         assert_eq!(settings.notes_font_size, 16.0);
@@ -828,6 +842,29 @@ mod tests {
             restored.custom_theme_colors.get("list.hover.background"),
             Some(&"#123456".to_string())
         );
+    }
+
+    #[test]
+    fn cursor_preferences_roundtrip_and_existing_choices_survive() {
+        for shape in [
+            ReadingCursorShape::Block,
+            ReadingCursorShape::Narrow,
+            ReadingCursorShape::Bar,
+        ] {
+            let settings = Settings {
+                show_reading_cursor: true,
+                reading_cursor_shape: shape,
+                reading_cursor_blink: false,
+                new_tabs_use_current_module: false,
+                ..Default::default()
+            };
+            let restored: Settings =
+                serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+            assert!(restored.show_reading_cursor);
+            assert_eq!(restored.reading_cursor_shape, shape);
+            assert!(!restored.reading_cursor_blink);
+            assert!(!restored.new_tabs_use_current_module);
+        }
     }
 
     #[test]

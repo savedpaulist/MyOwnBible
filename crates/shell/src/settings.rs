@@ -11,7 +11,8 @@ use bible_domain::ports::ModuleCatalog as _;
 
 pub use app_state::settings::{
     CopyReferencePosition, HotkeyScrollMode, InterfaceLanguage, InterlinearMode,
-    InterlinearSettings, LinkOpenMode, MorphologyColorScheme, Settings, TabSize,
+    InterlinearSettings, LinkOpenMode, MorphologyColorScheme, ReadingCursorShape, Settings,
+    TabSize,
 };
 
 use crate::services::AppServices;
@@ -78,6 +79,63 @@ pub fn reinit_notes(services: &AppServices) -> bool {
 }
 
 // Settings and reading-plan tests override the same process-wide data path.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Directory {
+    Modules,
+    Notes,
+}
+pub enum DirectoryChange {
+    Modules(usize),
+    Notes { enabled: bool, disabled: bool },
+}
+pub enum DirectoryError {
+    Missing,
+    NotFound(std::path::PathBuf),
+    Save(anyhow::Error),
+}
+pub fn change_directory(
+    services: &AppServices,
+    kind: Directory,
+    input: &str,
+) -> std::result::Result<DirectoryChange, DirectoryError> {
+    let input = input.trim();
+    let path = if input.is_empty() {
+        if kind == Directory::Modules {
+            return Err(DirectoryError::Missing);
+        }
+        None
+    } else {
+        let dir = std::path::PathBuf::from(input);
+        if !dir.is_dir() {
+            return Err(DirectoryError::NotFound(dir));
+        }
+        Some(dir)
+    };
+    match kind {
+        Directory::Modules => {
+            let path = path.ok_or(DirectoryError::Missing)?;
+            update(services, |s| s.modules_dir = path).map_err(DirectoryError::Save)?;
+            Ok(DirectoryChange::Modules(rescan_modules(services)))
+        }
+        Directory::Notes => {
+            let disabled = path.is_none();
+            update(services, |s| s.notes_dir = path).map_err(DirectoryError::Save)?;
+            Ok(DirectoryChange::Notes {
+                enabled: reinit_notes(services),
+                disabled,
+            })
+        }
+    }
+}
+pub fn number(input: &str, default: f32, min: f32, max: f32) -> f32 {
+    input
+        .parse::<f32>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
 #[cfg(test)]
 pub(crate) static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -85,62 +143,17 @@ pub(crate) static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::Arc;
-
-    use mybible::{ModuleRegistry, SharedRegistry};
-    use parking_lot::Mutex;
 
     /// Модуль-фикстура: verses + books — классифицируется как перевод.
     fn write_module(dir: &Path, name: &str) {
-        let path = dir.join(format!("{name}.sqlite3"));
-        let connection = sqlez::connection::Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::john(dir, name);
         connection
             .exec("INSERT INTO info VALUES('language', 'ru')")
             .unwrap()()
         .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE verses(\
-                   book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE books(\
-                   book_number INTEGER, short_name TEXT, long_name TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec("INSERT INTO books VALUES(500, 'Ин', 'Иоанн')")
-            .unwrap()()
-        .unwrap();
-        drop(connection);
     }
 
-    fn services(modules_dir: &Path) -> AppServices {
-        let mut settings = Settings::default();
-        settings.modules_dir = modules_dir.to_path_buf();
-        AppServices {
-            settings: parking_lot::RwLock::new(settings),
-            registry: SharedRegistry::new(ModuleRegistry::scan(modules_dir)),
-            current_location: Arc::new(Mutex::new(None)),
-            state_db: None,
-            user_cross_refs: None,
-            annotations: None,
-            chains: None,
-            tags: None,
-            search_index: Default::default(),
-            index_building: Default::default(),
-            notes: parking_lot::RwLock::new(None),
-            _notes_watcher: Mutex::new(None),
-        }
-    }
+    use crate::fixtures::services;
 
     #[test]
     fn update_persists_and_rescan_switches_modules() {
@@ -243,4 +256,25 @@ mod tests {
 
         app_state::paths::set_data_dir_override(None);
     }
+}
+
+#[test]
+fn invalid_inputs_cannot_overwrite_saved_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let services = crate::fixtures::services(dir.path());
+    assert!(matches!(
+        change_directory(&services, Directory::Modules, "  "),
+        Err(DirectoryError::Missing)
+    ));
+    assert!(matches!(
+        change_directory(
+            &services,
+            Directory::Notes,
+            dir.path().join("missing").to_str().unwrap()
+        ),
+        Err(DirectoryError::NotFound(_))
+    ));
+    assert_eq!(services.settings().modules_dir, dir.path());
+    assert_eq!(number("NaN", 1., 0.8, 1.6), 1.);
+    assert_eq!(number("2", 1., 0.8, 1.6), 1.6);
 }

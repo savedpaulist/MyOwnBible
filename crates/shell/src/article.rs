@@ -160,3 +160,19 @@ pub fn open_cross_references(
         }],
     }
 }
+
+pub fn commentary_range(entry: &mybible::CommentaryEntry) -> String {
+    if entry.chapter_to != entry.chapter_from {
+        format!(
+            "{}:{}–{}:{}",
+            entry.chapter_from, entry.verse_from, entry.chapter_to, entry.verse_to
+        )
+    } else if entry.verse_to != entry.verse_from {
+        format!(
+            "{}:{}–{}",
+            entry.chapter_from, entry.verse_from, entry.verse_to
+        )
+    } else {
+        format!("{}:{}", entry.chapter_from, entry.verse_from)
+    }
+}

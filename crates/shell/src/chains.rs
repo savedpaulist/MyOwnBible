@@ -11,6 +11,90 @@ use bible_domain::{ids::ModuleId, reference::Reference};
 
 use crate::services::AppServices;
 
+/// Где окажется узел после подтверждения формы.
+#[derive(Debug, Clone)]
+pub enum Placement {
+    Parallel {
+        anchor: String,
+    },
+    /// Новый корень (без родителей).
+    Root,
+    /// Следствие узла (ребро parent -> новый).
+    Conclusion {
+        parent: String,
+    },
+    Before {
+        target: String,
+    },
+    Between {
+        source: String,
+        target: String,
+    },
+    /// Правка существующего узла.
+    Edit {
+        node: String,
+    },
+}
+
+impl Placement {
+    pub fn form_values(&self, view: Option<&ChainView>) -> (String, String) {
+        let Self::Edit { node } = self else {
+            return Default::default();
+        };
+        view.and_then(|view| view.nodes.iter().find(|row| &row.node.id == node))
+            .map(|row| {
+                (
+                    row.labels
+                        .iter()
+                        .map(|label| label.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    row.node.assertion.clone(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn save(
+        &self,
+        services: &AppServices,
+        chain: &str,
+        refs: Vec<Reference>,
+        assertion: String,
+    ) -> anyhow::Result<String> {
+        self.save_in(services, chain, refs, assertion, None)
+    }
+
+    pub fn save_in(
+        &self,
+        services: &AppServices,
+        chain: &str,
+        refs: Vec<Reference>,
+        assertion: String,
+        module: Option<&ModuleId>,
+    ) -> anyhow::Result<String> {
+        let mut position = NewPosition {
+            module,
+            ..Default::default()
+        };
+        match self {
+            Self::Parallel { anchor } => position.parallel = Some(anchor),
+            Self::Root => {}
+            Self::Conclusion { parent } => position.source = Some(parent),
+            Self::Before { target } => position.target = Some(target),
+            Self::Between { source, target } => {
+                position.source = Some(source);
+                position.target = Some(target);
+            }
+            Self::Edit { node } => {
+                update_node(services, node, refs, assertion)?;
+                return Ok(node.clone());
+            }
+        }
+        Ok(create_at(services, chain, position, refs, assertion)?.id)
+    }
+}
+
 /// Строка списка цепочек.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainSummary {
@@ -73,6 +157,29 @@ pub fn save_graph_positions(
     positions: &HashMap<String, (f32, f32)>,
 ) -> Result<()> {
     store(services)?.save_graph_positions(id, positions)
+}
+
+/// Разобрать «Ин 3:16, Рим 5:8-10» в ссылки; Err — кусок, который не
+/// разобрался (показываем пользователю как есть).
+pub fn parse_refs_input(
+    services: &AppServices,
+    input: &str,
+) -> std::result::Result<Vec<Reference>, String> {
+    let mut refs = Vec::new();
+    for piece in input.split([',', ';']) {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let parsed = bible_domain::chains::parse_compact_reference(piece).or_else(|| {
+            bible_domain::reference::parse(piece, |name| services.registry.lock().lookup_book(name))
+        });
+        match parsed {
+            Some(reference) => refs.push(reference),
+            None => return Err(piece.to_string()),
+        }
+    }
+    Ok(refs)
 }
 
 pub fn format_reference(reference: &Reference, labels: &HashMap<i64, String>) -> String {
@@ -444,44 +551,20 @@ mod tests {
     use bible_domain::ids::{BookNumber, ModuleId};
     use bible_domain::ports::ModuleKind;
     use mybible::{ModuleRegistry, SharedRegistry};
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::RwLock;
 
     use crate::services::AppServices;
 
     fn write_bible(dir: &Path, name: &str) {
-        let path = dir.join(format!("{name}.sqlite3"));
-        let connection = sqlez::connection::Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::john(dir, name);
         connection
             .exec("INSERT INTO info VALUES('language','ru'),('short_name','ТЕСТ')")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE books(\
-                   book_number INTEGER, short_name TEXT, long_name TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec("INSERT INTO books VALUES(500,'Ин','Иоанн')")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE verses(\
-                   book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
-            )
             .unwrap()()
         .unwrap();
         connection
             .exec("INSERT INTO verses VALUES(500, 3, 16, 'текст')")
             .unwrap()()
         .unwrap();
-        drop(connection);
     }
 
     fn services(dir: &Path) -> AppServices {
@@ -490,19 +573,10 @@ mod tests {
         settings.modules_dir = dir.to_path_buf();
         AppServices {
             settings: RwLock::new(settings),
-            registry: SharedRegistry::new(ModuleRegistry::scan(dir)),
-            current_location: Arc::new(Mutex::new(None)),
-            state_db: None,
-            user_cross_refs: None,
-            annotations: None,
             chains: Some(Arc::new(app_state::chains::SqliteChainStore::new(
                 StateDb::in_memory().unwrap(),
             ))),
-            tags: None,
-            search_index: Default::default(),
-            index_building: Default::default(),
-            notes: RwLock::new(None),
-            _notes_watcher: Mutex::new(None),
+            ..crate::fixtures::services(dir)
         }
     }
 
@@ -847,5 +921,48 @@ mod tests {
         );
         drop(guard);
         let _ = BookNumber(500);
+    }
+}
+
+pub enum FormError {
+    InvalidReference(String),
+    Empty,
+}
+pub fn parse_form(
+    services: &AppServices,
+    refs: &str,
+    assertion: &str,
+) -> std::result::Result<(Vec<Reference>, String), FormError> {
+    let refs = parse_refs_input(services, refs).map_err(FormError::InvalidReference)?;
+    let assertion = assertion.trim();
+    if refs.is_empty() && assertion.is_empty() {
+        return Err(FormError::Empty);
+    }
+    Ok((refs, assertion.to_owned()))
+}
+
+pub fn append_address(
+    services: &AppServices,
+    current: &str,
+    picked: bible_domain::ids::VerseRef,
+    label: String,
+) -> String {
+    let reference = bible_domain::reference::Reference {
+        book_number: picked.book.0,
+        chapter: picked.chapter,
+        verse: Some(picked.verse),
+        end_verse: picked.end_verse,
+    };
+    let address =
+        if parse_refs_input(services, &label).is_ok_and(|refs| refs == [reference.clone()]) {
+            label
+        } else {
+            bible_domain::chains::reference_to_compact(&reference)
+        };
+    let current = current.trim().trim_end_matches(',').trim_end();
+    if current.is_empty() {
+        address
+    } else {
+        format!("{current}, {address}")
     }
 }

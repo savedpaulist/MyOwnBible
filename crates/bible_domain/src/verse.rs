@@ -556,19 +556,7 @@ fn parse_tag(bytes: &[u8], at: usize) -> Option<TagScan> {
     })
 }
 
-fn utf8_char_len(first_byte: u8) -> usize {
-    if first_byte < 0x80 {
-        1
-    } else if first_byte < 0xC0 {
-        1
-    } else if first_byte < 0xE0 {
-        2
-    } else if first_byte < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
+use crate::encoding::utf8_char_len;
 
 fn is_word_char(ch: char) -> bool {
     // Combining marks are part of the preceding grapheme, not separators.

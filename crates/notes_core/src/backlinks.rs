@@ -11,7 +11,7 @@
 //! a refresh.
 
 use anyhow::Result;
-use sqlez::connection::Connection;
+use sqlez::bindable::Bind;
 
 use crate::store::{NoteId, NotesStore};
 
@@ -54,58 +54,31 @@ pub enum LinkSourceRef {
 
 /// All notes / external sources whose `[[…]]` resolves to `note_id`.
 pub fn backlinks_for_note(store: &NotesStore, note_id: NoteId) -> Result<Vec<LinkHit>> {
-    let connection = store.lock_connection();
     fetch_hits(
-        &connection,
-        "SELECT \
-            l.src_kind, l.src_note_id, l.src_verse_book, l.src_verse_chap, l.src_verse_vrs, \
-            l.src_module_id, l.src_topic, \
-            l.src_byte_start, l.src_byte_end, l.src_line, l.src_snippet, l.is_embed, \
-            l.target_raw, l.target_fragment, l.target_alias, \
-            COALESCE(src_note.relpath, ''), COALESCE(src_note.title, '') \
-         FROM link l \
-         LEFT JOIN note src_note ON src_note.id = l.src_note_id \
-         WHERE l.target_kind = 'note' AND l.target_note_id = ?",
-        BindKey::Int(note_id),
+        store,
+        "WHERE l.target_kind = 'note' AND l.target_note_id = ?",
+        note_id,
     )
 }
 
 /// All `[[…]]` links written from `note_id`. Includes broken links — use
 /// [`unresolved_for_note`] to filter to that subset alone.
 pub fn outgoing_for_note(store: &NotesStore, note_id: NoteId) -> Result<Vec<LinkHit>> {
-    let connection = store.lock_connection();
     fetch_hits(
-        &connection,
-        "SELECT \
-            l.src_kind, l.src_note_id, l.src_verse_book, l.src_verse_chap, l.src_verse_vrs, \
-            l.src_module_id, l.src_topic, \
-            l.src_byte_start, l.src_byte_end, l.src_line, l.src_snippet, l.is_embed, \
-            l.target_raw, l.target_fragment, l.target_alias, \
-            src_note.relpath, src_note.title \
-         FROM link l \
-         JOIN note src_note ON src_note.id = l.src_note_id \
-         WHERE l.src_kind = 'note' AND l.src_note_id = ? \
+        store,
+        "WHERE l.src_kind = 'note' AND l.src_note_id = ? \
          ORDER BY l.src_byte_start",
-        BindKey::Int(note_id),
+        note_id,
     )
 }
 
 /// Outgoing links from `note_id` whose target did not resolve.
 pub fn unresolved_for_note(store: &NotesStore, note_id: NoteId) -> Result<Vec<LinkHit>> {
-    let connection = store.lock_connection();
     fetch_hits(
-        &connection,
-        "SELECT \
-            l.src_kind, l.src_note_id, l.src_verse_book, l.src_verse_chap, l.src_verse_vrs, \
-            l.src_module_id, l.src_topic, \
-            l.src_byte_start, l.src_byte_end, l.src_line, l.src_snippet, l.is_embed, \
-            l.target_raw, l.target_fragment, l.target_alias, \
-            src_note.relpath, src_note.title \
-         FROM link l \
-         JOIN note src_note ON src_note.id = l.src_note_id \
-         WHERE l.src_kind = 'note' AND l.src_note_id = ? AND l.target_kind = 'broken' \
+        store,
+        "WHERE l.src_kind = 'note' AND l.src_note_id = ? AND l.target_kind = 'broken' \
          ORDER BY l.src_byte_start",
-        BindKey::Int(note_id),
+        note_id,
     )
 }
 
@@ -126,21 +99,12 @@ pub fn backlinks_for_verse(
     chapter: i64,
     verse: i64,
 ) -> Result<Vec<LinkHit>> {
-    let connection = store.lock_connection();
-    let mut stmt = connection.select_bound::<(i64, i64, i64), HitRow>(
-        "SELECT \
-            l.src_kind, l.src_note_id, l.src_verse_book, l.src_verse_chap, l.src_verse_vrs, \
-            l.src_module_id, l.src_topic, \
-            l.src_byte_start, l.src_byte_end, l.src_line, l.src_snippet, l.is_embed, \
-            l.target_raw, l.target_fragment, l.target_alias, \
-            COALESCE(src_note.relpath, ''), COALESCE(src_note.title, '') \
-         FROM link l \
-         LEFT JOIN note src_note ON src_note.id = l.src_note_id \
-         WHERE l.target_kind = 'bible' \
+    fetch_hits(
+        store,
+        "WHERE l.target_kind = 'bible' \
            AND l.target_book = ? AND l.target_chapter = ? AND l.target_verse = ?",
-    )?;
-    let rows = stmt((book, chapter, verse))?;
-    Ok(rows.into_iter().filter_map(row_to_hit).collect())
+        (book, chapter, verse),
+    )
 }
 
 /// Anything that links to the given dictionary topic.
@@ -149,20 +113,11 @@ pub fn backlinks_for_dict(
     module_id: &str,
     topic: &str,
 ) -> Result<Vec<LinkHit>> {
-    let connection = store.lock_connection();
-    let mut stmt = connection.select_bound::<(&str, &str), HitRow>(
-        "SELECT \
-            l.src_kind, l.src_note_id, l.src_verse_book, l.src_verse_chap, l.src_verse_vrs, \
-            l.src_module_id, l.src_topic, \
-            l.src_byte_start, l.src_byte_end, l.src_line, l.src_snippet, l.is_embed, \
-            l.target_raw, l.target_fragment, l.target_alias, \
-            COALESCE(src_note.relpath, ''), COALESCE(src_note.title, '') \
-         FROM link l \
-         LEFT JOIN note src_note ON src_note.id = l.src_note_id \
-         WHERE l.target_kind = 'dict' AND l.target_module_id = ? AND l.target_topic = ?",
-    )?;
-    let rows = stmt((module_id, topic))?;
-    Ok(rows.into_iter().filter_map(row_to_hit).collect())
+    fetch_hits(
+        store,
+        "WHERE l.target_kind = 'dict' AND l.target_module_id = ? AND l.target_topic = ?",
+        (module_id, topic),
+    )
 }
 
 /// Anything that links to a commentary module reference.
@@ -171,21 +126,12 @@ pub fn backlinks_for_commentary(
     module_id: &str,
     reference: &str,
 ) -> Result<Vec<LinkHit>> {
-    let connection = store.lock_connection();
-    let mut stmt = connection.select_bound::<(&str, &str), HitRow>(
-        "SELECT \
-            l.src_kind, l.src_note_id, l.src_verse_book, l.src_verse_chap, l.src_verse_vrs, \
-            l.src_module_id, l.src_topic, \
-            l.src_byte_start, l.src_byte_end, l.src_line, l.src_snippet, l.is_embed, \
-            l.target_raw, l.target_fragment, l.target_alias, \
-            COALESCE(src_note.relpath, ''), COALESCE(src_note.title, '') \
-         FROM link l \
-         LEFT JOIN note src_note ON src_note.id = l.src_note_id \
-         WHERE l.target_kind = 'commentary' \
+    fetch_hits(
+        store,
+        "WHERE l.target_kind = 'commentary' \
            AND l.target_module_id = ? AND l.target_topic = ?",
-    )?;
-    let rows = stmt((module_id, reference))?;
-    Ok(rows.into_iter().filter_map(row_to_hit).collect())
+        (module_id, reference),
+    )
 }
 
 /// Promote previously-broken `[[Note]]` links whose `target_raw` matches
@@ -202,11 +148,6 @@ pub fn reresolve_broken_to_note(store: &NotesStore, note_id: NoteId, relpath: &s
     )?;
     stmt((note_id, relpath, bare))?;
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-enum BindKey {
-    Int(i64),
 }
 
 #[allow(clippy::type_complexity)]
@@ -235,13 +176,21 @@ type HitRowGroupC = (
 );
 type HitRow = (HitRowGroupA, HitRowGroupB, HitRowGroupC);
 
-fn fetch_hits(connection: &Connection, sql: &str, key: BindKey) -> Result<Vec<LinkHit>> {
-    let rows = match key {
-        BindKey::Int(id) => {
-            let mut stmt = connection.select_bound::<i64, HitRow>(sql)?;
-            stmt(id)?
-        }
-    };
+fn fetch_hits<B: Bind>(store: &NotesStore, filter: &str, key: B) -> Result<Vec<LinkHit>> {
+    let connection = store.lock_connection();
+    let sql = format!(
+        "SELECT \
+            l.src_kind, l.src_note_id, l.src_verse_book, l.src_verse_chap, l.src_verse_vrs, \
+            l.src_module_id, l.src_topic, \
+            l.src_byte_start, l.src_byte_end, l.src_line, l.src_snippet, l.is_embed, \
+            l.target_raw, l.target_fragment, l.target_alias, \
+            COALESCE(src_note.relpath, ''), COALESCE(src_note.title, '') \
+         FROM link l \
+         LEFT JOIN note src_note ON src_note.id = l.src_note_id \
+{filter}"
+    );
+    let mut stmt = connection.select_bound::<B, HitRow>(&sql)?;
+    let rows = stmt(key)?;
     Ok(rows.into_iter().filter_map(row_to_hit).collect())
 }
 

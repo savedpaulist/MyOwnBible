@@ -12,7 +12,9 @@ use crate::services::app_services;
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 
 pub fn sync(cx: &App) {
-    ENGLISH.store(is_english(cx), Ordering::Relaxed);
+    let english = is_english(cx);
+    ENGLISH.store(english, Ordering::Relaxed);
+    gpui_kit::component::set_locale(if english { "en" } else { "ru" });
 }
 
 pub fn tr_static(russian: &'static str) -> &'static str {
@@ -23,9 +25,27 @@ pub fn tr_static(russian: &'static str) -> &'static str {
     }
 }
 
+/// Insert the value after translation so user text is never interpreted as a message key.
+pub fn message(template: &'static str, value: impl std::fmt::Display) -> String {
+    tr_static(template).replacen("{}", &value.to_string(), 1)
+}
+
+pub fn pair(
+    template: &'static str,
+    first: impl std::fmt::Display,
+    second: impl std::fmt::Display,
+) -> String {
+    let mut parts = tr_static(template).splitn(3, "{}");
+    format!(
+        "{}{first}{}{second}{}",
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default()
+    )
+}
+
 pub fn is_english(cx: &App) -> bool {
-    app_services(cx).settings.read().interface_language
-        == shell::settings::InterfaceLanguage::English
+    app_services(cx).settings().interface_language == shell::settings::InterfaceLanguage::English
 }
 
 /// Book names in references follow the interface, even for an original-language module.
@@ -45,6 +65,40 @@ pub fn text(cx: &App, russian: &str) -> String {
         return russian.to_owned();
     }
     english(russian).to_owned()
+}
+
+/// Only localize original built-in section names. Keep user renames verbatim.
+pub fn plan_section(id: &str, name: &str, cx: &App) -> String {
+    static DEFAULTS: std::sync::LazyLock<shell::reading_plan::ReadingPlan> =
+        std::sync::LazyLock::new(|| shell::reading_plan::ReadingPlan::professor_horner(""));
+    if DEFAULTS
+        .sections
+        .iter()
+        .any(|s| s.id == id && s.name == name)
+    {
+        text(cx, name)
+    } else {
+        name.to_owned()
+    }
+}
+
+pub fn error_message(error: &str) -> String {
+    if !ENGLISH.load(Ordering::Relaxed) {
+        return error.to_owned();
+    }
+    error
+        .split(": ")
+        .map(|part| {
+            if let Some(detail) = part.strip_prefix("Нет связи с Google Drive (curl ") {
+                format!("Could not connect to Google Drive (curl {detail}")
+            } else if let Some(status) = part.strip_prefix("Google Drive вернул HTTP ") {
+                format!("Google Drive returned HTTP {status}")
+            } else {
+                english(part).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 fn english(russian: &str) -> &str {
@@ -596,6 +650,604 @@ fn english(russian: &str) -> &str {
         "Восстановить размер" => "Restore size",
         "Развернуть вкладку" => "Maximize tab",
         "Закрыть разделение" => "Close split view",
+        "Форма курсора" => "Cursor shape",
+        "Блок" => "Block",
+        "Узкий блок" => "Narrow block",
+        "Палочка" => "Bar",
+        "Мигание курсора" => "Blink cursor",
+        "Показывать курсор на выбранном слове." => {
+            "Show the cursor on the selected word."
+        }
+        "Список вкладок" => "Tab list",
+        "Прервать" => "Cancel",
+        "Синхронизация прервана" => "Sync cancelled",
+        "Синхронизировать" => "Synchronize",
+        "Убрать из синхронизации" => "Remove from sync group",
+        "▸ Комментарий" => "▸ Comment",
+        "▾ Комментарий" => "▾ Comment",
+        "Кратко" => "Brief",
+        "Подробно" => "Detailed",
+        "Загрузка текста…" => "Loading text…",
+        "Место отсутствует в выбранном модуле." => {
+            "Passage unavailable in this module."
+        }
+        "План" => "Plan",
+        "Откройте ещё одну вкладку Библии" => "Open another Bible tab",
+        "жёлтый" => "Yellow",
+        "зелёный" => "Green",
+        "синий" => "Blue",
+        "розовый" => "Pink",
+        "оранжевый" => "Orange",
+        "фиолетовый" => "Purple",
+        "<p>Статья не найдена.</p>" => "<p>Article not found.</p>",
+        "цепочка не найдена (удалена?)" => {
+            "Chain not found. It may have been deleted."
+        }
+        "Как в цепочке" => "Same as the chain",
+        "Текущий перевод" => "Current translation",
+        "Граф" => "Graph",
+        "Добавить стих" => "Add verse",
+        "Параллельный стих" => "Parallel verse",
+        "Добавить основание" => "Add premise",
+        "Вставить стих между узлами" => "Insert verse between nodes",
+        "Цепочка уже закрыта" => "This chain is already closed",
+        "Добавьте ссылку или утверждение." => {
+            "Add a reference or a statement."
+        }
+        "Цепочек пока нет — создайте первую выше." => {
+            "No chains yet. Create one above."
+        }
+        "По фильтру ничего не найдено." => "No matches for this filter.",
+        "(без названия)" => "(untitled)",
+        "Добавить ссылку на стих" => "Add verse reference",
+        "узел" => "node",
+        "Убрать связь" => "Remove link",
+        "первый словарь, где есть статья" => {
+            "first dictionary with an entry"
+        }
+        "Количество употреблений по книгам текущего модуля" => {
+            "Occurrences by book in this module"
+        }
+        "+ Добавить свой комментарий" => "+ Add my comment",
+        "Меню слова" => "Word menu",
+        "Контекстное меню слова" => "Word context menu",
+        "Закрыть нижнюю панель" => "Close bottom panel",
+        "В 1 цепочке:" => "In one chain:",
+        "Не удалось сохранить предыдущую заметку. Откройте её, чтобы проверить изменения." => {
+            "Failed to save the previous note. Open it to check your changes."
+        }
+        "Полужирный" => "Bold",
+        "Зачёркивание" => "Strikethrough",
+        "Выделение цветом" => "Highlight",
+        "Заголовок" => "Heading",
+        "Список" => "List",
+        "Цитата" => "Quote",
+        "Код" => "Code",
+        "Библейский стих" => "Bible verse",
+        "Вставить стих с текстом" => "Insert verse with text",
+        "Статья словаря" => "Dictionary entry",
+        "Комментарий" => "Commentary",
+        "Другая заметка" => "Another note",
+        "Выберите стих" => "Choose verse",
+        "Модуль/Тема, например Strong/G3056" => "Module/Topic, e.g. Strong/G3056",
+        "Модуль/Ссылка, например Комментарий/Ин 3:16" => {
+            "Module/Reference, e.g. Commentary/John 3:16"
+        }
+        "Название или путь заметки внутри хранилища" => {
+            "Note title or path within the vault"
+        }
+        "Вставить ссылку на стих" => "Insert verse link",
+        "Выделенный текст изменился. Откройте окно ссылки заново." => {
+            "The selection changed. Reopen the link dialog."
+        }
+        "Укажите адрес ссылки без квадратных скобок и переноса строки." => {
+            "Enter a link without square brackets or line breaks."
+        }
+        "Цель не найдена. Проверьте название заметки, модуль или место Писания." => {
+            "Target not found. Check the note title, module or Bible reference."
+        }
+        "Хранилище заметок сменилось — вкладка относится к прежнему." => {
+            "This tab belongs to the previous notes vault."
+        }
+        "Заметки отключены: укажите notes_dir в настройках." => {
+            "Notes are disabled. Set the notes folder in Settings."
+        }
+        "Название шаблона" => "Template title",
+        "Текст новой заметки в Markdown" => "New note text in Markdown",
+        "Папка, например Дневник/2026" => "Folder, e.g. Journal/2026",
+        "Укажите имя шаблона и шаблон названия." => {
+            "Enter a template name and a title pattern."
+        }
+        "Шаблоны сохранены." => "Templates saved.",
+        "Новый шаблон" => "New template",
+        "Имя шаблона" => "Template name",
+        "Название новой заметки" => "New note title",
+        "В название" => "Into title",
+        "Папка по умолчанию" => "Default folder",
+        "Выбрать папку…" => "Choose folder…",
+        "Корень хранилища" => "Vault root",
+        "Текст заметки" => "Note text",
+        "В текст" => "Into text",
+        "Дата: ГГГГ-ММ-ДД; время в имени использует ЧЧ-ММ, чтобы путь оставался допустимым." => {
+            "Dates use YYYY-MM-DD. Times in file names use HH-MM to keep paths valid."
+        }
+        "Шаблоны заметок" => "Note templates",
+        "Закрыть" => "Close",
+        "Поиск по вопросам и ответам…" => "Search questions and answers…",
+        "Вопрос не найден." => "Question not found.",
+        "Сохранённый вопрос не найден." => "Saved question not found.",
+        "Этот вопрос уже закрыт." => "This question is already closed.",
+        "Ничего не найдено." => "No matches.",
+        "Удалить вопрос…" => "Delete question…",
+        "Удалить вопрос?" => "Delete question?",
+        "Вопрос, ответ и ссылки на стихи будут удалены." => {
+            "The question, answer and verse links will be deleted."
+        }
+        "Ответ" => "Answer",
+        "Для плана чтения не найден модуль Библии" => {
+            "No Bible module found for the reading plan"
+        }
+        "Добавьте хотя бы одну ссылку или утверждение." => {
+            "Add at least one reference or statement."
+        }
+        "Новый вопрос или поиск существующего…" => {
+            "New question or search existing questions…"
+        }
+        "Введите вопрос." => "Enter a question.",
+        "Перейти: Рим 5 7, Rom 4 6, Ρωμ 4 6" => "Go to Rom 5 7, Рим 4 6, Ρωμ 4 6",
+        "Поиск по тексту всех переводов Библии" => {
+            "Search all Bible translations"
+        }
+        "Чтение закончено — снять отметку" => {
+            "Reading complete — click to unmark"
+        }
+        "Закончил чтение" => "Finished reading",
+        "Искать по тегам…" => "Search tags…",
+        "Цвет слова" => "Word color",
+        "Цвет стиха" => "Verse color",
+        "Тег выделенных стихов…" => "Tag selected verses…",
+        "Добавить параллельное место для выделенных стихов" => {
+            "Add a cross-reference for selected verses"
+        }
+        "Добавить вопрос…" => "Add question…",
+        "Выбор модуля" => "Select module",
+        "Назад" => "Back",
+        "Вперёд" => "Forward",
+        "Меню выбранных стихов" => "Selected verses menu",
+        "Снять выделение" => "Clear selection",
+        "Выбрать другую цепочку" => "Choose another chain",
+        "Отдельный узел" => "Separate node",
+        "= Параллель" => "= Parallel",
+        "+ Часть вывода" => "+ Part of conclusion",
+        "↑ Основание" => "↑ Premise",
+        "↓ Следствие" => "↓ Consequence",
+        "Неизвестная книга" => "Unknown book",
+        "Добавить вопрос" => "Add question",
+        "Или добавить стих к существующему вопросу:" => {
+            "Or add the verse to an existing question:"
+        }
+        "Есть пустые секции или нераспределённые книги" => {
+            "Some sections are empty or books are unassigned"
+        }
+        "Выберите установленный модуль Библии" => {
+            "Select an installed Bible module"
+        }
+        "Выбранная дата раньше начала плана" => {
+            "The selected date precedes the plan start"
+        }
+        "Выберите модуль" => "Choose module",
+        "План профессора Хорнера" => "Professor Horner’s reading plan",
+        "Настроить план" => "Configure plan",
+        "Прочитано — нажмите, чтобы снять отметку" => {
+            "Read — click to unmark"
+        }
+        "Отметить выбранный день прочитанным" => {
+            "Mark selected day as read"
+        }
+        "Открыть прочитанный день" => "Open completed day",
+        "Выгрузить план в новую вкладку" => "Open plan in a new tab",
+        "Пустая секция — переместите сюда книги" => {
+            "Empty section — move books here"
+        }
+        "Настройка плана" => "Plan settings",
+        "Модуль Библии" => "Bible module",
+        "Обязательная дата начала" => "Required start date",
+        "Глав в день" => "Chapters per day",
+        "Одна глава из каждой секции" => "One chapter per section",
+        "Сохранить план" => "Save plan",
+        "Вс" => "Sun",
+        "Пн" => "Mon",
+        "Вт" => "Tue",
+        "Ср" => "Wed",
+        "Чт" => "Thu",
+        "Пт" => "Fri",
+        "Сб" => "Sat",
+        "Январь" => "January",
+        "Февраль" => "February",
+        "Март" => "March",
+        "Апрель" => "April",
+        "Май" => "May",
+        "Июнь" => "June",
+        "Июль" => "July",
+        "Август" => "August",
+        "Сентябрь" => "September",
+        "Октябрь" => "October",
+        "Ноябрь" => "November",
+        "Декабрь" => "December",
+        "Пустая папка" => "Empty folder",
+        "План чтения" => "Reading plan",
+        "Поиск по тегам…" => "Search tags…",
+        "Перенести в корень" => "Move to root",
+        "Заметок пока нет — создайте первую выше." => {
+            "No notes yet. Create one above."
+        }
+        "Создать по шаблону" => "Create from template",
+        "Шаблоны…" => "Templates…",
+        "Последняя синхронизация только что" => {
+            "Last synced just now"
+        }
+        "Выберите JSON-файл OAuth-клиента Google" => {
+            "Choose Google OAuth client JSON"
+        }
+        "Выберите папку, в которой создать экспорт" => {
+            "Select an export folder"
+        }
+        "Выберите экспортированную папку BibleOWN" => {
+            "Select the exported BibleOWN folder"
+        }
+        "Импорт завершён. Разные версии одной записи доступны в разделе «Конфликты»." => {
+            "Import complete. Different versions of a record are available under Conflicts."
+        }
+        "Не удалось открыть выбор файла или папки." => {
+            "Could not open the file or folder picker."
+        }
+        "Нажмите на столбик, чтобы показать стихи" => {
+            "Click a bar to see verses"
+        }
+        "Подсчитываю употребления во всём модуле…" => {
+            "Counting occurrences in the entire module…"
+        }
+        "по Strong’s" => "by Strong’s number",
+        "по точному слову" => "by exact word",
+        "Добавить параллельное место" => "Add cross-reference",
+        "Мысль к стиху (необязательно)" => {
+            "Thought on this verse (optional)"
+        }
+        "Рим 6:14" => "Rom 6:14",
+        "По стих включительно (необязательно)" => {
+            "Through verse (optional)"
+        }
+        "Ссылка не распознана." => "Reference not recognized.",
+        "Последний стих отсутствует в выбранной главе." => {
+            "The last verse is missing from the selected chapter."
+        }
+        "Последний стих должен быть не меньше первого." => {
+            "The last verse must be at least the first verse."
+        }
+        "Загрузка стихов…" => "Loading verses…",
+        "Стихи отсутствуют." => "No verses available.",
+        "Глава" => "Chapter",
+        "Поиск ссылки…" => "Search references…",
+        "Стихи не найдены." => "No verses found.",
+        "Ожидаю индексацию переводов…" => {
+            "Waiting for translations to be indexed…"
+        }
+        "В текущем модуле стих отсутствует." => {
+            "Verse unavailable in this module."
+        }
+        "Параллельные места" => "Cross-references",
+        "Модуль" => "Module",
+        "Стих не найден." => "Verse not found.",
+        "Нажмите, чтобы перейти" => "Click to go to verse",
+        "В этом модуле стих отсутствует." => {
+            "Verse unavailable in this module."
+        }
+        "Цепочка закрыта" => "Chain closed",
+        "Добавить недостающую часть" => "Add missing part",
+        "Вставить стих в связь" => "Insert verse into link",
+        "Свернуть" => "Collapse",
+        "Новый узел" => "New node",
+        "Параллельное свидетельство" => "Parallel evidence",
+        "Основание для выбранного вывода" => {
+            "Premise for selected conclusion"
+        }
+        "Следствие" => "Consequence",
+        "Вставка между узлами" => "Insert between nodes",
+        "Изменить узел" => "Edit node",
+        "Фокус" => "Focus",
+        "✓ Готово" => "✓ Done",
+        "Перемещение" => "Move",
+        "+ Стих" => "+ Verse",
+        "+ Мысль" => "+ Thought",
+        "Отменить изменение" => "Undo change",
+        "Детали" => "Details",
+        "Скрыть детали" => "Hide details",
+        "Упорядочить" => "Arrange",
+        "Уменьшить" => "Zoom out",
+        "Увеличить" => "Zoom in",
+        "Добавьте первый стих через «+ Стих» или начните с собственной мысли." => {
+            "Add the first verse with “+ Verse” or start with your own thought."
+        }
+        "= Параллельное свидетельство" => "= Parallel evidence",
+        "Выберите вывод на графе" => "Select a conclusion in the graph",
+        "Связать" => "Link",
+        "Добавить следствие или протянуть стрелку" => {
+            "Add consequence or drag an arrow"
+        }
+        "Размер номера стиха" => "Verse number size",
+        "Библия: брать текст в кавычки" => {
+            "Enclose Bible text in quotation marks"
+        }
+        "Сохранить как отдельную тему" => "Save as a separate theme",
+        "Предпросмотр интерфейса" => "Interface preview",
+        "Предпросмотр текста Библии" => "Bible text preview",
+        "Предпросмотр боковых панелей" => "Sidebar preview",
+        "Системный шрифт (по умолчанию)" => "System font (default)",
+        "Поиск · Библиотека · Настройки" => "Search · Library · Settings",
+        "Греческий" => "Greek",
+        "Λόγος — значение и употребление" => {
+            "Λόγος — meaning and usage"
+        }
+        "Словарная статья и комментарий" => {
+            "Dictionary entry and commentary"
+        }
+        "Ожидает первого изменения настроек." => {
+            "Waiting for the first settings change."
+        }
+        "720 px — компактно" => "720 px — compact",
+        "880 px — стандарт" => "880 px — standard",
+        "1040 px — широко" => "1040 px — wide",
+        "1200 px — очень широко" => "1200 px — extra wide",
+        "Выберите папку для хранилища заметок" => {
+            "Select a notes vault folder"
+        }
+        "Выберите папку с модулями MyBible" => {
+            "Select the MyBible modules folder"
+        }
+        "Ожидаю выбор папки…" => "Waiting for folder selection…",
+        "Папка не выбрана." => "No folder selected.",
+        "Выбор папки отменён." => "Folder selection cancelled.",
+        "Диалог выбора папки закрылся без результата." => {
+            "Folder picker closed without a selection."
+        }
+        "Последнее изменение успешно записано в settings.json." => {
+            "Last change saved to settings.json."
+        }
+        "Папка заметок применена." => "Notes folder updated.",
+        "Хранилище заметок отключено." => "Notes vault disabled.",
+        "Не удалось открыть хранилище заметок. Подробности — в журнале." => {
+            "Could not open the notes vault. See the log for details."
+        }
+        "Укажите папку с модулями MyBible." => {
+            "Specify the MyBible modules folder."
+        }
+        "Модуль «{}» не найден." => "Module “{}” not found.",
+        "Кн.{}" => "Book {}",
+        "Не удалось загрузить расположение графа — {}" => {
+            "Could not load graph layout — {}"
+        }
+        "не разобрал ссылку: {}" => "Unrecognized reference: {}",
+        "узлов: {}" => "Nodes: {}",
+        "Искать {}" => "Search for {}",
+        "В {} цепочках:" => "In {} chains:",
+        "Вставить ссылку · {}" => "Insert link · {}",
+        "Не удалось сохранить: {}" => "Could not save: {}",
+        "Не удалось удалить: {}" => "Could not delete: {}",
+        "Ответ получен {}" => "Answered {}",
+        "Создан {}" => "Created {}",
+        "Отмечен {}" => "Marked {}",
+        "Кн. {}" => "Book {}",
+        "Книга {}" => "Book {}",
+        "Не удалось сохранить модуль плана: {}" => {
+            "Could not save the plan module: {}"
+        }
+        "Не удалось сформировать план: {}" => {
+            "Could not create the plan: {}"
+        }
+        "Не удалось сохранить выполнение плана: {}" => {
+            "Could not save reading progress: {}"
+        }
+        "Не удалось изменить тег: {}" => "Could not change the tag: {}",
+        "Не удалось поставить тег: {}" => "Could not apply the tag: {}",
+        "Не удалось создать тег: {}" => "Could not create the tag: {}",
+        "Не удалось сохранить узел: {}" => "Could not save the node: {}",
+        "Не удалось создать цепочку: {}" => "Could not create the chain: {}",
+        "Не удалось сохранить вопрос: {}" => {
+            "Could not save the question: {}"
+        }
+        "{} — текст недоступен" => "{} — text unavailable",
+        "План на {} прочитан" => "Reading completed for {}",
+        "Strong's {} — в словаре" => "Strong’s {} — in dictionary",
+        "Не удалось прочитать стих: {}" => "Could not read the verse: {}",
+        "стих · {}" => "Verse · {}",
+        "Создать тег «{}»" => "Create tag “{}”",
+        "{} — выберите место вставки" => "{} — choose insertion point",
+        "Создать цепочку «{}» и добавить" => "Create chain “{}” and add",
+        "Не удалось сохранить модуль: {}" => {
+            "Could not save the module: {}"
+        }
+        "Секция {}" => "Section {}",
+        "Не удалось сохранить отметку: {}" => {
+            "Could not save completion: {}"
+        }
+        "Переместить в «{}»" => "Move to “{}”",
+        "{} гл." => "{} ch.",
+        "Не удалось показать тему: {}" => "Could not preview theme: {}",
+        "Не удалось собрать тему: {}" => "Could not build theme: {}",
+        "Не удалось сохранить тему: {}" => "Could not save theme: {}",
+        "Не удалось сохранить settings.json: {}" => {
+            "Could not save settings.json: {}"
+        }
+        "Папка не найдена: {}" => "Folder not found: {}",
+        "Не удалось сохранить настройки: {}" => {
+            "Could not save settings: {}"
+        }
+        "Папка заметок не найдена: {}" => "Notes folder not found: {}",
+        "Не удалось открыть проводник: {}" => {
+            "Could not open file manager: {}"
+        }
+        "{} (не найден сейчас)" => "{} (currently unavailable)",
+        "Перенести в {}" => "Move to {}",
+        "Данные экспортированы в {}" => "Data exported to {}",
+        "Не удалось сохранить тему в settings.json: {}" => {
+            "Could not save theme to settings.json: {}"
+        }
+        "{} стихов" => "{} verses",
+        "Употребляемость: {}" => "Occurrences: {}",
+        "Глава {}" => "Chapter {}",
+        "Индексируется {}" => "Indexing {}",
+        "Из {} ↓" => "From {} ↓",
+        "Не удалось сохранить расположение графа — {}" => {
+            "Could not save graph layout — {}"
+        }
+        "{} глав в день · начало {}" => "{} chapters per day · starts {}",
+        "Есть пропущенный день: {}. Сейчас будет выгружен выбранный день {}." => {
+            "You missed {}. Opening the selected day, {}."
+        }
+        "Нет связи с Google Drive" => "Could not connect to Google Drive",
+        "Подключите Google Drive заново" => "Reconnect Google Drive",
+        "Время входа истекло." => "Sign-in timed out.",
+        "Добавьте файл OAuth-клиента Google" => {
+            "Add the Google OAuth client file"
+        }
+        "Срок доступа истёк. Подключите Google Drive заново" => {
+            "Access expired. Reconnect Google Drive."
+        }
+        "Закрыть настройки" => "Close settings",
+        "Моя тема" => "My theme",
+        "Предпросмотр темы" => "Theme preview",
+        "Редактор загружает текущую тему. Каждое движение ползунка сразу применяется ко всему приложению без сохранения. Кнопка внизу сохраняет результат отдельно как тему «Моя тема», а «Отмена» возвращает исходную тему." => {
+            "The editor previews changes across the app as you move the sliders. Save a separate copy as “My theme” or cancel to restore the original."
+        }
+        "Текущая редакция сохранена отдельной темой «Моя тема»." => {
+            "Saved a separate copy as “My theme”."
+        }
+        "Первоначальная настройка" => "Initial setup",
+        "Выберите язык и папки модулей/заметок на странице «Общие», затем тему и масштаб на странице «Внешний вид». Модули нужно скачать, распаковать из архивов в одну папку и указать эту папку здесь." => {
+            "Choose the interface language and module/notes folders on General, then choose a theme and scale on Appearance. Modules must be downloaded, unpacked from their archives into one folder, and that folder selected here."
+        }
+        "Завершить настройку" => "Finish setup",
+        "Шаблон названия, например {date} {title}" => {
+            "Title pattern, e.g. {date} {title}"
+        }
+        "Послания Павла I" => "Pauline Epistles I",
+        "Послания и Откровение" => "Epistles and Revelation",
+        "Поэзия и мудрость" => "Poetry and Wisdom",
+        "Псалмы" => "Psalms",
+        "Ранняя история" => "Early History",
+        "Поздняя история" => "Later History",
+        "Не указана дата начала плана" => "Set the plan start date",
+        "Неверная дата начала плана" => "Invalid plan start date",
+        "В плане нет секций" => "The plan has no sections",
+        "Одна книга не может находиться в двух секциях" => {
+            "A book cannot belong to two sections"
+        }
+        "База вопросов недоступна." => "Question database unavailable.",
+        "Вопрос удалён" => "Question deleted",
+        "Не удалось открыть секцию «{}»: {}" => {
+            "Could not open section “{}”: {}"
+        }
+        "Каталог модулей применён. Найдено модулей: {}." => {
+            "Module folder updated. Modules found: {}."
+        }
+        "Для синхронизированной вкладки не найдено доступной книги в модуле «{}»." => {
+            "No book available in module “{}” for the synced tab."
+        }
+        "В цепочку" => "Add to chain",
+        "укажите относительный путь внутри хранилища заметок" => {
+            "Enter a relative path inside the notes vault"
+        }
+        "путь не должен содержать . или .." => {
+            "The path cannot contain . or .."
+        }
+        "не удалось прочитать шаблоны заметок" => {
+            "Could not read note templates"
+        }
+        "Восстановите OAuth-клиент, с которым подключён Google Drive" => {
+            "Restore the OAuth client used to connect Google Drive"
+        }
+        "Время входа истекло. Повторите вход и вернитесь в MyOwnBible после разрешения доступа." => {
+            "Sign-in timed out. Try again and return to MyOwnBible after granting access."
+        }
+        "Время подключения Google Drive истекло" => {
+            "Google Drive connection timed out"
+        }
+        "Вход в Google отменён" => "Google sign-in cancelled",
+        "Выбрана другая папка заметок. Верните подключённую папку" => {
+            "Restore the notes folder linked to Google Drive"
+        }
+        "Для этой библиотеки уже выбран другой OAuth-клиент" => {
+            "Another OAuth client is already selected for this library"
+        }
+        "Журнал синхронизации уже открыт другим процессом" => {
+            "Another process has the sync journal open"
+        }
+        "Запрос авторизации отклонён." => {
+            "Authorization request rejected."
+        }
+        "Не удалось запустить curl" => "Could not start curl",
+        "Не удалось определить адрес сервера Google (DNS). Проверьте доступ MyOwnBible к сети и настройки VPN или частного DNS." => {
+            "Could not resolve Google’s server address. Check network access, VPN and private DNS settings."
+        }
+        "Не удалось определить Google Drive" => {
+            "Could not identify Google Drive"
+        }
+        "Не удалось подготовить запрос Google Drive" => {
+            "Could not prepare the Google Drive request"
+        }
+        "Не удалось подготовить HTTPS для Google Drive" => {
+            "Could not initialize HTTPS for Google Drive"
+        }
+        "Не удалось прочитать ответ Google Drive" => {
+            "Could not read the Google Drive response"
+        }
+        "Не удалось прочитать ответ Google" => {
+            "Could not read the response from Google"
+        }
+        "Неверный ID файла Google Drive" => "Invalid Google Drive file ID",
+        "Нет ответа от Google" => "No response from Google",
+        "Нужен OAuth-клиент Google типа Desktop app" => {
+            "Choose a Google Desktop app OAuth client"
+        }
+        "Обновите BibleOWN для чтения журнала Google Drive" => {
+            "Update BibleOWN to read the Google Drive journal"
+        }
+        "Ответ Google Drive слишком большой" => {
+            "Google Drive response too large"
+        }
+        "Сначала отключите синхронизацию" => "Disconnect sync first",
+        "Существующий пакет Google Drive отличается от отправленного" => {
+            "The existing Google Drive batch differs from the uploaded batch"
+        }
+        "Файл OAuth не найден" => "OAuth file not found",
+        "Эта библиотека привязана к другому Google Drive" => {
+            "This library is linked to a different Google Drive"
+        }
+        "Google вернул неверный токен" => "Google returned an invalid token",
+        "Google не выдал токен для фоновой синхронизации" => {
+            "Google did not issue a background sync token"
+        }
+        "Google не сообщил причину" => "Google did not provide a reason",
+        "Google Drive не вернул позицию журнала" => {
+            "Google Drive did not return a journal cursor"
+        }
+        "Google Drive не выдал ID файла" => "Google Drive did not return a file ID",
+        "OAuth-клиент изменился. Начните подключение заново" => {
+            "The OAuth client changed. Connect again."
+        }
+        "Enter — перейти · {}" => "Press Enter to open · {}",
+        "Модуль «{}» из синхронизированной вкладки отсутствует на этом устройстве." => {
+            "Module “{}” from the synced tab is unavailable on this device."
+        }
+        "Модуль «{}» отсутствует на этом устройстве. Открыт доступный перевод." => {
+            "Module “{}” is unavailable on this device. Opened an available translation."
+        }
+        "Вставить перед {}" => "Insert before {}",
+        "{} · выбор главы" => "{} · choose chapter",
+        "Всего: {} · поиск {}" => "Total: {} · search {}",
+        "Создано {} вариантов USER+{}. Выбрана аналоговая тема." => {
+            "Created {} USER+{} variants. Selected the analogous theme."
+        }
         _ => russian,
     }
 }
@@ -603,6 +1255,50 @@ fn english(russian: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::english;
+
+    #[test]
+    fn translated_controls_have_english_labels() {
+        for key in [
+            "Список вкладок",
+            "Синхронизировать",
+            "Убрать из синхронизации",
+            "Прервать",
+            "Кратко",
+            "Подробно",
+            "▸ Комментарий",
+            "▾ Комментарий",
+            "Форма курсора",
+            "Блок",
+            "Узкий блок",
+            "Палочка",
+            "Мигание курсора",
+            "Текущий перевод",
+            "Масштаб текста иврита",
+        ] {
+            assert_ne!(english(key), key);
+        }
+        for section in shell::reading_plan::ReadingPlan::professor_horner("").sections {
+            assert_ne!(english(&section.name), section.name);
+        }
+    }
+
+    #[test]
+    fn translation_templates_preserve_slots() {
+        for line in include_str!("i18n.rs").lines() {
+            if let Some((source, translated)) = line.trim().split_once(" => ")
+                && source.starts_with('"')
+                && translated.starts_with('"')
+            {
+                assert_eq!(
+                    source.matches("{}").count(),
+                    translated.matches("{}").count(),
+                    "{source}"
+                );
+            }
+        }
+        assert_eq!(super::message("узлов: {}", 4), "узлов: 4");
+        assert_eq!(super::pair("{} / {}", "a{}", "b"), "a{} / b");
+    }
 
     #[test]
     fn known_and_unknown_messages_are_stable() {

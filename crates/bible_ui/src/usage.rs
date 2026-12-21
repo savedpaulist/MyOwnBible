@@ -63,7 +63,7 @@ impl UsageWindow {
 
     fn typography(cx: &App) -> (String, f32, f32) {
         let services = app_services_arc(cx);
-        let settings = services.settings.read();
+        let settings = services.settings();
         let font_size =
             if settings.usage_chart_font_size.is_finite() && settings.usage_chart_font_size > 0.0 {
                 settings.usage_chart_font_size.clamp(10.0, 40.0)
@@ -196,7 +196,9 @@ impl UsageWindow {
                 .items_center()
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
-                .child("Нажмите на столбик, чтобы показать стихи")
+                .child(crate::i18n::tr_static(
+                    "Нажмите на столбик, чтобы показать стихи",
+                ))
                 .into_any_element();
         };
 
@@ -223,17 +225,17 @@ impl UsageWindow {
                         div()
                             .text_size(px(12.0 * font_scale))
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} стихов", book.hits.len())),
+                            .child(crate::i18n::message("{} стихов", book.hits.len())),
                     ),
             );
         let mut verses = v_flex().w_full().gap_1().px_1().pb_2();
         for hit in &book.hits {
-            let request = crate::navigation::OpenBook {
-                module: model.module.clone(),
-                book: book.book,
-                chapter: Some(hit.chapter),
-                verse: Some(hit.verse),
-            };
+            let request = crate::navigation::OpenBook::at(
+                model.module.clone(),
+                book.book,
+                hit.chapter,
+                hit.verse,
+            );
             let label = format!("{} {}:{}", book.short_name, hit.chapter, hit.verse);
             let occurrence_suffix = (hit.occurrences > 1)
                 .then(|| format!(" · ×{}", hit.occurrences))
@@ -279,14 +281,13 @@ impl UsageWindow {
 impl Render for UsageWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = app_services_arc(cx)
-            .settings
-            .read()
+            .settings()
             .interface_scale
             .clamp(0.8, 1.6);
         window.set_rem_size(px(16.0 * scale));
         let (chart_font, chart_font_size, chart_font_scale) = Self::typography(cx);
         let mobile = crate::mobile::is_mobile_layout();
-        let title = format!("Употребляемость: {}", self.description.word);
+        let title = crate::i18n::message("Употребляемость: {}", &self.description.word);
         let body = match &self.result {
             None => v_flex()
                 .flex_1()
@@ -297,12 +298,14 @@ impl Render for UsageWindow {
                     gpui_kit::component::progress::ProgressCircle::new("usage-loading")
                         .loading(true),
                 )
-                .child("Подсчитываю употребления во всём модуле…")
+                .child(crate::i18n::tr_static(
+                    "Подсчитываю употребления во всём модуле…",
+                ))
                 .into_any_element(),
             Some(Err(error)) => div()
                 .p_4()
                 .text_color(cx.theme().danger)
-                .child(error.clone())
+                .child(crate::i18n::error_message(error))
                 .into_any_element(),
             Some(Ok(model)) => v_flex()
                 .size_full()
@@ -321,15 +324,17 @@ impl Render for UsageWindow {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("{} · {}", model.query, model.module)),
                         )
-                        .child(div().text_color(cx.theme().muted_foreground).child(format!(
-                            "Всего: {} · поиск {}",
-                            model.total,
-                            if model.uses_strong {
-                                "по Strong’s"
-                            } else {
-                                "по точному слову"
-                            }
-                        ))),
+                        .child(div().text_color(cx.theme().muted_foreground).child(
+                            crate::i18n::pair(
+                                "Всего: {} · поиск {}",
+                                model.total,
+                                if model.uses_strong {
+                                    crate::i18n::tr_static("по Strong’s")
+                                } else {
+                                    crate::i18n::tr_static("по точному слову")
+                                },
+                            ),
+                        )),
                 )
                 .child(self.chart(model, chart_font_scale, mobile, cx.entity().downgrade(), cx))
                 .child(self.selected_hits(model, chart_font_scale, cx))
@@ -340,32 +345,16 @@ impl Render for UsageWindow {
             .bg(cx.theme().background)
             .text_size(px(chart_font_size))
             .child(
-                h_flex()
-                    .h(px(crate::design::TOOLBAR_HEIGHT))
-                    .w_full()
-                    .flex_shrink_0()
-                    .items_center()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone()),
-                    )
-                    .child(
-                        Button::new("close-mobile-usage")
-                            .ghost()
-                            .small()
-                            .w(px(crate::design::TOUCH_TARGET))
-                            .h(px(crate::design::TOUCH_TARGET))
-                            .icon(gpui_kit::assets::IconName::X)
-                            .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
-                            .on_click(|_, _, cx| crate::navigation::request_close_mobile_usage(cx)),
-                    ),
+                crate::panel_window::toolbar(title.clone(), cx).child(
+                    Button::new("close-mobile-usage")
+                        .ghost()
+                        .small()
+                        .w(px(crate::design::TOUCH_TARGET))
+                        .h(px(crate::design::TOUCH_TARGET))
+                        .icon(gpui_kit::assets::IconName::X)
+                        .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
+                        .on_click(|_, _, cx| crate::navigation::request_close_mobile_usage(cx)),
+                ),
             )
             .child(body);
         if !chart_font.is_empty() {

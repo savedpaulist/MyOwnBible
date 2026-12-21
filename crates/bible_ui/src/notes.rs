@@ -10,8 +10,8 @@
 //!
 //! События индекса передаются в UI через асинхронный канал.
 
-use crate::note_events::PendingNotes;
-use std::time::Duration;
+use crate::note_events::{NoteHost, NoteMode, VaultListener, notes_index};
+use shell::note_buffer::Buffer;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::ActiveTheme as _;
@@ -23,31 +23,16 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use shell::notes::{IndexEvent, LinkHit, LinkSourceRef, NotesHandle, NotesSubscription};
-
-use crate::services::app_services;
+use shell::notes::{IndexEvent, LinkHit, LinkSourceRef};
 
 /// Режим открытой заметки (переключатель в шапке).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoteMode {
-    Edit,
-    Preview,
-}
-
 /// Открытая заметка: буфер редактора + признаки состояния.
 struct OpenNote {
     relpath: String,
     title: String,
     editor: Entity<EditorState>,
     mode: NoteMode,
-    /// Есть несохранённые правки.
-    dirty: bool,
-    /// Файл изменился на диске, пока буфер «грязный» — показан баннер.
-    external_conflict: bool,
-    /// Подавить одно событие Updated(relpath) — след нашей записи.
-    ignore_next_update: bool,
-    saved_body: String,
-    saving: bool,
+    buffer: Buffer,
     backlinks: Vec<LinkHit>,
     /// Подписка на правки буфера; живёт ровно столько, сколько заметка.
     _editor_sub: Subscription,
@@ -63,11 +48,8 @@ pub struct NotesPanel {
     /// События индекса с потока наблюдателя.
     /// Живёт весь срок панели: переподписка на другой индекс (смена
     /// notes_dir в настройках) использует ту же очередь.
-    pending_events: PendingNotes,
-    /// Индекс, на который оформлена подписка; по ptr_eq замечаем замену.
-    subscribed_index: Option<NotesHandle>,
+    vault: VaultListener,
     _save_task: Option<Task<()>>,
-    _index_token: Option<NotesSubscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -94,29 +76,9 @@ impl NotesPanel {
 
         // Хранилище заметок переинициализировано из настроек —
         // переподписаться на новый индекс.
-        subscriptions.push(cx.subscribe(
-            &crate::navigation::bus(cx),
-            |this, _, _: &crate::navigation::SettingsChanged, cx| {
-                this.on_settings_changed(cx);
-            },
-        ));
-
-        let (pending_events, listener) = PendingNotes::channel();
-        cx.spawn_in(window, async move |this, window| {
-            while let Some(events) = listener.next().await {
-                let alive = this
-                    .update_in(window, |this, window, cx| {
-                        for event in events {
-                            this.on_index_event(event, window, cx);
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let (subscription, vault) =
+            crate::note_events::listen(window, cx, Self::on_settings_changed, Self::on_index_event);
+        subscriptions.push(subscription);
 
         let mut this = Self {
             focus_handle: cx.focus_handle(),
@@ -124,54 +86,23 @@ impl NotesPanel {
             new_note_input,
             open: None,
             error: None,
-            pending_events,
-            subscribed_index: None,
+            vault,
             _save_task: None,
-            _index_token: None,
             _subscriptions: subscriptions,
         };
-        this.subscribe_index(cx);
         this.reload_list(cx);
         this
     }
 
-    fn notes_index(cx: &App) -> Option<NotesHandle> {
-        shell::notes::current(app_services(cx))
-    }
-
-    /// Подписаться на текущий индекс заметок (старт и смена хранилища).
-    fn subscribe_index(&mut self, cx: &mut Context<Self>) {
-        let index = Self::notes_index(cx);
-        self._index_token = index.as_ref().map(|index| {
-            let pending = self.pending_events.clone();
-            index.subscribe(move |event| {
-                pending.push(event.clone());
-            })
-        });
-        self.subscribed_index = index;
-    }
-
-    /// Настройки изменились: если хранилище заметок заменили (другой Arc
-    /// индекса) — переподписаться и закрыть открытую заметку (она из
-    /// прежнего хранилища; несохранённый буфер отбрасывается).
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
-        let current = Self::notes_index(cx);
-        let changed = match (&self.subscribed_index, &current) {
-            (None, None) => false,
-            (Some(old), Some(new)) => !old.same_storage(new),
-            _ => true,
-        };
-        if changed {
-            self.subscribe_index(cx);
+        if self.vault.refresh(cx) {
             self.open = None;
-            // События прежнего индекса в очереди неактуальны.
-            self.pending_events.clear();
         }
         self.reload_list(cx);
     }
 
     fn reload_list(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = Self::notes_index(cx) else {
+        let Some(index) = notes_index(cx) else {
             self.list = Vec::new();
             return;
         };
@@ -184,76 +115,9 @@ impl NotesPanel {
 
     /// Сохранить открытую заметку, если «грязная» (перед переключением).
     fn save_if_dirty(&mut self, cx: &mut Context<Self>) {
-        if self.open.as_ref().is_some_and(|open| open.dirty) {
+        if self.open.as_ref().is_some_and(|open| open.buffer.dirty) {
             self.save_now(false, cx);
         }
-    }
-
-    /// Немедленная запись открытой заметки на диск (фон, UI не ждёт).
-    fn save_now(&mut self, force: bool, cx: &mut Context<Self>) {
-        let Some(open) = &mut self.open else { return };
-        if open.saving || (!force && (!open.dirty || open.external_conflict)) {
-            return;
-        }
-        let Some(index) = Self::notes_index(cx) else {
-            return;
-        };
-        let relpath = open.relpath.clone();
-        let editor = open.editor.clone();
-        let body = editor.read(cx).value().to_string();
-        let expected = open.saved_body.clone();
-        open.saving = true;
-        open.ignore_next_update = true;
-        cx.spawn(async move |this, cx| {
-            let saved_body = body.clone();
-            let result = cx.background_executor().spawn(async move {
-                if force {
-                    shell::notes::save_note(&index, &relpath, &body).map(|_| true)
-                } else {
-                    shell::notes::save_note_if_current(&index, &relpath, &expected, &body)
-                }
-            }).await;
-            _ = this.update(cx, |this, cx| {
-                let Some(open) = this.open.as_mut().filter(|open| open.editor == editor) else {
-                    if !matches!(result, Ok(true)) {
-                        this.error = Some("Не удалось сохранить предыдущую заметку. Откройте её, чтобы проверить изменения.".to_owned());
-                        cx.notify();
-                    }
-                    return;
-                };
-                open.saving = false;
-                match result {
-                    Ok(true) => {
-                        open.saved_body = saved_body;
-                        open.dirty = editor.read(cx).value().as_ref() != open.saved_body.as_str();
-                        if open.dirty {
-                            this.schedule_save(cx);
-                        }
-                    }
-                    Ok(false) => {
-                        open.ignore_next_update = false;
-                        open.external_conflict = true;
-                    }
-                    Err(error) => {
-                        open.ignore_next_update = false;
-                        this.error = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        }).detach();
-        cx.notify();
-    }
-
-    /// Debounce-сохранение через 500 мс после последней правки (§6.3.4).
-    /// Окно не нужно: save_now пишет фоном.
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self._save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            _ = this.update(cx, |this, cx| this.save_now(false, cx));
-        }));
     }
 
     /// Открыть заметку из списка.
@@ -266,7 +130,7 @@ impl NotesPanel {
             return;
         }
         self.save_if_dirty(cx);
-        let Some(index) = Self::notes_index(cx) else {
+        let Some(index) = notes_index(cx) else {
             return;
         };
         match shell::notes::open_note(&index, relpath) {
@@ -279,7 +143,7 @@ impl NotesPanel {
                 let editor_sub = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
                     if let InputEvent::Change = event {
                         if let Some(open) = &mut this.open {
-                            open.dirty = true;
+                            open.buffer.dirty = true;
                         }
                         this.schedule_save(cx);
                     }
@@ -291,11 +155,7 @@ impl NotesPanel {
                     title: doc.title,
                     editor,
                     mode: NoteMode::Edit,
-                    dirty: false,
-                    external_conflict: false,
-                    ignore_next_update: false,
-                    saved_body: doc.body,
-                    saving: false,
+                    buffer: Buffer::new(doc.body),
                     backlinks,
                     _editor_sub: editor_sub,
                 });
@@ -312,7 +172,7 @@ impl NotesPanel {
         if name.is_empty() {
             return;
         }
-        let Some(index) = Self::notes_index(cx) else {
+        let Some(index) = notes_index(cx) else {
             return;
         };
         match shell::notes::create_note(&index, &name) {
@@ -342,35 +202,19 @@ impl NotesPanel {
     /// События индекса: обновление списка + реакция открытой заметки.
     fn on_index_event(&mut self, event: IndexEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_list(cx);
-        let (relpaths, is_delete) = match &event {
-            IndexEvent::Updated { relpaths } => (relpaths, false),
-            IndexEvent::Deleted { relpaths } => (relpaths, true),
-        };
-        if let Some(open) = &mut self.open {
-            if relpaths.contains(&open.relpath) {
-                if open.ignore_next_update {
-                    open.ignore_next_update = false;
-                } else if is_delete || open.dirty {
-                    // Конфликт: файл изменился на диске поверх наших правок
-                    // (или вовсе удалён) — баннер, никаких слияний (решение №6).
-                    open.external_conflict = true;
-                } else if let Some(index) = Self::notes_index(cx) {
-                    // Чистый буфер — молча перечитать файл. set_value не
-                    // эмитит Change, поэтому dirty не взводится.
-                    if let Ok(doc) = shell::notes::open_note(&index, &open.relpath) {
-                        open.title = doc.title;
-                        open.saved_body = doc.body.clone();
-                        let editor = open.editor.clone();
-                        editor.update(cx, |editor, cx| {
-                            editor.set_value(doc.body, window, cx);
-                        });
-                    }
-                }
-            }
+        if let Some(open) = &mut self.open
+            && open.buffer.should_reload(&event, &open.relpath)
+            && let Some(index) = notes_index(cx)
+            && let Ok(doc) = shell::notes::open_note(&index, &open.relpath)
+        {
+            open.title = doc.title;
+            open.buffer = Buffer::new(doc.body.clone());
+            let editor = open.editor.clone();
+            editor.update(cx, |editor, cx| editor.set_value(doc.body, window, cx));
         }
         // Обратные ссылки могли измениться от любой правки хранилища.
         if let Some(open) = &mut self.open {
-            if let Some(index) = Self::notes_index(cx) {
+            if let Some(index) = notes_index(cx) {
                 open.backlinks =
                     shell::notes::note_backlinks(&index, &open.relpath).unwrap_or_default();
             }
@@ -439,73 +283,6 @@ impl NotesPanel {
             .into_any_element()
     }
 
-    fn render_backlinks(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let Some(open) = &self.open else {
-            return div().into_any_element();
-        };
-        let mut list = v_flex().w_full().gap_1();
-        if open.backlinks.is_empty() {
-            list = list.child(
-                div()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                    .text_color(theme.muted_foreground)
-                    .child(crate::i18n::tr_static("Обратных ссылок нет.")),
-            );
-        }
-        for hit in &open.backlinks {
-            let LinkSourceRef::Note { relpath, title, .. } = &hit.source else {
-                continue;
-            };
-            let relpath = relpath.clone();
-            let title = title.clone();
-            let snippet = hit.snippet.clone();
-            list = list.child(
-                div()
-                    .id(ElementId::Name(
-                        format!("backlink-{}-{}", relpath, hit.byte_start).into(),
-                    ))
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.list_hover))
-                    .child(
-                        div()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .text_color(theme.muted_foreground)
-                            .child(snippet),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_note(&relpath, window, cx);
-                    })),
-            );
-        }
-        v_flex()
-            .w_full()
-            .border_t_1()
-            .border_color(theme.border)
-            .p_2()
-            .child(
-                div()
-                    .pb_1()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(crate::i18n::tr_static("Обратные ссылки")),
-            )
-            .child(list)
-            .into_any_element()
-    }
-
     fn render_open_note(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let Some(open) = &self.open else {
@@ -520,86 +297,27 @@ impl NotesPanel {
         };
 
         // Шапка: имя + переключатель режима + состояние сохранения.
-        let status = if open.dirty {
-            crate::i18n::tr_static("не сохранено…")
-        } else {
-            crate::i18n::tr_static("сохранено")
-        };
-        let header = h_flex()
-            .w_full()
-            .gap_2()
-            .items_center()
-            .p_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 14.0)))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(open.title.clone()),
-            )
-            .child(
-                Button::new("note-mode")
-                    .xsmall()
-                    .label(match open.mode {
-                        NoteMode::Edit => crate::i18n::tr_static("Просмотр"),
-                        NoteMode::Preview => crate::i18n::tr_static("Правка"),
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(open) = &mut this.open {
-                            open.mode = match open.mode {
-                                NoteMode::Edit => NoteMode::Preview,
-                                NoteMode::Preview => NoteMode::Edit,
-                            };
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                    .text_color(theme.muted_foreground)
-                    .child(status),
-            );
-
-        // Баннер конфликта: файл изменён на диске поверх наших правок.
-        let conflict = open.external_conflict.then(|| {
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .p_2()
-                .bg(theme.danger.opacity(0.15))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                        .child(crate::i18n::tr_static(
-                            "Файл изменён на диске (внешняя правка).",
-                        )),
-                )
-                .child(
-                    Button::new("note-reload")
-                        .xsmall()
-                        .label(crate::i18n::tr_static("Перезагрузить"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reload_open(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("note-keep-mine")
-                        .xsmall()
-                        .label(crate::i18n::tr_static("Оставить мои"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(open) = &mut this.open {
-                                open.external_conflict = false;
-                            }
-                            this.save_now(true, cx);
-                        })),
-                )
-        });
+        let header = note_header(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(crate::ui_scale::panel_font_size(cx, 14.0)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(open.title.clone()),
+            open.mode,
+            open.buffer.dirty,
+            cx,
+            |this, cx| {
+                if let Some(open) = &mut this.open {
+                    open.mode.toggle();
+                }
+                cx.notify();
+            },
+        );
+        let conflict = open
+            .buffer
+            .external_conflict
+            .then(|| conflict_banner(cx, Self::reload_open));
 
         let body: AnyElement = match open.mode {
             NoteMode::Edit => v_flex()
@@ -625,7 +343,7 @@ impl NotesPanel {
             .child(header)
             .when_some(conflict, |this, banner| this.child(banner))
             .child(div().flex_1().min_h_0().child(body))
-            .child(self.render_backlinks(cx))
+            .child(backlinks(&open.backlinks, cx, Self::open_note))
             .into_any_element()
     }
 }
@@ -658,7 +376,7 @@ impl Render for NotesPanel {
             let theme = cx.theme();
             (theme.muted_foreground, theme.border, theme.danger)
         };
-        if Self::notes_index(cx).is_none() {
+        if notes_index(cx).is_none() {
             let font_family = crate::ui_scale::panel_font_family(cx);
             return v_flex()
                 .size_full()
@@ -713,7 +431,7 @@ impl Render for NotesPanel {
                     .p_2()
                     .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
                     .text_color(danger)
-                    .child(error.clone()),
+                    .child(crate::i18n::error_message(error)),
             );
         }
 
@@ -734,4 +452,155 @@ impl Render for NotesPanel {
                     .child(self.render_open_note(cx)),
             )
     }
+}
+
+pub(crate) fn backlinks<T: 'static>(
+    hits: &[LinkHit],
+    cx: &mut Context<T>,
+    open: fn(&mut T, &str, &mut Window, &mut Context<T>),
+) -> AnyElement {
+    let theme = cx.theme();
+    let mut list = v_flex().w_full().gap_1();
+    if hits.is_empty() {
+        list = list.child(
+            div()
+                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .text_color(theme.muted_foreground)
+                .child(crate::i18n::tr_static("Обратных ссылок нет.")),
+        );
+    }
+    for hit in hits {
+        let LinkSourceRef::Note { relpath, title, .. } = &hit.source else {
+            continue;
+        };
+        let relpath = relpath.clone();
+        let title = title.clone();
+        let snippet = hit.snippet.clone();
+        list = list.child(
+            div()
+                .id(ElementId::Name(
+                    format!("note-backlink-{}-{}", relpath, hit.byte_start).into(),
+                ))
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.list_hover))
+                .child(
+                    div()
+                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                        .text_color(theme.muted_foreground)
+                        .child(snippet),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| open(this, &relpath, window, cx))),
+        );
+    }
+    v_flex()
+        .w_full()
+        .border_t_1()
+        .border_color(theme.border)
+        .p_2()
+        .child(
+            div()
+                .pb_1()
+                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(crate::i18n::tr_static("Обратные ссылки")),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+impl NoteHost for NotesPanel {
+    fn active(&mut self) -> Option<(&mut Buffer, &str, &Entity<EditorState>)> {
+        let open = self.open.as_mut()?;
+        Some((&mut open.buffer, &open.relpath, &open.editor))
+    }
+    fn error(&mut self) -> &mut Option<String> {
+        &mut self.error
+    }
+    fn timer(&mut self) -> &mut Option<Task<()>> {
+        &mut self._save_task
+    }
+}
+
+pub(crate) fn note_header<T: 'static>(
+    title: Div,
+    mode: NoteMode,
+    dirty: bool,
+    cx: &mut Context<T>,
+    toggle: fn(&mut T, &mut Context<T>),
+) -> Div {
+    let theme = cx.theme();
+    let status = if dirty {
+        crate::i18n::tr_static("не сохранено…")
+    } else {
+        crate::i18n::tr_static("сохранено")
+    };
+    h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .p_2()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(title)
+        .child(
+            Button::new("note-mode")
+                .xsmall()
+                .label(mode.label())
+                .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
+        )
+        .child(
+            div()
+                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .text_color(theme.muted_foreground)
+                .child(status),
+        )
+}
+pub(crate) fn conflict_banner<T: NoteHost>(
+    cx: &mut Context<T>,
+    reload: fn(&mut T, &mut Window, &mut Context<T>),
+) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .p_2()
+        .bg(theme.danger.opacity(0.15))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .child(crate::i18n::tr_static(
+                    "Файл изменён на диске (внешняя правка).",
+                )),
+        )
+        .child(
+            Button::new("note-reload")
+                .xsmall()
+                .label(crate::i18n::tr_static("Перезагрузить"))
+                .on_click(cx.listener(move |this, _, window, cx| reload(this, window, cx))),
+        )
+        .child(
+            Button::new("note-keep-mine")
+                .xsmall()
+                .label(crate::i18n::tr_static("Оставить мои"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some((buffer, _, _)) = this.active() {
+                        buffer.external_conflict = false;
+                    }
+                    this.save_now(true, cx);
+                })),
+        )
 }

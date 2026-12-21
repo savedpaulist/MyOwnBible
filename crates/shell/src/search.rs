@@ -106,6 +106,60 @@ pub struct SearchResultsViewModel {
     pub building: Vec<String>,
 }
 
+impl SearchResultsViewModel {
+    fn count_hits(&self) -> usize {
+        self.hits.len()
+            + self
+                .dictionary_groups
+                .iter()
+                .map(|g| g.hits.len())
+                .sum::<usize>()
+            + self
+                .commentary_groups
+                .iter()
+                .map(|g| g.hits.len())
+                .sum::<usize>()
+    }
+
+    pub fn filter_hits(
+        &mut self,
+        excluded: &std::collections::BTreeSet<BookNumber>,
+        exact: Option<&str>,
+    ) {
+        let needle = exact
+            .filter(|_| self.fuzzy_corrections.is_empty())
+            .map(|s| s.trim().to_lowercase());
+        if excluded.is_empty() && needle.is_none() {
+            return;
+        }
+        let matches = |s: &str| needle.as_ref().is_none_or(|n| s.to_lowercase().contains(n));
+        for group in &mut self.verse_groups {
+            group
+                .hits
+                .retain(|hit| !excluded.contains(&hit.book) && matches(&hit.text));
+        }
+        for group in &mut self.commentary_groups {
+            group
+                .hits
+                .retain(|hit| !excluded.contains(&hit.book) && matches(&hit.snippet));
+        }
+        for group in &mut self.dictionary_groups {
+            group
+                .hits
+                .retain(|hit| matches(&hit.topic) || matches(&hit.snippet));
+        }
+        self.verse_groups.retain(|g| !g.hits.is_empty());
+        self.dictionary_groups.retain(|g| !g.hits.is_empty());
+        self.commentary_groups.retain(|g| !g.hits.is_empty());
+        self.hits = self
+            .verse_groups
+            .iter()
+            .flat_map(|g| g.hits.iter().cloned())
+            .collect();
+        self.hit_count = self.count_hits();
+    }
+}
+
 /// Сценарий «найти стихи»: разбор запроса → свежесть индекса → поиск.
 pub fn search_bible(
     services: &AppServices,
@@ -204,72 +258,87 @@ pub fn search_sources(
     };
 
     let fallback_book_names = crate::services::book_labels(services);
+    let unknown = if services.settings.read().interface_language
+        == crate::settings::InterfaceLanguage::English
+    {
+        "Unknown book"
+    } else {
+        "Неизвестная книга"
+    };
+    let name = |book: BookNumber| {
+        fallback_book_names
+            .get(&book.0)
+            .map(String::as_str)
+            .unwrap_or(unknown)
+    };
+    let verse_hit = |row: mybible::SearchRow| {
+        let book_name = name(row.book);
+        SearchHit {
+            label: format!("{book_name} {}:{}", row.chapter, row.verse),
+            text: strip_strong_tail(&row.text),
+            module: row.module,
+            book: row.book,
+            chapter: row.chapter,
+            verse: row.verse,
+        }
+    };
+    let dict_hit = |row: DictionarySearchRow| DictionarySearchHit {
+        module: row.module,
+        topic: row.topic,
+        lexeme: row.lexeme,
+        snippet: row.snippet,
+    };
+    let commentary_hit = |row: CommentarySearchRow| {
+        let short = name(row.book);
+        let range = match (row.chapter_to, row.verse_to) {
+            (Some(chapter), Some(verse))
+                if chapter != row.chapter_from || verse != row.verse_from =>
+            {
+                format!("–{chapter}:{verse}")
+            }
+            (_, Some(verse)) if verse != row.verse_from => format!("–{verse}"),
+            _ => String::new(),
+        };
+        CommentarySearchHit {
+            module: row.module,
+            book: row.book,
+            chapter_from: row.chapter_from,
+            verse_from: row.verse_from,
+            chapter_to: row.chapter_to,
+            verse_to: row.verse_to,
+            label: format!("{short} {}:{}{range}", row.chapter_from, row.verse_from),
+            snippet: row.snippet,
+        }
+    };
+    let find_translations = |meta: &ModuleMeta, expr: &str| -> Result<_> {
+        Ok(index
+            .search_module(meta, expr, corpus.book_range())?
+            .into_iter()
+            .map(verse_hit))
+    };
+    let find_dictionaries = |meta: &ModuleMeta, expr: &str| -> Result<_> {
+        Ok(index
+            .search_dictionary_module(meta, expr)?
+            .into_iter()
+            .map(dict_hit))
+    };
+    let find_commentaries = |meta: &ModuleMeta, expr: &str| -> Result<_> {
+        Ok(index
+            .search_commentary_module(meta, expr)?
+            .into_iter()
+            .map(commentary_hit))
+    };
     let mut all_verse_hits = Vec::new();
     for meta in &translations {
-        for row in index.search_module(meta, &query.match_expr, corpus.book_range())? {
-            let book_name = fallback_book_names
-                .get(&row.book.0)
-                .cloned()
-                .unwrap_or_else(|| "Неизвестная книга".to_owned());
-            all_verse_hits.push(SearchHit {
-                label: format!("{book_name} {}:{}", row.chapter, row.verse),
-                text: strip_strong_tail(&row.text),
-                module: row.module,
-                book: row.book,
-                chapter: row.chapter,
-                verse: row.verse,
-            });
-        }
+        all_verse_hits.extend(find_translations(meta, &query.match_expr)?);
     }
-    all_verse_hits.sort_by(|a, b| {
-        a.module
-            .cmp(&b.module)
-            .then_with(|| a.book.cmp(&b.book))
-            .then_with(|| a.chapter.cmp(&b.chapter))
-            .then_with(|| a.verse.cmp(&b.verse))
-    });
-
     let mut dictionary_hits = Vec::new();
     for meta in &dictionaries {
-        let rows = index.search_dictionary_module(meta, &query.match_expr)?;
-        dictionary_hits.extend(rows.into_iter().map(|row: DictionarySearchRow| {
-            DictionarySearchHit {
-                module: row.module,
-                topic: row.topic,
-                lexeme: row.lexeme,
-                snippet: row.snippet,
-            }
-        }));
+        dictionary_hits.extend(find_dictionaries(meta, &query.match_expr)?);
     }
-
     let mut commentary_hits = Vec::new();
     for meta in &commentaries {
-        let rows = index.search_commentary_module(meta, &query.match_expr)?;
-        commentary_hits.extend(rows.into_iter().map(|row: CommentarySearchRow| {
-            let short = fallback_book_names
-                .get(&row.book.0)
-                .cloned()
-                .unwrap_or_else(|| "Неизвестная книга".to_owned());
-            let range = match (row.chapter_to, row.verse_to) {
-                (Some(chapter), Some(verse))
-                    if chapter != row.chapter_from || verse != row.verse_from =>
-                {
-                    format!("–{chapter}:{verse}")
-                }
-                (_, Some(verse)) if verse != row.verse_from => format!("–{verse}"),
-                _ => String::new(),
-            };
-            CommentarySearchHit {
-                module: row.module,
-                book: row.book,
-                chapter_from: row.chapter_from,
-                verse_from: row.verse_from,
-                chapter_to: row.chapter_to,
-                verse_to: row.verse_to,
-                label: format!("{short} {}:{}{range}", row.chapter_from, row.verse_from),
-                snippet: row.snippet,
-            }
-        }));
+        commentary_hits.extend(find_commentaries(meta, &query.match_expr)?);
     }
 
     let mut fuzzy_corrections = Vec::new();
@@ -280,20 +349,7 @@ pub fn search_sources(
                     fuzzy_expr(&words, |word| index.fuzzy_bible_terms(meta, word, 3))?
                 {
                     fuzzy_corrections.extend(corrections);
-                    for row in index.search_module(meta, &expr, corpus.book_range())? {
-                        let book_name = fallback_book_names
-                            .get(&row.book.0)
-                            .cloned()
-                            .unwrap_or_else(|| "Неизвестная книга".to_owned());
-                        all_verse_hits.push(SearchHit {
-                            label: format!("{book_name} {}:{}", row.chapter, row.verse),
-                            text: strip_strong_tail(&row.text),
-                            module: row.module,
-                            book: row.book,
-                            chapter: row.chapter,
-                            verse: row.verse,
-                        });
-                    }
+                    all_verse_hits.extend(find_translations(meta, &expr)?);
                 }
             }
             for meta in &dictionaries {
@@ -301,17 +357,7 @@ pub fn search_sources(
                     fuzzy_expr(&words, |word| index.fuzzy_dictionary_terms(meta, word, 3))?
                 {
                     fuzzy_corrections.extend(corrections);
-                    dictionary_hits.extend(
-                        index
-                            .search_dictionary_module(meta, &expr)?
-                            .into_iter()
-                            .map(|row: DictionarySearchRow| DictionarySearchHit {
-                                module: row.module,
-                                topic: row.topic,
-                                lexeme: row.lexeme,
-                                snippet: row.snippet,
-                            }),
-                    );
+                    dictionary_hits.extend(find_dictionaries(meta, &expr)?);
                 }
             }
             for meta in &commentaries {
@@ -319,34 +365,7 @@ pub fn search_sources(
                     fuzzy_expr(&words, |word| index.fuzzy_commentary_terms(meta, word, 3))?
                 {
                     fuzzy_corrections.extend(corrections);
-                    for row in index.search_commentary_module(meta, &expr)? {
-                        let short = fallback_book_names
-                            .get(&row.book.0)
-                            .cloned()
-                            .unwrap_or_else(|| "Неизвестная книга".to_owned());
-                        let range = match (row.chapter_to, row.verse_to) {
-                            (Some(chapter), Some(verse))
-                                if chapter != row.chapter_from || verse != row.verse_from =>
-                            {
-                                format!("–{chapter}:{verse}")
-                            }
-                            (_, Some(verse)) if verse != row.verse_from => format!("–{verse}"),
-                            _ => String::new(),
-                        };
-                        commentary_hits.push(CommentarySearchHit {
-                            module: row.module,
-                            book: row.book,
-                            chapter_from: row.chapter_from,
-                            verse_from: row.verse_from,
-                            chapter_to: row.chapter_to,
-                            verse_to: row.verse_to,
-                            label: format!(
-                                "{short} {}:{}{range}",
-                                row.chapter_from, row.verse_from
-                            ),
-                            snippet: row.snippet,
-                        });
-                    }
+                    commentary_hits.extend(find_commentaries(meta, &expr)?);
                 }
             }
         }
@@ -365,13 +384,7 @@ pub fn search_sources(
         terms.dedup();
         terms
     };
-    all_verse_hits.sort_by(|a, b| {
-        a.module
-            .cmp(&b.module)
-            .then_with(|| a.book.cmp(&b.book))
-            .then_with(|| a.chapter.cmp(&b.chapter))
-            .then_with(|| a.verse.cmp(&b.verse))
-    });
+    sort_hits(&mut all_verse_hits);
     let descriptions: HashMap<String, Option<String>> = catalog
         .iter()
         .map(|meta| (meta.id.to_string(), meta.description.clone()))
@@ -384,30 +397,19 @@ pub fn search_sources(
     let commentary_groups =
         group_hits_by_module(commentary_hits, &descriptions, |hit| hit.module.clone());
 
-    let hit_count = verse_groups
-        .iter()
-        .map(|group| group.hits.len())
-        .sum::<usize>()
-        + dictionary_groups
-            .iter()
-            .map(|group| group.hits.len())
-            .sum::<usize>()
-        + commentary_groups
-            .iter()
-            .map(|group| group.hits.len())
-            .sum::<usize>();
-
-    Ok(SearchResultsViewModel {
+    let mut results = SearchResultsViewModel {
         input: input.to_string(),
         highlight_terms,
         hits: all_verse_hits,
         verse_groups,
         dictionary_groups,
         commentary_groups,
-        hit_count,
+        hit_count: 0,
         fuzzy_corrections,
         building,
-    })
+    };
+    results.hit_count = results.count_hits();
+    Ok(results)
 }
 
 fn fuzzy_words(input: &str) -> Option<Vec<String>> {
@@ -654,12 +656,10 @@ fn is_strong_token(word: &str) -> bool {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
-    use parking_lot::Mutex;
     use sqlez::connection::Connection;
 
-    use mybible::{ModuleRegistry, SearchIndex, SharedRegistry};
+    use mybible::SearchIndex;
 
     /// Временный каталог без внешних зависимостей.
     struct TempDir(PathBuf);
@@ -684,21 +684,9 @@ mod tests {
 
     /// Модуль-фикстура: две книги НЗ с парой стихов.
     fn write_module(dir: &Path, name: &str) {
-        let path = dir.join(format!("{name}.sqlite3"));
-        let connection = Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::bible(dir, name);
         connection
             .exec("INSERT INTO info VALUES('language', 'ru')")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE verses(\
-                   book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
-            )
             .unwrap()()
         .unwrap();
         connection
@@ -711,35 +699,18 @@ mod tests {
             .unwrap()()
         .unwrap();
         connection
-            .exec(
-                "CREATE TABLE books(\
-                   book_number INTEGER, short_name TEXT, long_name TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
             .exec("INSERT INTO books VALUES(500, 'Ин', 'Иоанн'), (430, 'Быт', 'Бытие')")
             .unwrap()()
         .unwrap();
-        drop(connection);
     }
 
     fn services_unindexed(dir: &Path) -> AppServices {
         AppServices {
-            settings: parking_lot::RwLock::new(app_state::settings::Settings::default()),
-            registry: SharedRegistry::new(ModuleRegistry::scan(dir)),
-            current_location: Arc::new(Mutex::new(None)),
-            state_db: None,
-            user_cross_refs: None,
-            annotations: None,
-            chains: None,
-            tags: None,
+            settings: Default::default(),
             search_index: parking_lot::RwLock::new(Some(
                 SearchIndex::open(&dir.join("index.db")).unwrap(),
             )),
-            index_building: Default::default(),
-            notes: parking_lot::RwLock::new(None),
-            _notes_watcher: Mutex::new(None),
+            ..crate::fixtures::services(dir)
         }
     }
 
@@ -777,6 +748,19 @@ mod tests {
         assert_eq!(hit.label, "Ин 3:16");
         assert_eq!(hit.text, "Ибо так возлюбил Бог мир");
         assert!(result.building.is_empty());
+    }
+
+    #[test]
+    fn filtered_search_keeps_groups_and_totals_consistent() {
+        let temp = TempDir::new("filtered");
+        write_module(&temp.0, "T");
+        let services = services(&temp.0);
+        let mut result = search_bible(&services, "возлюбил", None, Corpus::All).unwrap();
+        result.filter_hits(&Default::default(), Some("БОГ"));
+        assert_eq!(result.hit_count, 1);
+        result.filter_hits(&[BookNumber(500)].into(), None);
+        assert!(result.hits.is_empty() && result.verse_groups.is_empty());
+        assert_eq!(result.hit_count, 0);
     }
 
     #[test]
@@ -1054,4 +1038,157 @@ mod tests {
         assert!(!is_strong_token("мир"));
         assert!(!is_strong_token("3:16"));
     }
+}
+
+fn sort_hits(all_verse_hits: &mut [SearchHit]) {
+    all_verse_hits.sort_by(|a, b| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.book.cmp(&b.book))
+            .then_with(|| a.chapter.cmp(&b.chapter))
+            .then_with(|| a.verse.cmp(&b.verse))
+    });
+}
+pub fn parse_reference_queries(
+    services: &crate::services::AppServices,
+    input: &str,
+) -> Vec<bible_domain::reference::Reference> {
+    let registry = services.registry.lock();
+    // Exact names and built-in aliases win and yield one unambiguous book.
+    if let Some(reference) =
+        bible_domain::reference::parse(input, |name| registry.lookup_book(name))
+    {
+        return vec![reference];
+    }
+
+    // A fragment can legitimately match several books. Keep all of them so
+    // `Ио 1 1`, for example, never silently jumps to an arbitrary first book.
+    let mut references = registry
+        .book_entries()
+        .iter()
+        .filter_map(|book| {
+            bible_domain::reference::parse(input, |name| {
+                let needle = bible_domain::reference::normalize_book_key(name);
+                let short = bible_domain::reference::normalize_book_key(&book.short_name);
+                let long = bible_domain::reference::normalize_book_key(&book.long_name);
+                (!needle.is_empty()
+                    && (short.starts_with(&needle)
+                        || long.starts_with(&needle)
+                        || fuzzy_search::matches(&needle, &short)
+                        || fuzzy_search::matches(&needle, &long)
+                        || short.contains(&needle)
+                        || long.contains(&needle)))
+                .then_some(book.book_number)
+            })
+        })
+        .collect::<Vec<_>>();
+    references.sort_unstable();
+    references.dedup();
+    references
+}
+
+pub fn reference_hits(
+    services: &crate::services::AppServices,
+    references: &[bible_domain::reference::Reference],
+) -> anyhow::Result<Vec<crate::search::SearchHit>> {
+    let modules = services
+        .registry
+        .modules()
+        .into_iter()
+        .filter(|meta| meta.kind == ModuleKind::BibleTranslation)
+        .map(|meta| meta.id)
+        .collect::<Vec<_>>();
+    let english =
+        services.settings.read().interface_language == crate::settings::InterfaceLanguage::English;
+    let mut registry = services.registry.lock();
+    let mut hits = Vec::new();
+    for reference in references {
+        for module in &modules {
+            let Some(book) = registry
+                .books_of(module)
+                .into_iter()
+                .find(|book| book.book_number == reference.book_number)
+            else {
+                continue;
+            };
+            for (chapter, verse, text) in
+                registry.verses_of_book(module, BookNumber(reference.book_number))?
+            {
+                if chapter != reference.chapter {
+                    continue;
+                }
+                if let Some(start) = reference.verse {
+                    let end = reference.end_verse.unwrap_or(start);
+                    if !(start..=end).contains(&verse) {
+                        continue;
+                    }
+                }
+                hits.push(crate::search::SearchHit {
+                    module: module.clone(),
+                    book: BookNumber(reference.book_number),
+                    chapter,
+                    verse,
+                    text,
+                    label: format!(
+                        "{} {chapter}:{verse}",
+                        crate::services::localized_names(&book, english)
+                            .map(|n| n.1)
+                            .unwrap_or(&book.short_name)
+                    ),
+                });
+            }
+        }
+    }
+    // Keep deterministic ordering; the active module is promoted by the UI.
+    sort_hits(&mut hits);
+    Ok(hits)
+}
+
+pub fn select_group<T: Ord + Clone>(
+    excluded: &mut std::collections::BTreeSet<T>,
+    group: &[T],
+    checked: bool,
+) {
+    for id in group {
+        if checked {
+            excluded.remove(id);
+        } else {
+            excluded.insert(id.clone());
+        }
+    }
+}
+
+pub fn matches_option(query: &str, title: &str, description: Option<&str>) -> bool {
+    let query = bible_domain::normalize::normalize(query);
+    query.is_empty()
+        || fuzzy_search::matches(
+            &query,
+            &bible_domain::normalize::normalize(&format!(
+                "{title} {}",
+                description.unwrap_or_default()
+            )),
+        )
+}
+
+/// Empty filters preserve source order. Scores only affect non-empty searches.
+pub fn ranked<'a, T>(items: &'a [T], input: &str, title: impl Fn(&T) -> &str) -> Vec<&'a T> {
+    let query = bible_domain::normalize::normalize(input.trim());
+    if query.is_empty() {
+        return items.iter().collect();
+    }
+    let mut ranked: Vec<_> = items
+        .iter()
+        .filter_map(|item| {
+            fuzzy_search::score(&query, &bible_domain::normalize::normalize(title(item)))
+                .map(|m| (m.score, item))
+        })
+        .collect();
+    ranked.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| title(left).cmp(title(right))));
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+#[test]
+fn ranked_search_preserves_unfiltered_order_and_normalizes_input() {
+    let items = ["beta", "alpha"];
+    assert_eq!(ranked(&items, " ", |s| s), vec![&"beta", &"alpha"]);
+    assert_eq!(ranked(&items, " ALP ", |s| s), vec![&"alpha"]);
 }

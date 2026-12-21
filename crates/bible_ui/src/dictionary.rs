@@ -5,10 +5,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use bible_domain::{
-    ids::ModuleId,
-    ports::{ModuleCatalog as _, ModuleKind, ModuleMeta},
-};
+use bible_domain::{ids::ModuleId, ports::ModuleMeta};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
@@ -21,11 +18,7 @@ use gpui_kit::*;
 
 use crate::{navigation, services::app_services_arc};
 
-#[derive(Clone)]
-struct Topic {
-    module: ModuleId,
-    title: String,
-}
+use shell::catalog::Topic;
 
 struct Search {
     cancelled: Arc<AtomicBool>,
@@ -107,17 +100,7 @@ impl DictionaryBrowser {
     }
 
     fn modules(cx: &App) -> Vec<ModuleMeta> {
-        app_services_arc(cx)
-            .registry
-            .modules()
-            .into_iter()
-            .filter(|m| {
-                matches!(
-                    m.kind,
-                    ModuleKind::GeneralDictionary | ModuleKind::StrongsDictionary
-                )
-            })
-            .collect()
+        app_services_arc(cx).dictionaries()
     }
 
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -166,31 +149,9 @@ impl DictionaryBrowser {
                 .await;
             let (results, errors) = window
                 .background_executor()
-                .spawn(async move {
-                    let mut results = Vec::new();
-                    let mut errors = Vec::new();
-                    for module in modules {
-                        if flag.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        match services.registry.search_dictionary_topics(
-                            &module,
-                            &query,
-                            include_body,
-                            || flag.load(Ordering::Relaxed),
-                        ) {
-                            Ok(topics) => results.extend(topics.into_iter().map(|title| Topic {
-                                module: module.id.clone(),
-                                title,
-                            })),
-                            Err(error) => {
-                                log::warn!("dictionary search in {}: {error:#}", module.id);
-                                errors.push(module.id.to_string());
-                            }
-                        }
-                    }
-                    (results, errors)
-                })
+                .spawn(
+                    async move { services.dictionary_topics(modules, query, include_body, &flag) },
+                )
                 .await;
             let _ = this.update_in(window, |this, _, cx| {
                 this.busy = false;

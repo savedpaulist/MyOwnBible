@@ -470,35 +470,30 @@ impl NotesStore {
                      WHERE src_kind = ? AND src_verse_book = ? \
                        AND src_verse_chap = ? AND src_verse_vrs = ?",
                 )?;
-                stmt(("verse_comment", book_number, chapter, verse))?;
+                stmt((
+                    LinkSource::VerseComment.as_token(),
+                    book_number,
+                    chapter,
+                    verse,
+                ))?;
                 for link in links {
                     insert_link_from_verse_comment(&connection, book_number, chapter, verse, link)?;
                 }
             }
-            ExternalSource::MyBibleCommentary { module_id, topic } => {
+            ExternalSource::MyBibleCommentary { module_id, topic }
+            | ExternalSource::MyBibleDictionary { module_id, topic } => {
+                let kind = if matches!(src, ExternalSource::MyBibleCommentary { .. }) {
+                    LinkSource::MyBibleCommentary.as_token()
+                } else {
+                    LinkSource::MyBibleDictionary.as_token()
+                };
                 let mut stmt = connection.exec_bound::<(&str, &str, &str)>(
                     "DELETE FROM link \
                      WHERE src_kind = ? AND src_module_id = ? AND src_topic = ?",
                 )?;
-                stmt(("mybible_commentary", module_id, topic))?;
+                stmt((kind, module_id, topic))?;
                 for link in links {
-                    insert_link_from_module(
-                        &connection,
-                        "mybible_commentary",
-                        module_id,
-                        topic,
-                        link,
-                    )?;
-                }
-            }
-            ExternalSource::MyBibleDictionary { module_id, topic } => {
-                let mut stmt = connection.exec_bound::<(&str, &str, &str)>(
-                    "DELETE FROM link \
-                     WHERE src_kind = ? AND src_module_id = ? AND src_topic = ?",
-                )?;
-                stmt(("mybible_dict", module_id, topic))?;
-                for link in links {
-                    insert_link_from_module(&connection, "mybible_dict", module_id, topic, link)?;
+                    insert_link_from_module(&connection, kind, module_id, topic, link)?;
                 }
             }
         }
@@ -674,26 +669,14 @@ type LinkBindGroupC<'a> = (
 );
 type LinkBindRow<'a> = (LinkBindGroupA<'a>, LinkBindGroupB<'a>, LinkBindGroupC<'a>);
 
-fn link_bind_row<'a>(
-    src_kind: &'a str,
-    src_note_id: Option<NoteId>,
-    src_verse_book: Option<i64>,
-    src_verse_chap: Option<i64>,
-    src_verse_vrs: Option<i64>,
-    src_module_id: Option<&'a str>,
-    src_topic: Option<&'a str>,
+fn insert_link<'a>(
+    connection: &Connection,
+    source: LinkBindGroupA<'a>,
     link: &'a LinkInsert,
-) -> LinkBindRow<'a> {
-    (
-        (
-            src_kind,
-            src_note_id,
-            src_verse_book,
-            src_verse_chap,
-            src_verse_vrs,
-            src_module_id,
-            src_topic,
-        ),
+) -> Result<()> {
+    let mut stmt = connection.exec_bound::<LinkBindRow<'_>>(LINK_INSERT_SQL)?;
+    stmt((
+        source,
         (
             Some(link.src_byte_start),
             Some(link.src_byte_end),
@@ -714,7 +697,8 @@ fn link_bind_row<'a>(
             link.target_fragment.as_deref(),
             link.target_alias.as_deref(),
         ),
-    )
+    ))?;
+    Ok(())
 }
 
 fn insert_link_from_note(
@@ -722,18 +706,19 @@ fn insert_link_from_note(
     src_note_id: NoteId,
     link: &LinkInsert,
 ) -> Result<()> {
-    let mut stmt = connection.exec_bound::<LinkBindRow<'_>>(LINK_INSERT_SQL)?;
-    stmt(link_bind_row(
-        "note",
-        Some(src_note_id),
-        None,
-        None,
-        None,
-        None,
-        None,
+    insert_link(
+        connection,
+        (
+            LinkSource::Note.as_token(),
+            Some(src_note_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
         link,
-    ))?;
-    Ok(())
+    )
 }
 
 fn insert_link_from_verse_comment(
@@ -743,18 +728,19 @@ fn insert_link_from_verse_comment(
     verse: i64,
     link: &LinkInsert,
 ) -> Result<()> {
-    let mut stmt = connection.exec_bound::<LinkBindRow<'_>>(LINK_INSERT_SQL)?;
-    stmt(link_bind_row(
-        "verse_comment",
-        None,
-        Some(book),
-        Some(chapter),
-        Some(verse),
-        None,
-        None,
+    insert_link(
+        connection,
+        (
+            LinkSource::VerseComment.as_token(),
+            None,
+            Some(book),
+            Some(chapter),
+            Some(verse),
+            None,
+            None,
+        ),
         link,
-    ))?;
-    Ok(())
+    )
 }
 
 fn insert_link_from_module(
@@ -764,18 +750,19 @@ fn insert_link_from_module(
     topic: &str,
     link: &LinkInsert,
 ) -> Result<()> {
-    let mut stmt = connection.exec_bound::<LinkBindRow<'_>>(LINK_INSERT_SQL)?;
-    stmt(link_bind_row(
-        src_kind,
-        None,
-        None,
-        None,
-        None,
-        Some(module_id),
-        Some(topic),
+    insert_link(
+        connection,
+        (
+            src_kind,
+            None,
+            None,
+            None,
+            None,
+            Some(module_id),
+            Some(topic),
+        ),
         link,
-    ))?;
-    Ok(())
+    )
 }
 
 const LINK_INSERT_SQL: &str = "\

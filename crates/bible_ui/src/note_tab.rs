@@ -13,29 +13,22 @@
 //! Персистентность (§7.2): payload `NoteTabPayload { relpath }` в
 //! layout.json, восстановление — `new_restored` через PanelRegistry.
 
-use crate::note_events::PendingNotes;
-use std::time::Duration;
+use crate::note_events::{NoteHost, NoteMode, VaultListener, notes_index};
+use shell::note_buffer::Buffer;
 
-use gpui_kit::base::{TextView, TextViewState, h_flex, v_flex};
+use gpui_kit::base::{TextView, TextViewState, v_flex};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
+
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use shell::notes::{IndexEvent, LinkHit, LinkSourceRef, NotesHandle, NotesSubscription};
+use shell::notes::{IndexEvent, LinkHit};
 
 use crate::services::app_services;
 
 /// Режим вкладки (переключатель в шапке).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoteMode {
-    Edit,
-    Preview,
-}
-
 /// Состояние вкладки в payload layout.json (§7.2): путь внутри хранилища
 /// заметок — этого достаточно, чтобы перечитать файл при восстановлении.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -52,23 +45,13 @@ pub struct NoteTab {
     editor: Option<Entity<EditorState>>,
     preview_text: Entity<TextViewState>,
     mode: NoteMode,
-    /// Есть несохранённые правки.
-    dirty: bool,
-    /// Файл изменился на диске, пока буфер «грязный» — показан баннер.
-    external_conflict: bool,
-    /// Подавить одно событие Updated(relpath) — след нашей записи.
-    ignore_next_update: bool,
-    saved_body: String,
-    saving: bool,
+    buffer: Buffer,
     backlinks: Vec<LinkHit>,
     /// Хранилище заметок отключено (notes_dir не задан) или файла нет.
     error: Option<String>,
     /// События индекса с потока наблюдателя.
-    pending_events: PendingNotes,
-    /// Индекс, на который оформлена подписка; по ptr_eq замечаем замену.
-    subscribed_index: Option<NotesHandle>,
+    vault: VaultListener,
     _save_task: Option<Task<()>>,
-    _index_token: Option<NotesSubscription>,
     _editor_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -97,53 +80,26 @@ impl NoteTab {
         let mut subscriptions = Vec::new();
         // Хранилище заметок переинициализировано из настроек — вкладка
         // из прежнего хранилища закрывается (буфер отбрасывается).
-        subscriptions.push(cx.subscribe(
-            &crate::navigation::bus(cx),
-            |this, _, _: &crate::navigation::SettingsChanged, cx| {
-                this.on_settings_changed(cx);
-            },
-        ));
-
-        let (pending_events, listener) = PendingNotes::channel();
-        cx.spawn_in(window, async move |this, window| {
-            while let Some(events) = listener.next().await {
-                let alive = this
-                    .update_in(window, |this, window, cx| {
-                        for event in events {
-                            this.on_index_event(event, window, cx);
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let (subscription, vault) =
+            crate::note_events::listen(window, cx, Self::on_settings_changed, Self::on_index_event);
+        subscriptions.push(subscription);
 
         let preview_text = cx.new(|cx| TextViewState::markdown("", cx).scrollable(true));
-        let mut this = Self {
+        let this = Self {
             focus_handle: cx.focus_handle(),
             relpath: String::new(),
             title: "Заметка".to_string(),
             editor: None,
             preview_text,
             mode: NoteMode::Edit,
-            dirty: false,
-            external_conflict: false,
-            ignore_next_update: false,
-            saved_body: String::new(),
-            saving: false,
+            buffer: Buffer::default(),
             backlinks: Vec::new(),
             error: None,
-            pending_events,
-            subscribed_index: None,
+            vault,
             _save_task: None,
-            _index_token: None,
             _editor_sub: None,
             _subscriptions: subscriptions,
         };
-        this.subscribe_index(cx);
         this
     }
 
@@ -168,37 +124,15 @@ impl NoteTab {
         cx.notify();
     }
 
-    fn notes_index(cx: &App) -> Option<NotesHandle> {
-        shell::notes::current(app_services(cx))
-    }
-
-    /// Подписаться на текущий индекс заметок (старт и смена хранилища).
-    fn subscribe_index(&mut self, cx: &mut Context<Self>) {
-        let index = Self::notes_index(cx);
-        self._index_token = index.as_ref().map(|index| {
-            let pending = self.pending_events.clone();
-            index.subscribe(move |event| {
-                pending.push(event.clone());
-            })
-        });
-        self.subscribed_index = index;
-    }
-
-    /// Настройки изменились: если хранилище заменили (другой Arc индекса)
-    /// — переподписаться; вкладка из прежнего хранилища показывает заглушку.
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
-        let current = Self::notes_index(cx);
-        let changed = match (&self.subscribed_index, &current) {
-            (None, None) => false,
-            (Some(old), Some(new)) => !old.same_storage(new),
-            _ => true,
-        };
-        if changed {
-            self.subscribe_index(cx);
-            self.pending_events.clear();
+        if self.vault.refresh(cx) {
             self.editor = None;
-            self.error =
-                Some("Хранилище заметок сменилось — вкладка относится к прежнему.".to_string());
+            self.error = Some(
+                crate::i18n::tr_static(
+                    "Хранилище заметок сменилось — вкладка относится к прежнему.",
+                )
+                .to_string(),
+            );
         }
         cx.notify();
     }
@@ -206,8 +140,11 @@ impl NoteTab {
     /// Прочитать файл заметки в редактор (открытие и восстановление —
     /// одним путём).
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = Self::notes_index(cx) else {
-            self.error = Some("Заметки отключены: укажите notes_dir в настройках.".to_string());
+        let Some(index) = notes_index(cx) else {
+            self.error = Some(
+                crate::i18n::tr_static("Заметки отключены: укажите notes_dir в настройках.")
+                    .to_string(),
+            );
             return;
         };
         match shell::notes::open_note(&index, &self.relpath) {
@@ -219,89 +156,23 @@ impl NoteTab {
                 // Правки буфера: «грязный» + debounce-запись (500 мс, §6.3.4).
                 let editor_sub = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
                     if let InputEvent::Change = event {
-                        this.dirty = true;
+                        this.buffer.dirty = true;
                         this.schedule_save(cx);
                     }
                 });
                 self.backlinks =
                     shell::notes::note_backlinks(&index, &doc.relpath).unwrap_or_default();
                 self.title = doc.title;
-                self.saved_body = doc.body;
+                self.buffer = Buffer::new(doc.body);
                 self.editor = Some(editor);
                 self._editor_sub = Some(editor_sub);
-                self.dirty = false;
-                self.external_conflict = false;
+                self.buffer.dirty = false;
+                self.buffer.external_conflict = false;
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("{error:#}")),
         }
         cx.notify();
-    }
-
-    /// Немедленная запись буфера на диск (фон, UI не ждёт).
-    fn save_now(&mut self, force: bool, cx: &mut Context<Self>) {
-        if self.saving || (!force && (!self.dirty || self.external_conflict)) {
-            return;
-        }
-        let Some(editor) = &self.editor else { return };
-        let Some(index) = Self::notes_index(cx) else {
-            return;
-        };
-        let editor = editor.clone();
-        let relpath = self.relpath.clone();
-        let body = editor.read(cx).value().to_string();
-        let expected = self.saved_body.clone();
-        self.saving = true;
-        self.ignore_next_update = true;
-        cx.spawn(async move |this, cx| {
-            let saved_body = body.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if force {
-                        shell::notes::save_note(&index, &relpath, &body).map(|_| true)
-                    } else {
-                        shell::notes::save_note_if_current(&index, &relpath, &expected, &body)
-                    }
-                })
-                .await;
-            _ = this.update(cx, |this, cx| {
-                this.saving = false;
-                if this.editor.as_ref() != Some(&editor) {
-                    return;
-                }
-                match result {
-                    Ok(true) => {
-                        this.saved_body = saved_body;
-                        this.dirty = editor.read(cx).value().as_ref() != this.saved_body.as_str();
-                        if this.dirty {
-                            this.schedule_save(cx);
-                        }
-                    }
-                    Ok(false) => {
-                        this.ignore_next_update = false;
-                        this.external_conflict = true;
-                    }
-                    Err(error) => {
-                        this.ignore_next_update = false;
-                        this.error = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Debounce-сохранение через 500 мс после последней правки (§6.3.4).
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self._save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            _ = this.update(cx, |this, cx| this.save_now(false, cx));
-        }));
     }
 
     /// Перезагрузить заметку с диска (кнопка «перезагрузить» на баннере).
@@ -312,100 +183,21 @@ impl NoteTab {
 
     /// События индекса: реакция на внешние правки ЭТОЙ заметки.
     fn on_index_event(&mut self, event: IndexEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (relpaths, is_delete) = match &event {
-            IndexEvent::Updated { relpaths } => (relpaths, false),
-            IndexEvent::Deleted { relpaths } => (relpaths, true),
-        };
-        if !relpaths.contains(&self.relpath) {
-            return;
-        }
-        if self.ignore_next_update {
-            self.ignore_next_update = false;
-        } else if is_delete || self.dirty {
-            // Конфликт: файл изменился на диске поверх наших правок (или
-            // вовсе удалён) — баннер, никаких слияний (решение №6).
-            self.external_conflict = true;
-        } else if let (Some(index), Some(editor)) = (Self::notes_index(cx), self.editor.clone()) {
-            // Чистый буфер — молча перечитать файл. set_value не эмитит
-            // Change, поэтому dirty не взводится.
-            if let Ok(doc) = shell::notes::open_note(&index, &self.relpath) {
-                self.title = doc.title;
-                self.saved_body = doc.body.clone();
-                editor.update(cx, |editor, cx| {
-                    editor.set_value(doc.body, window, cx);
-                });
-            }
+        if self.buffer.should_reload(&event, &self.relpath)
+            && let Some(index) = notes_index(cx)
+            && let Some(editor) = self.editor.clone()
+            && let Ok(doc) = shell::notes::open_note(&index, &self.relpath)
+        {
+            self.title = doc.title;
+            self.buffer = Buffer::new(doc.body.clone());
+            editor.update(cx, |editor, cx| editor.set_value(doc.body, window, cx));
         }
         // Обратные ссылки могли измениться от любой правки хранилища.
-        if let Some(index) = Self::notes_index(cx) {
+        if let Some(index) = notes_index(cx) {
             self.backlinks =
                 shell::notes::note_backlinks(&index, &self.relpath).unwrap_or_default();
         }
         cx.notify();
-    }
-
-    fn render_backlinks(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let mut list = v_flex().w_full().gap_1();
-        if self.backlinks.is_empty() {
-            list = list.child(
-                div()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                    .text_color(theme.muted_foreground)
-                    .child(crate::i18n::tr_static("Обратных ссылок нет.")),
-            );
-        }
-        for hit in &self.backlinks {
-            let LinkSourceRef::Note { relpath, title, .. } = &hit.source else {
-                continue;
-            };
-            let relpath = relpath.clone();
-            let title = title.clone();
-            let snippet = hit.snippet.clone();
-            list = list.child(
-                div()
-                    .id(ElementId::Name(
-                        format!("note-backlink-{}-{}", relpath, hit.byte_start).into(),
-                    ))
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.list_hover))
-                    .child(
-                        div()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                            .text_color(theme.muted_foreground)
-                            .child(snippet),
-                    )
-                    .on_click(move |_, _, cx| {
-                        crate::navigation::request_open_note(cx, relpath.clone());
-                    }),
-            );
-        }
-        v_flex()
-            .w_full()
-            .border_t_1()
-            .border_color(theme.border)
-            .p_2()
-            .child(
-                div()
-                    .pb_1()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(crate::i18n::tr_static("Обратные ссылки")),
-            )
-            .child(list)
-            .into_any_element()
     }
 }
 
@@ -436,7 +228,7 @@ impl BasePanel for NoteTab {
     /// Вкладка закрывается — сохранить «грязный» буфер (та же политика,
     /// что у панели «Заметки» при переключении заметок).
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
+        if self.buffer.dirty {
             self.save_now(false, cx);
         }
     }
@@ -455,7 +247,7 @@ impl Render for NoteTab {
                 div()
                     .text_size(px(crate::ui_scale::panel_font_size(cx, 14.0)))
                     .text_color(cx.theme().danger)
-                    .child(error.clone()),
+                    .child(crate::i18n::error_message(error)),
             );
         }
         let Some(editor) = &self.editor else {
@@ -468,86 +260,29 @@ impl Render for NoteTab {
         };
 
         let theme = cx.theme();
-        let status = if self.dirty {
-            crate::i18n::tr_static("не сохранено…")
-        } else {
-            crate::i18n::tr_static("сохранено")
-        };
-        let header = h_flex()
-            .w_full()
-            .gap_2()
-            .items_center()
-            .p_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                    .text_color(theme.muted_foreground)
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(self.relpath.clone()),
-            )
-            .child(
-                Button::new("note-tab-mode")
-                    .xsmall()
-                    .label(match self.mode {
-                        NoteMode::Edit => crate::i18n::tr_static("Просмотр"),
-                        NoteMode::Preview => crate::i18n::tr_static("Правка"),
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.mode = match this.mode {
-                            NoteMode::Edit => NoteMode::Preview,
-                            NoteMode::Preview => NoteMode::Edit,
-                        };
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                    .text_color(theme.muted_foreground)
-                    .child(status),
-            );
+        let header = crate::notes::note_header(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .text_color(theme.muted_foreground)
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(self.relpath.clone()),
+            self.mode,
+            self.buffer.dirty,
+            cx,
+            |this, cx| {
+                this.mode.toggle();
+                cx.notify();
+            },
+        );
+        let conflict = self
+            .buffer
+            .external_conflict
+            .then(|| crate::notes::conflict_banner(cx, Self::reload));
 
-        // Баннер конфликта: файл изменён на диске поверх наших правок.
-        let conflict = self.external_conflict.then(|| {
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .p_2()
-                .bg(theme.danger.opacity(0.15))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                        .child(crate::i18n::tr_static(
-                            "Файл изменён на диске (внешняя правка).",
-                        )),
-                )
-                .child(
-                    Button::new("note-tab-reload")
-                        .xsmall()
-                        .label(crate::i18n::tr_static("Перезагрузить"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reload(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("note-tab-keep-mine")
-                        .xsmall()
-                        .label(crate::i18n::tr_static("Оставить мои"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.external_conflict = false;
-                            this.save_now(true, cx);
-                        })),
-                )
-        });
-
-        let note_typography = app_services(cx).settings.read();
+        let note_typography = app_services(cx).settings();
         let configured_font_family = note_typography.notes_font_family.clone();
         let editor_font_family = if configured_font_family.is_empty() {
             cx.theme().font_family.clone()
@@ -555,7 +290,7 @@ impl Render for NoteTab {
             configured_font_family.clone().into()
         };
         let font_size = note_typography.notes_font_size.clamp(10.0, 40.0);
-        let spacing=crate::ui_scale::line_scale(note_typography.notes_line_scale);
+        let spacing = crate::ui_scale::line_scale(note_typography.notes_line_scale);
         drop(note_typography);
 
         let body: AnyElement = match self.mode {
@@ -598,6 +333,22 @@ impl Render for NoteTab {
             .child(header)
             .when_some(conflict, |this, banner| this.child(banner))
             .child(div().flex_1().min_h_0().child(body))
-            .child(self.render_backlinks(cx))
+            .child(crate::notes::backlinks(
+                &self.backlinks,
+                cx,
+                |_, path, _, cx| crate::navigation::request_open_note(cx, path.to_owned()),
+            ))
+    }
+}
+
+impl NoteHost for NoteTab {
+    fn active(&mut self) -> Option<(&mut Buffer, &str, &Entity<EditorState>)> {
+        Some((&mut self.buffer, &self.relpath, self.editor.as_ref()?))
+    }
+    fn error(&mut self) -> &mut Option<String> {
+        &mut self.error
+    }
+    fn timer(&mut self) -> &mut Option<Task<()>> {
+        &mut self._save_task
     }
 }

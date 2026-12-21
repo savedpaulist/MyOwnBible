@@ -136,10 +136,10 @@ pub struct NoteTemplate {
 }
 
 impl NoteTemplate {
-    pub fn blank() -> Self {
+    pub fn blank(name: &str) -> Self {
         Self {
             id: uuid::Uuid::now_v7().to_string(),
-            name: "Новый шаблон".to_owned(),
+            name: name.to_owned(),
             title_pattern: "{title}".to_owned(),
             body_pattern: "# {title}\n\n".to_owned(),
             folder: String::new(),
@@ -445,13 +445,13 @@ pub fn create_note(handle: &NotesHandle, relpath: &str) -> Result<NoteDocument> 
 }
 
 /// Create a uniquely named note for the "new tab" command.
-pub fn create_untitled_note(handle: &NotesHandle) -> Result<NoteDocument> {
+pub fn create_untitled_note(handle: &NotesHandle, title: &str) -> Result<NoteDocument> {
     let name = (1..)
         .map(|number| {
             if number == 1 {
-                "Новая заметка.md".to_owned()
+                format!("{title}.md")
             } else {
-                format!("Новая заметка {number}.md")
+                format!("{title} {number}.md")
             }
         })
         .find(|name| !handle.0.notes_dir().join(name).exists())
@@ -510,61 +510,28 @@ mod tests {
     use std::path::Path;
 
     use mybible::{ModuleRegistry, SharedRegistry};
-    use sqlez::connection::Connection;
 
     /// Минимальный перевод-фикстура: книга «Ин» (500), чтобы resolver
     /// заметок разбирал «Ин 3:16».
     fn write_bible_module(dir: &Path) {
-        let path = dir.join("T.sqlite3");
-        let connection = Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE verses(\
-                   book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::john(dir, "T");
         connection
             .exec("INSERT INTO verses VALUES(500, 3, 16, 'текст')")
             .unwrap()()
         .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE books(\
-                   book_number INTEGER, short_name TEXT, long_name TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec("INSERT INTO books VALUES(500, 'Ин', 'Иоанн')")
-            .unwrap()()
-        .unwrap();
-        drop(connection);
     }
 
     fn services(modules_dir: &Path, notes_dir: &Path) -> crate::services::AppServices {
         let mut settings = app_state::settings::Settings::default();
         settings.modules_dir = modules_dir.to_path_buf();
         settings.notes_dir = Some(notes_dir.to_path_buf());
-        let registry = SharedRegistry::new(ModuleRegistry::scan(modules_dir));
-        let (notes, watcher) = init(&settings, &registry);
+        let base = crate::fixtures::services(modules_dir);
+        let (notes, watcher) = init(&settings, &base.registry);
         crate::services::AppServices {
             settings: parking_lot::RwLock::new(settings),
-            registry,
-            current_location: Arc::new(parking_lot::Mutex::new(None)),
-            state_db: None,
-            user_cross_refs: None,
-            annotations: None,
-            chains: None,
-            tags: None,
-            search_index: Default::default(),
-            index_building: Default::default(),
             notes: parking_lot::RwLock::new(notes),
             _notes_watcher: parking_lot::Mutex::new(watcher),
+            ..base
         }
     }
 
@@ -660,6 +627,36 @@ mod tests {
     }
 
     #[test]
+    fn template_edits_keep_identity_and_only_commit_after_success() {
+        let root = tempfile::tempdir().unwrap();
+        let data = services(root.path(), root.path());
+        let handle = current(&data).unwrap();
+        let mut templates = vec![];
+        let selected = change_template(
+            &handle,
+            &mut templates,
+            None,
+            Some(NoteTemplate::blank("one")),
+        )
+        .unwrap();
+        let id = templates[0].id.clone();
+        change_template(
+            &handle,
+            &mut templates,
+            selected,
+            Some(NoteTemplate::blank("two")),
+        )
+        .unwrap();
+        assert_eq!(templates[0].id, id);
+        assert!(change_template(&handle, &mut templates, Some(12), None).is_err());
+        assert_eq!(load_templates(&handle).unwrap(), templates);
+        assert_eq!(
+            change_template(&handle, &mut templates, selected, None).unwrap(),
+            None
+        );
+        assert!(templates.is_empty());
+    }
+    #[test]
     fn note_paths_cannot_escape_vault() {
         let modules = tempfile::TempDir::new().unwrap();
         let vault_dir = tempfile::TempDir::new().unwrap();
@@ -668,4 +665,36 @@ mod tests {
         assert!(create_note(&index, "../outside").is_err());
         assert!(create_folder(&index, "/outside").is_err());
     }
+}
+
+/// Commit a template edit only after the new list is durable.
+pub fn change_template(
+    handle: &NotesHandle,
+    templates: &mut Vec<NoteTemplate>,
+    selected: Option<usize>,
+    edit: Option<NoteTemplate>,
+) -> Result<Option<usize>> {
+    let mut next = templates.clone();
+    let index = match (selected, edit) {
+        (Some(index), Some(mut value)) => {
+            let old = next
+                .get_mut(index)
+                .ok_or_else(|| anyhow::anyhow!("Template not found"))?;
+            value.id = old.id.clone();
+            *old = value;
+            Some(index)
+        }
+        (None, Some(value)) => {
+            next.push(value);
+            Some(next.len() - 1)
+        }
+        (Some(index), None) if index < next.len() => {
+            next.remove(index);
+            next.len().checked_sub(1).map(|last| last.min(index))
+        }
+        _ => anyhow::bail!("Template not found"),
+    };
+    save_templates(handle, &next)?;
+    *templates = next;
+    Ok(index)
 }

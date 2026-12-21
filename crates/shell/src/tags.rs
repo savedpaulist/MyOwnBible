@@ -209,3 +209,20 @@ pub fn book_tag_marks(services: &AppServices, book: BookNumber) -> BTreeMap<(u16
     }
     marks
 }
+
+pub fn common_tags(services: &AppServices, verses: &[VerseRef]) -> std::collections::HashSet<i64> {
+    let mut rows = verses.iter().map(|reference| {
+        tags_of_verse(services, reference)
+            .into_iter()
+            .map(|tag| tag.id)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let mut common = rows.next().unwrap_or_default();
+    for tags in rows {
+        common.retain(|id| tags.contains(id));
+        if common.is_empty() {
+            break;
+        }
+    }
+    common
+}

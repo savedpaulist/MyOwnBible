@@ -183,12 +183,27 @@ struct WorkspaceTabBar {
 }
 
 fn panel_title(panel: &Arc<dyn BasePanelView>, window: &mut Window, cx: &mut App) -> AnyElement {
-    match PanelHandle::of(panel) {
+    let color = panel
+        .view()
+        .downcast::<ReaderPanel>()
+        .ok()
+        .and_then(|r| r.read(cx).group_color(cx));
+    let title = match PanelHandle::of(panel) {
         Some(handle) => match handle.tab_name(cx) {
             Some(name) => name.into_any_element(),
             None => handle.title(window, cx),
         },
         None => panel.panel_name(cx).into_any_element(),
+    };
+    if let Some(color) = color {
+        h_flex()
+            .min_w_0()
+            .gap_1()
+            .child(div().flex_none().size(px(9.)).rounded_full().bg(color))
+            .child(div().min_w_0().truncate().child(title))
+            .into_any_element()
+    } else {
+        title
     }
 }
 
@@ -576,22 +591,12 @@ impl TabGroupRenderer for WorkspaceTabBar {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Button::new(("context-zoom", node.as_u64()))
-                            .small()
-                            .ghost()
-                            .w(px(crate::design::TOUCH_TARGET))
-                            .h(px(crate::design::TOUCH_TARGET))
-                            .icon(if zoomed {
-                                gpui_kit::assets::IconName::ZoomOut
-                            } else {
-                                gpui_kit::assets::IconName::ZoomIn
-                            })
-                            .accessibility_label(if zoomed {
-                                crate::i18n::tr(cx, "Восстановить размер")
-                            } else {
-                                crate::i18n::tr(cx, "Развернуть вкладку")
-                            })
-                            .on_click(move |_, window, cx| zoom_group.toggle_zoom(window, cx)),
+                        crate::panel_window::zoom_button(
+                            ("context-zoom", node.as_u64()),
+                            zoomed,
+                            cx,
+                        )
+                        .on_click(move |_, window, cx| zoom_group.toggle_zoom(window, cx)),
                     )
                     .child(
                         Button::new(("context-close", node.as_u64()))
@@ -610,7 +615,7 @@ impl TabGroupRenderer for WorkspaceTabBar {
         let size = if crate::mobile::is_mobile_layout() {
             ControlSize::Medium
         } else {
-            match app_services(cx).settings.read().tab_size {
+            match app_services(cx).settings().tab_size {
                 TabSize::Compact => ControlSize::Small,
                 TabSize::Normal => ControlSize::Medium,
                 TabSize::Large => ControlSize::Large,
@@ -637,6 +642,101 @@ impl TabGroupRenderer for WorkspaceTabBar {
             .active_panel()
             .and_then(|panel| panel.view().downcast::<ReaderPanel>().ok())
             .map(|reader| reader.downgrade());
+        let sync = origin
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .and_then(|reader| {
+                let current = reader.read(cx);
+                current.sync_label()?;
+                let color = current.group_color(cx);
+                let area = self.area.clone();
+                Some(
+                    Button::new(("tab-sync", node.as_u64()))
+                        .ghost()
+                        .when(crate::mobile::is_mobile_layout(), |b| {
+                            b.small().w(px(38.)).h(px(crate::design::TOUCH_TARGET))
+                        })
+                        .when(!crate::mobile::is_mobile_layout(), |b| {
+                            b.xsmall().tooltip(crate::i18n::tr(cx, "Синхронизировать"))
+                        })
+                        .icon(gpui_kit::assets::IconName::Link2)
+                        .accessibility_label(crate::i18n::tr(cx, "Синхронизировать"))
+                        .when_some(color, |b, c| b.text_color(c))
+                        .dropdown_menu(move |mut menu, _, cx| {
+                            let Some(area) = area.upgrade() else {
+                                return menu;
+                            };
+                            let area = area.read(cx);
+                            let others = area
+                                .layout(DockPlacement::Center)
+                                .into_iter()
+                                .flat_map(|tree| tree.panels())
+                                .filter_map(|id| {
+                                    area.panel(id)?.view().downcast::<ReaderPanel>().ok()
+                                })
+                                .filter(|r| *r != reader)
+                                .filter_map(|r| {
+                                    let other = r.read(cx);
+                                    Some((
+                                        other.sync_id(),
+                                        other.sync_label()?,
+                                        other.group_color(cx),
+                                    ))
+                                })
+                                .collect::<Vec<_>>();
+                            menu = menu.scrollable(true);
+                            if color.is_some() {
+                                let source = reader.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(crate::i18n::tr(
+                                        cx,
+                                        "Убрать из синхронизации",
+                                    ))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            source.update(cx, |r, cx| r.link_tab(None, window, cx))
+                                        },
+                                    ),
+                                );
+                            }
+                            if others.is_empty() {
+                                menu = menu.item(
+                                    PopupMenuItem::new(crate::i18n::tr(
+                                        cx,
+                                        "Откройте ещё одну вкладку Библии",
+                                    ))
+                                    .disabled(true),
+                                );
+                            }
+                            for (id, label, other_color) in others {
+                                let source = reader.clone();
+                                let label = format!(
+                                    "{} · {label}",
+                                    crate::i18n::tr(cx, "Синхронизировать")
+                                );
+                                menu = menu.item(
+                                    PopupMenuItem::element(move |_, _| {
+                                        h_flex()
+                                            .gap_1()
+                                            .when_some(other_color, |row, c| {
+                                                row.child(div().size(px(9.)).rounded_full().bg(c))
+                                            })
+                                            .child(label.clone())
+                                    })
+                                    .checked(color.is_some() && color == other_color)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            source.update(cx, |r, cx| {
+                                                r.link_tab(Some(id), window, cx)
+                                            })
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                )
+            });
         let plus = Button::new(("workspace-new-tab", node.as_u64()))
             .ghost()
             .when(crate::mobile::is_mobile_layout(), |button| {
@@ -723,7 +823,7 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 .accessibility_label(crate::i18n::tr(cx, "Настройки"))
                 .on_click(|_, _, cx| crate::navigation::request_open_mobile_settings(cx))
         });
-        let mobile_tabs = crate::mobile::is_mobile_layout().then(|| {
+        let tab_list = {
             let group = group.clone();
             let active = group.active_ix();
             let panels = group
@@ -733,11 +833,14 @@ impl TabGroupRenderer for WorkspaceTabBar {
                 .filter(|(_, panel)| panel.visible(cx))
                 .map(|(index, panel)| (index, panel.clone()))
                 .collect::<Vec<_>>();
-            Button::new(("workspace-mobile-tabs", node.as_u64()))
+            Button::new(("workspace-tabs-list", node.as_u64()))
                 .ghost()
-                .small()
-                .w(px(38.))
-                .h(px(crate::design::TOUCH_TARGET))
+                .when(crate::mobile::is_mobile_layout(), |b| {
+                    b.small().w(px(38.)).h(px(crate::design::TOUCH_TARGET))
+                })
+                .when(!crate::mobile::is_mobile_layout(), |b| {
+                    b.xsmall().tooltip(crate::i18n::tr(cx, "Список вкладок"))
+                })
                 .icon(IconName::GalleryVerticalEnd)
                 .accessibility_label(crate::i18n::tr(cx, "Список вкладок"))
                 .dropdown_menu(move |mut menu, window, cx| {
@@ -792,7 +895,7 @@ impl TabGroupRenderer for WorkspaceTabBar {
                     }
                     menu
                 })
-        });
+        };
         h_flex()
             .w_full()
             .min_w_0()
@@ -806,9 +909,10 @@ impl TabGroupRenderer for WorkspaceTabBar {
                     .gap(px(1.))
                     .px(px(2.))
                     .children(close_split)
+                    .children(sync)
                     .child(plus)
                     .children(mobile_context)
-                    .children(mobile_tabs)
+                    .child(tab_list)
                     .children(mobile_settings),
             )
             .into_any_element()

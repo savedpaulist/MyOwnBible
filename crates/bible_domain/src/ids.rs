@@ -57,3 +57,11 @@ pub struct AnchoredRef {
     pub reference: VerseRef,
     pub word_index: Option<u32>,
 }
+
+impl VerseRef {
+    /// Expand a canonical range to the individual addresses used by tags and questions.
+    pub fn singles(self) -> impl Iterator<Item = Self> {
+        (self.verse..=self.end_verse.unwrap_or(self.verse).max(self.verse))
+            .map(move |verse| Self::single(self.book, self.chapter, verse))
+    }
+}

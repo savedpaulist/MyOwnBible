@@ -36,6 +36,21 @@ pub struct OpenBook {
     /// None — начало главы.
     pub verse: Option<u16>,
 }
+impl OpenBook {
+    pub fn at(
+        module: ModuleId,
+        book: BookNumber,
+        chapter: u16,
+        verse: impl Into<Option<u16>>,
+    ) -> Self {
+        Self {
+            module,
+            book,
+            chapter: Some(chapter),
+            verse: verse.into(),
+        }
+    }
+}
 
 /// Открыть место всегда в новой вкладке, независимо от общей настройки
 /// поведения ссылок. Используется списком стихов в графике употребляемости.
@@ -619,13 +634,13 @@ pub fn clear_selected_word(cx: &mut App) {
 
 /// Опубликовать активацию стиха (клик по строке стиха в чтении).
 pub fn request_activate_verse(cx: &mut App, event: VerseActivated) {
-    *crate::services::app_services(cx).current_location.lock() = Some(event.location());
+    crate::services::app_services(cx).set_location(event.location());
     bus(cx).update(cx, |_, cx| cx.emit(event));
 }
 
 /// Открыть оформление конкретного стиха из контекстного меню чтения.
 pub fn request_open_verse_style_picker(cx: &mut App, event: OpenVerseStylePicker) {
-    *crate::services::app_services(cx).current_location.lock() = Some(event.verse.location());
+    crate::services::app_services(cx).set_location(event.verse.location());
     bus(cx).update(cx, |_, cx| cx.emit(event));
 }
 

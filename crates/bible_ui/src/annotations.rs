@@ -8,12 +8,12 @@ use gpui_kit::{App, Hsla};
 /// Русская подпись цвета для меню.
 pub fn label(name: &str) -> &str {
     match name {
-        "yellow" => "жёлтый",
-        "green" => "зелёный",
-        "blue" => "синий",
-        "pink" => "розовый",
-        "orange" => "оранжевый",
-        "purple" => "фиолетовый",
+        "yellow" => crate::i18n::tr_static("жёлтый"),
+        "green" => crate::i18n::tr_static("зелёный"),
+        "blue" => crate::i18n::tr_static("синий"),
+        "pink" => crate::i18n::tr_static("розовый"),
+        "orange" => crate::i18n::tr_static("оранжевый"),
+        "purple" => crate::i18n::tr_static("фиолетовый"),
         other => other,
     }
 }

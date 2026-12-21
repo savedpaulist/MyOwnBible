@@ -20,8 +20,7 @@ pub(crate) fn line_height(scale: f32) -> DefiniteLength {
 pub(crate) fn dictionary_line_height(cx: &App) -> DefiniteLength {
     line_height(
         crate::services::app_services(cx)
-            .settings
-            .read()
+            .settings()
             .dictionary_line_scale,
     )
 }
@@ -30,8 +29,7 @@ pub(crate) fn dictionary_line_height(cx: &App) -> DefiniteLength {
 /// family remains inherited from the workspace root.
 pub fn panel_font_family(cx: &App) -> String {
     crate::services::app_services(cx)
-        .settings
-        .read()
+        .settings()
         .side_panel_font_family
         .clone()
 }
@@ -39,7 +37,7 @@ pub fn panel_font_family(cx: &App) -> String {
 /// Typography size for side panels. Existing per-component sizes remain
 /// proportional, while the settings expose a predictable 14 px baseline.
 pub fn panel_font_size(cx: &App, base_px: f32) -> f32 {
-    let settings = crate::services::app_services(cx).settings.read();
+    let settings = crate::services::app_services(cx).settings();
     let interface = if settings.interface_scale.is_finite() {
         settings.interface_scale.clamp(0.8, 1.6)
     } else {
@@ -84,20 +82,19 @@ pub(crate) fn hover_background(cx: &App) -> Hsla {
 }
 
 pub(crate) fn icon_size(cx: &App) -> Pixels {
-    let settings = crate::services::app_services(cx).settings.read();
+    let settings = crate::services::app_services(cx).settings();
     px(settings.icon_size.clamp(12., 24.) * settings.interface_scale.clamp(0.8, 1.6))
 }
 
 pub(crate) fn dictionary_font_family(cx: &App) -> String {
     crate::services::app_services(cx)
-        .settings
-        .read()
+        .settings()
         .dictionary_font_family
         .clone()
 }
 
 pub(crate) fn dictionary_font_size(cx: &App, base: f32) -> f32 {
-    let settings = crate::services::app_services(cx).settings.read();
+    let settings = crate::services::app_services(cx).settings();
     profile_font_size(
         base,
         settings.dictionary_font_size,
@@ -107,14 +104,13 @@ pub(crate) fn dictionary_font_size(cx: &App, base: f32) -> f32 {
 
 pub(crate) fn left_font_family(cx: &App) -> String {
     crate::services::app_services(cx)
-        .settings
-        .read()
+        .settings()
         .left_panel_font_family
         .clone()
 }
 
 pub(crate) fn left_font_size(cx: &App, base: f32) -> f32 {
-    let settings = crate::services::app_services(cx).settings.read();
+    let settings = crate::services::app_services(cx).settings();
     profile_font_size(
         base,
         settings.left_panel_font_size,

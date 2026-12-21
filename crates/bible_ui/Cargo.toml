@@ -33,3 +33,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_NetworkManagement_IpHelpe
 [target.'cfg(target_os = "macos")'.dependencies]
 system-configuration = "0.6.1"
 core-foundation = "0.9.4"
+
+[dev-dependencies]
+bible_domain = { workspace = true, features = ["test-support"] }

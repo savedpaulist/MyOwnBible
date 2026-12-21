@@ -111,18 +111,12 @@ pub(crate) fn init(cx: &mut App) {
                 .background_executor()
                 .spawn(async move {
                     if events.reconnect.swap(false, Ordering::AcqRel) {
-                        subscription = subscribe(app.registry.modules_dir(), events)
+                        subscription = subscribe(app.modules_dir(), events)
                             .map_err(|error| log::warn!("cannot watch module directory: {error}"))
                             .ok();
                     }
                     // Also close the gap between startup scanning and registration.
-                    let changed = watcher.poll(&app.registry).unwrap_or_else(|error| {
-                        log::debug!("module scan unavailable: {error:#}");
-                        false
-                    });
-                    if initial || changed {
-                        shell::search::warm_indexes(&app);
-                    }
+                    let changed = app.refresh_modules(&mut watcher, initial);
                     (subscription, watcher, changed)
                 })
                 .await;

@@ -36,7 +36,16 @@ pub struct IndexProgress {
 }
 
 impl IndexProgress {
-    pub fn lock(&self) -> parking_lot::MutexGuard<'_, HashSet<String>> {
+    pub fn pending_count(&self) -> usize {
+        self.lock().len()
+    }
+    pub fn pending_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.lock().iter().cloned().collect();
+        names.sort_unstable();
+        names
+    }
+
+    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, HashSet<String>> {
         self.pending.lock()
     }
 
@@ -70,39 +79,58 @@ impl IndexProgress {
 
 /// Все сервисы приложения. Создаётся один раз в main до открытия окна.
 pub struct AppServices {
-    /// Настройки (settings.json). RwLock: экран настроек правит их на лету
-    /// (architecture.md §9), читатели берут снимок через read().
-    pub settings: RwLock<Settings>,
-    pub registry: SharedRegistry,
-    pub current_location: Arc<Mutex<Option<CurrentLocation>>>,
+    /// UI читает настройки через settings() и сохраняет их через settings::update.
+    pub(crate) settings: RwLock<Settings>,
+    pub(crate) registry: SharedRegistry,
+    pub(crate) current_location: Arc<Mutex<Option<CurrentLocation>>>,
     /// Хранилище аннотаций (app_state.db). None — БД не открылась,
     /// приложение живёт без пользовательских пометок (ошибка в логе).
-    pub state_db: Option<Arc<app_state::db::StateDb>>,
-    pub user_cross_refs: Option<Arc<app_state::user_cross_refs::UserCrossRefs>>,
-    pub annotations: Option<Arc<dyn AnnotationStore>>,
+    pub(crate) state_db: Option<Arc<app_state::db::StateDb>>,
+    pub(crate) user_cross_refs: Option<Arc<app_state::user_cross_refs::UserCrossRefs>>,
+    pub(crate) annotations: Option<Arc<dyn AnnotationStore>>,
     /// Хранилище логических цепочек (та же app_state.db, общий StateDb).
     /// None — БД не открылась (ошибка в логе), цепочки отключены.
-    pub chains: Option<Arc<app_state::chains::SqliteChainStore>>,
+    pub(crate) chains: Option<Arc<app_state::chains::SqliteChainStore>>,
     /// Хранилище тегов стихов (та же app_state.db, этап 21). None —
     /// БД не открылась, теги отключены.
-    pub tags: Option<Arc<dyn bible_domain::ports::TagStore>>,
+    pub(crate) tags: Option<Arc<dyn bible_domain::ports::TagStore>>,
     /// Каталог FTS5-индексов модулей. None — не открылся (ошибка в логе),
     /// приложение живёт без поиска.
-    pub search_index: RwLock<Option<Arc<mybible::SearchIndex>>>,
+    pub(crate) search_index: RwLock<Option<Arc<mybible::SearchIndex>>>,
     /// Модули, индекс которых прямо сейчас перестраивается (in-flight
     /// guard: два потока не строят один модуль одновременно).
-    pub index_building: Arc<IndexProgress>,
+    pub(crate) index_building: Arc<IndexProgress>,
     /// Индекс заметок (notes_dir/notes.db). None — notes_dir не задан
     /// в настройках или индекс не открылся (ошибка в логе).
     /// Заменяется целиком при смене notes_dir в настройках.
-    pub notes: RwLock<Option<Arc<notes_core::index::NotesIndex>>>,
+    pub(crate) notes: RwLock<Option<Arc<notes_core::index::NotesIndex>>>,
     /// Watcher хранилища заметок — держим, чтобы не остановился.
     /// Внешние правки (Obsidian) переиндексируются через него.
     /// Пересоздаётся вместе с индексом при смене notes_dir.
-    pub _notes_watcher: Mutex<Option<notes_core::watcher::VaultWatcher>>,
+    pub(crate) _notes_watcher: Mutex<Option<notes_core::watcher::VaultWatcher>>,
 }
 
 impl AppServices {
+    pub fn settings(&self) -> parking_lot::RwLockReadGuard<'_, Settings> {
+        self.settings.read()
+    }
+    pub fn indexing(&self) -> &Arc<IndexProgress> {
+        &self.index_building
+    }
+
+    pub fn location(&self) -> Option<CurrentLocation> {
+        self.current_location.lock().clone()
+    }
+    pub fn current_module(&self) -> Option<ModuleId> {
+        self.current_location
+            .lock()
+            .as_ref()
+            .map(|loc| loc.module.clone())
+    }
+    pub fn set_location(&self, location: CurrentLocation) {
+        *self.current_location.lock() = Some(location);
+    }
+
     /// Читает settings.json, сканирует каталог модулей, открывает app_state.db.
     pub fn bootstrap() -> Self {
         let mut settings = app_state::settings::load();
@@ -180,6 +208,13 @@ impl AppServices {
         }
     }
 
+    pub fn translations(&self) -> impl Iterator<Item = bible_domain::ports::ModuleMeta> {
+        self.registry
+            .modules()
+            .into_iter()
+            .filter(|m| m.kind == ModuleKind::BibleTranslation)
+    }
+
     /// Перевод для UI по умолчанию: настройка, иначе первый по алфавиту.
     pub fn default_translation(&self) -> Option<ModuleId> {
         let configured = self.settings.read().default_translation.clone();
@@ -193,11 +228,7 @@ impl AppServices {
                 return Some(id);
             }
         }
-        self.registry
-            .modules()
-            .into_iter()
-            .find(|m| m.kind == ModuleKind::BibleTranslation)
-            .map(|m| m.id)
+        self.translations().next().map(|m| m.id)
     }
 
     /// Последнее место чтения из session.json.
@@ -682,7 +713,7 @@ impl RawVerseItem {
 }
 
 /// References follow the UI language even when the text comes from a partial translation.
-pub(crate) fn book_labels(services: &AppServices) -> std::collections::HashMap<i64, String> {
+pub fn book_labels(services: &AppServices) -> std::collections::HashMap<i64, String> {
     let english =
         services.settings.read().interface_language == crate::settings::InterfaceLanguage::English;
     let mut labels = std::collections::HashMap::new();
@@ -851,60 +882,19 @@ mod tests {
 
     /// Перевод с префиксом Strong's «G» (как греческие подстрочники).
     fn write_bible(dir: &Path, name: &str) {
-        let path = dir.join(format!("{name}.sqlite3"));
-        let connection = sqlez::connection::Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::john(dir, name);
         connection
             .exec("INSERT INTO info VALUES('strong_numbers_prefix', 'G')")
             .unwrap()()
         .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE verses(\
-                   book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE books(\
-                   book_number INTEGER, short_name TEXT, long_name TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec("INSERT INTO books VALUES(500, 'Ин', 'Иоанн')")
-            .unwrap()()
-        .unwrap();
-        drop(connection);
     }
 
     /// Strong's-словарь. rich — со всеми колонками и морфологией;
     /// bare_topics — топики голыми номерами («25»), иначе «G25».
     fn write_strongs(dir: &Path, name: &str, rich: bool, bare_topics: bool, definition: &str) {
-        let path = dir.join(format!("{name}.dictionary.sqlite3"));
-        let connection = sqlez::connection::Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec("INSERT INTO info VALUES('is_strong', 'true')")
-            .unwrap()()
-        .unwrap();
+        let connection = mybible::fixtures::dictionary(dir, name, rich);
         let topic = if bare_topics { "25" } else { "G25" };
         if rich {
-            connection
-                .exec(
-                    "CREATE TABLE dictionary(\
-                       topic TEXT, definition TEXT, lexeme TEXT, \
-                       transliteration TEXT, pronunciation TEXT, short_definition TEXT)",
-                )
-                .unwrap()()
-            .unwrap();
             connection
                 .exec(&format!(
                     "INSERT INTO dictionary VALUES(\
@@ -925,10 +915,6 @@ mod tests {
             .unwrap();
         } else {
             connection
-                .exec("CREATE TABLE dictionary(topic TEXT, definition TEXT)")
-                .unwrap()()
-            .unwrap();
-            connection
                 .exec(&format!(
                     "INSERT INTO dictionary VALUES('{topic}', '{definition}')"
                 ))
@@ -938,24 +924,7 @@ mod tests {
         drop(connection);
     }
 
-    fn services(modules_dir: &Path) -> AppServices {
-        let mut settings = Settings::default();
-        settings.modules_dir = modules_dir.to_path_buf();
-        AppServices {
-            settings: RwLock::new(settings),
-            registry: SharedRegistry::new(ModuleRegistry::scan(modules_dir)),
-            current_location: Arc::new(Mutex::new(None)),
-            state_db: None,
-            user_cross_refs: None,
-            annotations: None,
-            chains: None,
-            tags: None,
-            search_index: Default::default(),
-            index_building: Default::default(),
-            notes: RwLock::new(None),
-            _notes_watcher: Mutex::new(None),
-        }
-    }
+    use crate::fixtures::services;
 
     #[test]
     fn raw_book_keeps_order_and_parse_settings_for_late_rows() {
@@ -1017,6 +986,17 @@ mod tests {
         assert!(!reopened.items[2980].clean.clean_text.contains("δαιμονίων"));
     }
 
+    fn describe_sample(services: &AppServices) -> WordDescription {
+        describe_word(
+            services,
+            &ModuleId::from("GRK"),
+            BookNumber(500),
+            "Иоанн",
+            3,
+            16,
+            &token(),
+        )
+    }
     fn token() -> VerseToken {
         VerseToken {
             range: 0..8,
@@ -1034,15 +1014,7 @@ mod tests {
         write_strongs(dir.path(), "STR", true, false, "полная статья");
         let services = services(dir.path());
 
-        let description = describe_word(
-            &services,
-            &ModuleId::from("GRK"),
-            BookNumber(500),
-            "Иоанн",
-            3,
-            16,
-            &token(),
-        );
+        let description = describe_sample(&services);
         assert_eq!(description.strong.as_deref(), Some("G25"));
         assert_eq!(
             description.strongs_dict,
@@ -1175,15 +1147,7 @@ mod tests {
         write_strongs(dir.path(), "BARE", false, true, "статья голого номера");
         let services = services(dir.path());
 
-        let description = describe_word(
-            &services,
-            &ModuleId::from("GRK"),
-            BookNumber(500),
-            "Иоанн",
-            3,
-            16,
-            &token(),
-        );
+        let description = describe_sample(&services);
         assert_eq!(
             description.strongs_dict,
             Some(ModuleId::from("BARE.dictionary"))
@@ -1203,30 +1167,14 @@ mod tests {
         write_strongs(dir.path(), "ZZZ", false, false, "статья ZZZ");
         let services = services(dir.path());
         // Без закрепления — первый по алфавиту.
-        let description = describe_word(
-            &services,
-            &ModuleId::from("GRK"),
-            BookNumber(500),
-            "Иоанн",
-            3,
-            16,
-            &token(),
-        );
+        let description = describe_sample(&services);
         assert_eq!(description.strong_entry.as_deref(), Some("статья AAA"));
 
         // Закреплённый в настройках словарь побеждает алфавитный порядок.
         // Правим состояние напрямую: settings::update писал бы settings.json
         // в каталог данных, а тесту файловый побочный эффект не нужен.
         services.settings.write().preferred_strongs_dictionary = Some("ZZZ.dictionary".to_string());
-        let description = describe_word(
-            &services,
-            &ModuleId::from("GRK"),
-            BookNumber(500),
-            "Иоанн",
-            3,
-            16,
-            &token(),
-        );
+        let description = describe_sample(&services);
         assert_eq!(description.strong_entry.as_deref(), Some("статья ZZZ"));
         assert_eq!(
             description.strongs_dict,

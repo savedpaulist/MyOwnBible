@@ -7,13 +7,14 @@
 pub mod annotations;
 pub mod book_aliases;
 pub mod chains;
-pub mod reasoning;
 pub mod content;
+pub mod encoding;
 pub mod ids;
 pub mod interlinear;
 pub mod link;
 pub mod normalize;
 pub mod ports;
+pub mod reasoning;
 pub mod reference;
 pub mod search;
 pub mod tags;

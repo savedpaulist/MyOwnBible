@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use super::Cancellation;
 use super::journal::{Batch, Upload};
 
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
@@ -104,6 +105,7 @@ impl Client {
             ("prompt", "consent select_account"),
         ]);
         Ok(Login {
+            stop: Cancellation::default(),
             foreground: None,
             client: self.clone(),
             listener,
@@ -114,7 +116,7 @@ impl Client {
         })
     }
 
-    fn token(&self, fields: &[(&str, &str)]) -> Result<Token> {
+    fn token(&self, stop: &Cancellation, fields: &[(&str, &str)]) -> Result<Token> {
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         form.append_pair("client_id", self.id());
         if !self.client_secret.is_empty() {
@@ -123,6 +125,7 @@ impl Client {
         form.extend_pairs(fields.iter().copied());
         let body = form.finish();
         let response = request(
+            stop,
             "POST",
             &Url::parse(TOKEN)?,
             None,
@@ -140,16 +143,20 @@ impl Client {
         response.json()
     }
 
-    pub fn refresh(&self, refresh_token: &str) -> Result<Drive> {
-        let token = self.token(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ])?;
-        Drive::new(&token)
+    pub fn refresh(&self, refresh_token: &str, stop: Cancellation) -> Result<Drive> {
+        let token = self.token(
+            &stop,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+            ],
+        )?;
+        Drive::new(&token, stop)
     }
 }
 
 pub struct Login {
+    stop: Cancellation,
     foreground: Option<fn() -> bool>,
     client: Client,
     listener: TcpListener,
@@ -160,6 +167,10 @@ pub struct Login {
 }
 
 impl Login {
+    pub fn with_cancel(mut self, stop: Cancellation) -> Self {
+        self.stop = stop;
+        self
+    }
     #[cfg(target_os = "android")]
     pub fn with_foreground_check(mut self, check: fn() -> bool) -> Self {
         self.foreground = Some(check);
@@ -180,6 +191,7 @@ impl Login {
         if let Some(active) = self.foreground {
             let deadline = Instant::now() + Duration::from_secs(60);
             while !active() {
+                self.stop.check()?;
                 ensure!(
                     Instant::now() < deadline,
                     "Время входа истекло. Повторите вход и вернитесь в MyOwnBible после разрешения доступа."
@@ -187,13 +199,16 @@ impl Login {
                 thread::sleep(Duration::from_millis(150));
             }
         }
-        let token = self.client.token(&[
-            ("code", &code),
-            ("code_verifier", &self.verifier),
-            ("grant_type", "authorization_code"),
-            ("redirect_uri", &self.redirect),
-        ])?;
-        let drive = Drive::new(&token)?;
+        let token = self.client.token(
+            &self.stop,
+            &[
+                ("code", &code),
+                ("code_verifier", &self.verifier),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", &self.redirect),
+            ],
+        )?;
+        let drive = Drive::new(&token, self.stop)?;
         Ok((
             drive,
             token
@@ -205,6 +220,7 @@ impl Login {
     fn wait_for_code(&self) -> Result<String> {
         let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
+            self.stop.check()?;
             let (mut stream, _) = match self.listener.accept() {
                 Ok(result) => result,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -271,6 +287,7 @@ struct Token {
 
 #[derive(Clone)]
 pub struct Drive {
+    stop: Cancellation,
     token: String,
     expires: Instant,
 }
@@ -306,7 +323,12 @@ struct Change {
 }
 
 impl Drive {
-    fn new(token: &Token) -> Result<Self> {
+    pub fn with_cancel(mut self, stop: Cancellation) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    fn new(token: &Token, stop: Cancellation) -> Result<Self> {
         ensure!(
             !token.access_token.is_empty()
                 && token
@@ -316,6 +338,7 @@ impl Drive {
             "Google вернул неверный токен"
         );
         Ok(Self {
+            stop,
             token: token.access_token.clone(),
             expires: Instant::now()
                 + Duration::from_secs(token.expires_in.saturating_sub(60).min(3600)),
@@ -337,7 +360,7 @@ impl Drive {
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
         let mut url = Url::parse(DRIVE)?.join(path)?;
         url.query_pairs_mut().extend_pairs(query.iter().copied());
-        request("GET", &url, Some(&self.token), None)?.json()
+        request(&self.stop, "GET", &url, Some(&self.token), None)?.json()
     }
 
     fn file(&self, id: &str) -> Result<Batch> {
@@ -459,6 +482,7 @@ impl Drive {
             .append_pair("fields", "id");
         let content_type = format!("multipart/related; boundary={boundary}");
         let response = request(
+            &self.stop,
             "POST",
             &url,
             Some(&self.token),
@@ -537,11 +561,13 @@ impl Response {
 
 #[cfg(not(target_os = "android"))]
 fn request(
+    stop: &Cancellation,
     method: &str,
     url: &Url,
     token: Option<&str>,
     body: Option<(&str, &[u8])>,
 ) -> Result<Response> {
+    stop.check()?;
     // curl is provided by the supported macOS and Windows installations.
     // On Linux it is a runtime dependency. Disable user curlrc and pass the
     // authorization header through stdin, never as a process argument.
@@ -615,15 +641,38 @@ fn request(
         }
         Ok(())
     })();
-    let output = child.wait_with_output()?;
+    // Drain stdout concurrently so a large response cannot fill the pipe.
+    let mut pipe = child.stdout.take().context("curl stdout")?;
+    let (status, mut body) = thread::scope(|scope| -> Result<_> {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let status = loop {
+            if stop.cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Синхронизация прервана");
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(40));
+        };
+        Ok((
+            status,
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("curl stdout"))??,
+        ))
+    })?;
     drop(data);
     config_result?;
     ensure!(
-        output.status.success(),
+        status.success(),
         "Нет связи с Google Drive (curl {})",
-        output.status
+        status
     );
-    let mut body = output.stdout;
     let end = body.len().checked_sub(3).context("Нет ответа от Google")?;
     let status = std::str::from_utf8(&body[end..])?.parse()?;
     body.truncate(end);
@@ -658,14 +707,18 @@ fn retry_dns<T>(mut send: impl FnMut() -> Result<T>, sleep: impl Fn(Duration)) -
 
 #[cfg(target_os = "android")]
 fn request(
+    stop: &Cancellation,
     method: &str,
     url: &Url,
     token: Option<&str>,
     body: Option<(&str, &[u8])>,
 ) -> Result<Response> {
-    const MAX_RESPONSE_SIZE: u64 = 128 * 1024 * 1024;
-
-    let client = reqwest::blocking::Client::builder()
+    stop.check()?;
+    const MAX_RESPONSE_SIZE: usize = 128 * 1024 * 1024;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .https_only(true)
@@ -682,32 +735,97 @@ fn request(
             .body(bytes.to_vec());
     }
 
-    let response = retry_dns(
+    // Dropping the in-flight future closes the connection, including during
+    // body reads. Do not leave a blocking upload running after cancellation.
+    let result = retry_dns(
         || {
-            request
-                .try_clone()
-                .context("Не удалось подготовить запрос Google Drive")?
-                .send()
-                .context("Нет связи с Google Drive")
+            runtime.block_on(async {
+                stop.check()?;
+                let request = request
+                    .try_clone()
+                    .context("Не удалось подготовить запрос Google Drive")?;
+                let mut work = std::pin::pin!(async {
+                    let mut response = request.send().await.context("Нет связи с Google Drive")?;
+                    let status = response.status().as_u16();
+                    let mut body = Vec::new();
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .context("Не удалось прочитать ответ Google Drive")?
+                    {
+                        ensure!(
+                            body.len() + chunk.len() <= MAX_RESPONSE_SIZE,
+                            "Ответ Google Drive слишком большой"
+                        );
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(Response { status, body })
+                });
+                loop {
+                    stop.check()?;
+                    if let Ok(result) =
+                        tokio::time::timeout(Duration::from_millis(50), work.as_mut()).await
+                    {
+                        return result;
+                    }
+                }
+            })
         },
-        thread::sleep,
-    )?;
-    let status = response.status().as_u16();
-    let mut body = Vec::new();
-    response
-        .take(MAX_RESPONSE_SIZE + 1)
-        .read_to_end(&mut body)
-        .context("Не удалось прочитать ответ Google Drive")?;
-    ensure!(
-        body.len() as u64 <= MAX_RESPONSE_SIZE,
-        "Ответ Google Drive слишком большой"
+        |delay| {
+            let deadline = Instant::now() + delay;
+            while !stop.cancelled() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+        },
     );
-    Ok(Response { status, body })
+    runtime.shutdown_background();
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_interrupts_login_without_waiting_for_timeout() {
+        let client = Client {
+            client_id: "test".into(),
+            client_secret: String::new(),
+        };
+        let stop = Cancellation::default();
+        let login = client.start_login().unwrap().with_cancel(stop.clone());
+        let waiting = thread::spawn(move || login.wait_for_code());
+        thread::sleep(Duration::from_millis(30));
+        stop.cancel();
+        assert_eq!(
+            waiting.join().unwrap().unwrap_err().to_string(),
+            "Синхронизация прервана"
+        );
+        assert!(!Cancellation::default().cancelled());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn cancellation_stops_a_stalled_local_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        let stop = Cancellation::default();
+        let worker = stop.clone();
+        let waiting = thread::spawn(move || request(&worker, "GET", &url, None, None));
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let _socket = loop {
+            if let Ok((socket, _)) = listener.accept() {
+                break socket;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        };
+        stop.cancel();
+        let err = waiting.join().unwrap().err().unwrap();
+        assert_eq!(err.to_string(), "Синхронизация прервана");
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
 
     #[test]
     fn dns_failure_is_retried_before_sending() {

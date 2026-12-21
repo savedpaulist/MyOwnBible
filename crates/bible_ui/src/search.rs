@@ -16,7 +16,7 @@ use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, IconName, TitleBar};
+use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -132,8 +132,7 @@ struct SearchSourcesWindow {
 impl Render for SearchSourcesWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = app_services_arc(cx)
-            .settings
-            .read()
+            .settings()
             .interface_scale
             .clamp(0.8, 1.6);
         window.set_rem_size(px(16.0 * scale));
@@ -141,57 +140,20 @@ impl Render for SearchSourcesWindow {
             .panel
             .update(cx, |panel, cx| panel.render_source_picker(cx));
         let mobile = crate::mobile::is_mobile_layout();
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .children(mobile.then(|| div().h(px(32.)).flex_shrink_0().bg(cx.theme().background)))
-            .children((!mobile).then(|| {
-                TitleBar::new().child(
-                    h_flex()
-                        .h_full()
-                        .px_3()
-                        .items_center()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(crate::i18n::tr(cx, "Источники и книги поиска")),
-                )
-            }))
-            .children(mobile.then(|| {
-                h_flex()
-                    .h(px(crate::design::TOOLBAR_HEIGHT))
-                    .w_full()
-                    .flex_shrink_0()
-                    .items_center()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(crate::i18n::tr(cx, "Источники и книги поиска")),
-                    )
-                    .child(
-                        Button::new("close-mobile-search-sources")
-                            .ghost()
-                            .small()
-                            .w(px(crate::design::TOUCH_TARGET))
-                            .h(px(crate::design::TOUCH_TARGET))
-                            .icon(gpui_kit::assets::IconName::X)
-                            .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
-                            .on_click(|_, window, _| window.remove_window()),
-                    )
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .when(mobile, |content| content.p_2())
-                    .when(!mobile, |content| content.p_3())
-                    .child(picker)
-                    .overflow_y_scrollbar(),
-            )
+        crate::panel_window::frame(
+            "Источники и книги поиска",
+            "close-mobile-search-sources",
+            cx,
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .when(mobile, |content| content.p_2())
+                .when(!mobile, |content| content.p_3())
+                .child(picker)
+                .overflow_y_scrollbar(),
+        )
     }
 }
 
@@ -205,30 +167,12 @@ fn open_sources_window(panel: Entity<SearchPanel>, cx: &mut App) {
         return;
     }
     cx.defer(move |cx| {
-        let mobile = crate::mobile::is_mobile_layout();
-        let mut window_size = if mobile {
-            size(px(412.0), px(820.0))
-        } else {
-            size(px(620.0), px(720.0))
-        };
-        if let Some(display) = cx.primary_display() {
-            let available = display.bounds().size;
-            window_size.width = window_size.width.min(available.width * 0.96);
-            window_size.height = window_size.height.min(available.height * 0.96);
-        }
-        let bounds = Bounds::centered(None, window_size, cx);
-        let options = if mobile {
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            }
-        } else {
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(420.0), px(420.0))),
-                ..TitleBar::window_options()
-            }
-        };
+        let options = crate::panel_window::options(
+            cx,
+            size(px(620.), px(720.)),
+            size(px(420.), px(420.)),
+            0.96,
+        );
         if let Err(error) = gpui_kit::open_window(options, cx, |_, cx| {
             cx.new(|_| SearchSourcesWindow { panel })
         }) {
@@ -268,7 +212,6 @@ impl SearchPanel {
                 this.corpus = Corpus::All;
                 if event.bible_only {
                     this.excluded_sources = app_services_arc(cx)
-                        .registry
                         .modules()
                         .into_iter()
                         .filter(|module| module.kind != ModuleKind::BibleTranslation)
@@ -342,72 +285,10 @@ impl SearchPanel {
                             corpus,
                             |id| !excluded.contains(id),
                         )?;
-                        if !excluded_books.is_empty() {
-                            for group in &mut results.verse_groups {
-                                group.hits.retain(|hit| !excluded_books.contains(&hit.book));
-                            }
-                            for group in &mut results.commentary_groups {
-                                group.hits.retain(|hit| !excluded_books.contains(&hit.book));
-                            }
-                            results.verse_groups.retain(|group| !group.hits.is_empty());
-                            results
-                                .commentary_groups
-                                .retain(|group| !group.hits.is_empty());
-                            results.hits = results
-                                .verse_groups
-                                .iter()
-                                .flat_map(|group| group.hits.iter().cloned())
-                                .collect();
-                            results.hit_count = results.hits.len()
-                                + results
-                                    .dictionary_groups
-                                    .iter()
-                                    .map(|group| group.hits.len())
-                                    .sum::<usize>()
-                                + results
-                                    .commentary_groups
-                                    .iter()
-                                    .map(|group| group.hits.len())
-                                    .sum::<usize>();
-                        }
-                        if respect_diacritics && results.fuzzy_corrections.is_empty() {
-                            let needle = raw_input.trim().to_lowercase();
-                            let contains = |text: &str| text.to_lowercase().contains(&needle);
-                            for group in &mut results.verse_groups {
-                                group.hits.retain(|hit| contains(&hit.text));
-                            }
-                            for group in &mut results.dictionary_groups {
-                                group
-                                    .hits
-                                    .retain(|hit| contains(&hit.snippet) || contains(&hit.topic));
-                            }
-                            for group in &mut results.commentary_groups {
-                                group.hits.retain(|hit| contains(&hit.snippet));
-                            }
-                            results.verse_groups.retain(|group| !group.hits.is_empty());
-                            results
-                                .dictionary_groups
-                                .retain(|group| !group.hits.is_empty());
-                            results
-                                .commentary_groups
-                                .retain(|group| !group.hits.is_empty());
-                            results.hits = results
-                                .verse_groups
-                                .iter()
-                                .flat_map(|group| group.hits.iter().cloned())
-                                .collect();
-                            results.hit_count = results.hits.len()
-                                + results
-                                    .dictionary_groups
-                                    .iter()
-                                    .map(|group| group.hits.len())
-                                    .sum::<usize>()
-                                + results
-                                    .commentary_groups
-                                    .iter()
-                                    .map(|group| group.hits.len())
-                                    .sum::<usize>();
-                        }
+                        results.filter_hits(
+                            &excluded_books,
+                            respect_diacritics.then_some(raw_input.as_str()),
+                        );
                         Ok::<_, anyhow::Error>(results)
                     })
                     .await;
@@ -441,7 +322,7 @@ impl SearchPanel {
                     break;
                 }
                 first_result = false;
-                services.index_building.wait_for_completion(&waiting).await;
+                services.indexing().wait_for_completion(&waiting).await;
             }
         }));
     }
@@ -507,14 +388,7 @@ impl SearchPanel {
             .cursor_pointer()
             .when(category, |style| style.bg(cx.theme().secondary))
             .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .xsmall(),
-            )
+            .child(expander_icon(open))
             .child(
                 div()
                     .flex_1()
@@ -537,9 +411,66 @@ impl SearchPanel {
             }))
     }
 
+    fn source_tile(
+        category: &'static str,
+        open: bool,
+        mobile: bool,
+        cx: &mut Context<Self>,
+        checkbox: impl IntoElement,
+    ) -> Div {
+        v_flex()
+            .when(mobile, |tile| tile.w_full().min_w_0())
+            .when(!mobile, |tile| {
+                tile.w(px(270.)).min_w(px(230.)).max_w(px(340.))
+            })
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .bg(cx.theme().sidebar)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .when(mobile, |header| header.p_2())
+                    .when(!mobile, |header| header.p_3())
+                    .child(
+                        h_flex()
+                            .id(ElementId::Name(format!("source-tile-{category}").into()))
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(cx.theme().accent))
+                            .child(
+                                Icon::new(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall(),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::ui_scale::panel_font_size(cx, 15.0)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(crate::i18n::tr(cx, category)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.source_categories.insert(category) {
+                                    this.source_categories.remove(category);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(checkbox),
+            )
+    }
     fn render_source_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let mobile = crate::mobile::is_mobile_layout();
-        let modules = app_services_arc(cx).registry.modules();
+        let modules = app_services_arc(cx).modules();
         let all: BTreeSet<_> = modules
             .iter()
             .filter(|meta| source_category(meta.kind).is_some())
@@ -590,7 +521,7 @@ impl SearchPanel {
                 .gap(if mobile { px(8.) } else { px(12.) });
         for category in ["Библия", "Комментарии", "Словари"] {
             let open = self.source_categories.contains(category);
-            let category_ids: BTreeSet<_> = modules
+            let category_ids: Vec<_> = modules
                 .iter()
                 .filter(|meta| source_category(meta.kind) == Some(category))
                 .map(|meta| meta.id.clone())
@@ -598,82 +529,26 @@ impl SearchPanel {
             let category_all = category_ids
                 .iter()
                 .all(|id| !self.excluded_sources.contains(id));
-            let mut tile = v_flex()
-                .when(mobile, |tile| tile.w_full().min_w_0())
-                .when(!mobile, |tile| {
-                    tile.w(px(270.)).min_w(px(230.)).max_w(px(340.))
-                })
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .when(mobile, |header| header.p_2())
-                        .when(!mobile, |header| header.p_3())
-                        .child(
-                            h_flex()
-                                .id(ElementId::Name(format!("source-tile-{category}").into()))
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(cx.theme().accent))
-                                .child(
-                                    Icon::new(if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .xsmall(),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(crate::ui_scale::panel_font_size(cx, 15.0)))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(crate::i18n::tr(cx, category)),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.source_categories.insert(category) {
-                                        this.source_categories.remove(category);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Checkbox::new(SharedString::from(format!(
-                                "search-source-all-{category}"
-                            )))
-                            .label(crate::i18n::tr(cx, "Все"))
-                            .checked(category_all)
-                            .on_click(cx.listener(
-                                move |this, checked, window, cx| {
-                                    for id in &category_ids {
-                                        if *checked {
-                                            this.excluded_sources.remove(id);
-                                        } else {
-                                            this.excluded_sources.insert(id.clone());
-                                        }
-                                    }
-                                    this.run_search(window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                );
+            let mut tile = Self::source_tile(
+                category,
+                open,
+                mobile,
+                cx,
+                Checkbox::new(SharedString::from(format!("search-source-all-{category}")))
+                    .label(crate::i18n::tr(cx, "Все"))
+                    .checked(category_all)
+                    .on_click(cx.listener(move |this, checked, window, cx| {
+                        shell::search::select_group(
+                            &mut this.excluded_sources,
+                            &category_ids,
+                            *checked,
+                        );
+                        this.run_search(window, cx);
+                        cx.notify();
+                    })),
+            );
             if open {
-                let mut list = v_flex()
-                    .w_full()
-                    .max_h(px(260.))
-                    .p_2()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(cx.theme().border);
+                let mut list = filter_list(cx);
                 for meta in modules
                     .iter()
                     .filter(|meta| source_category(meta.kind) == Some(category))
@@ -688,11 +563,11 @@ impl SearchPanel {
                             .label(label)
                             .checked(!self.excluded_sources.contains(&id))
                             .on_click(cx.listener(move |this, checked, window, cx| {
-                                if *checked {
-                                    this.excluded_sources.remove(&id);
-                                } else {
-                                    this.excluded_sources.insert(id.clone());
-                                }
+                                shell::search::select_group(
+                                    &mut this.excluded_sources,
+                                    std::slice::from_ref(&id),
+                                    *checked,
+                                );
                                 this.run_search(window, cx);
                                 cx.notify();
                             })),
@@ -711,7 +586,7 @@ impl SearchPanel {
         );
         let books = app_services_arc(cx)
             .default_translation()
-            .map(|module| app_services_arc(cx).registry.lock().books_of(&module))
+            .map(|module| app_services_arc(cx).books_of(&module))
             .unwrap_or_default();
         let mut book_tiles =
             h_flex()
@@ -736,78 +611,22 @@ impl SearchPanel {
                 .iter()
                 .map(|book| BookNumber(book.book_number))
                 .collect::<Vec<_>>();
-            let mut tile = v_flex()
-                .when(mobile, |tile| tile.w_full().min_w_0())
-                .when(!mobile, |tile| {
-                    tile.w(px(270.)).min_w(px(230.)).max_w(px(340.))
-                })
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .when(mobile, |header| header.p_2())
-                        .when(!mobile, |header| header.p_3())
-                        .child(
-                            h_flex()
-                                .id(ElementId::Name(format!("book-tile-{group}").into()))
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(cx.theme().accent))
-                                .child(
-                                    Icon::new(if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .xsmall(),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(crate::ui_scale::panel_font_size(cx, 15.0)))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(crate::i18n::tr(cx, group)),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.source_categories.insert(group) {
-                                        this.source_categories.remove(group);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Checkbox::new(SharedString::from(format!("search-book-all-{group}")))
-                                .label(crate::i18n::tr(cx, "Все"))
-                                .checked(all_selected)
-                                .on_click(cx.listener(move |this, checked, window, cx| {
-                                    for book in &all_books {
-                                        if *checked {
-                                            this.excluded_books.remove(book);
-                                        } else {
-                                            this.excluded_books.insert(*book);
-                                        }
-                                    }
-                                    this.run_search(window, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                );
+            let mut tile = Self::source_tile(
+                group,
+                open,
+                mobile,
+                cx,
+                Checkbox::new(SharedString::from(format!("search-book-all-{group}")))
+                    .label(crate::i18n::tr(cx, "Все"))
+                    .checked(all_selected)
+                    .on_click(cx.listener(move |this, checked, window, cx| {
+                        shell::search::select_group(&mut this.excluded_books, &all_books, *checked);
+                        this.run_search(window, cx);
+                        cx.notify();
+                    })),
+            );
             if open {
-                let mut list = v_flex()
-                    .w_full()
-                    .max_h(px(260.))
-                    .p_2()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(cx.theme().border);
+                let mut list = filter_list(cx);
                 for book in group_books {
                     let number = BookNumber(book.book_number);
                     list = list.child(
@@ -819,11 +638,11 @@ impl SearchPanel {
                         .checked(!self.excluded_books.contains(&number))
                         .on_click(cx.listener(
                             move |this, checked, window, cx| {
-                                if *checked {
-                                    this.excluded_books.remove(&number);
-                                } else {
-                                    this.excluded_books.insert(number);
-                                }
+                                shell::search::select_group(
+                                    &mut this.excluded_books,
+                                    &[number],
+                                    *checked,
+                                );
                                 this.run_search(window, cx);
                                 cx.notify();
                             },
@@ -883,12 +702,12 @@ impl SearchPanel {
             }
             ResultRow::Hit(ResultKind::Bible, group, hit) => {
                 let hit = &results.verse_groups[group].hits[hit];
-                let action = ResultAction::Verse(OpenBook {
-                    module: hit.module.clone(),
-                    book: hit.book,
-                    chapter: Some(hit.chapter),
-                    verse: Some(hit.verse),
-                });
+                let action = ResultAction::Verse(OpenBook::at(
+                    hit.module.clone(),
+                    hit.book,
+                    hit.chapter,
+                    hit.verse,
+                ));
                 (
                     hit.label.clone(),
                     crate::verse_formatting::format_text(&hit.text),
@@ -1343,4 +1162,23 @@ mod tests {
         assert_eq!(SearchMode::Similar.query("благо мир"), "благо* OR мир*");
         assert_eq!(SearchMode::Partial.query("\"благо\""), "благо*");
     }
+}
+
+fn filter_list(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .max_h(px(260.))
+        .p_2()
+        .gap_1()
+        .border_t_1()
+        .border_color(cx.theme().border)
+}
+
+fn expander_icon(open: bool) -> impl IntoElement {
+    Icon::new(if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    })
+    .xsmall()
 }

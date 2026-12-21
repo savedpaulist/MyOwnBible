@@ -80,32 +80,33 @@ impl Reasoning {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn graph(pairs: &[(&str, &str)]) -> ChainGraph {
+    let nodes = ["a", "b", "c", "d", "e"]
+        .into_iter()
+        .map(|id| ChainNode {
+            id: id.into(),
+            chain_id: "g".into(),
+            refs: vec![],
+            assertion: id.into(),
+            sort_key: 0,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .collect();
+    let edges = pairs
+        .iter()
+        .map(|&(a, b)| ChainEdge {
+            chain_id: "g".into(),
+            source_node_id: a.into(),
+            target_node_id: b.into(),
+        })
+        .collect();
+    ChainGraph::build("g".into(), nodes, edges).unwrap()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn graph(pairs: &[(&str, &str)]) -> ChainGraph {
-        let nodes = ["a", "b", "c", "d", "e"]
-            .into_iter()
-            .map(|id| ChainNode {
-                id: id.into(),
-                chain_id: "g".into(),
-                refs: vec![],
-                assertion: id.into(),
-                sort_key: 0,
-                created_at: 0,
-                updated_at: 0,
-            })
-            .collect();
-        let edges = pairs
-            .iter()
-            .map(|&(a, b)| ChainEdge {
-                chain_id: "g".into(),
-                source_node_id: a.into(),
-                target_node_id: b.into(),
-            })
-            .collect();
-        ChainGraph::build("g".into(), nodes, edges).unwrap()
-    }
     #[test]
     fn parallel_plus_part_then_conclusion() {
         let raw = graph(&[("a", "d"), ("b", "d"), ("c", "d"), ("d", "e")]);

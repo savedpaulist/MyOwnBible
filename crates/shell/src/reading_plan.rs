@@ -199,3 +199,59 @@ mod tests {
         );
     }
 }
+
+pub fn parse_date(value: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()
+}
+
+pub fn add_section(draft: &mut ReadingPlan, name: String) {
+    draft.sections.push(ReadingPlanSection {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        books: Vec::new(),
+    });
+}
+pub fn remove_last_section(draft: &mut ReadingPlan) -> bool {
+    if draft.sections.len() <= 1 {
+        return false;
+    }
+    let removed = draft.sections.pop().unwrap();
+    draft
+        .sections
+        .last_mut()
+        .unwrap()
+        .books
+        .extend(removed.books);
+    true
+}
+pub fn move_book(draft: &mut ReadingPlan, book: i64, target: usize) {
+    if target >= draft.sections.len() {
+        return;
+    }
+    for section in &mut draft.sections {
+        section.books.retain(|candidate| *candidate != book);
+    }
+    draft.sections[target].books.push(book);
+}
+
+#[test]
+fn moving_books_and_removing_sections_preserves_the_plan() {
+    let mut plan = ReadingPlan::professor_horner("2026-01-01");
+    let original = plan.sections.clone();
+    let book = original[0].books[0];
+    move_book(&mut plan, book, usize::MAX);
+    assert_eq!(plan.sections, original);
+    add_section(&mut plan, "test".into());
+    move_book(&mut plan, book, original.len());
+    assert!(!plan.sections[0].books.contains(&book));
+    assert!(remove_last_section(&mut plan));
+    assert_eq!(plan.sections.last().unwrap().books.last(), Some(&book));
+    assert_eq!(
+        plan.sections
+            .iter()
+            .flat_map(|s| &s.books)
+            .filter(|b| **b == book)
+            .count(),
+        1
+    );
+}

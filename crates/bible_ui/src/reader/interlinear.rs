@@ -14,53 +14,6 @@ pub(super) struct Interlinear {
     scale: f32,
 }
 
-fn profile(module: &ModuleId, cx: &App) -> (Option<Layout>, Profile) {
-    let mut profile = app_services(cx)
-        .settings
-        .read()
-        .interlinear
-        .get(&module.0)
-        .cloned()
-        .unwrap_or_default();
-    let mut sorted = profile.order;
-    sorted.sort();
-    if sorted != [0, 1, 2] {
-        profile.order = [0, 1, 2];
-    }
-    let layout = match profile.mode {
-        Mode::Auto => app_services(cx).registry.lock().interlinear_layout(module),
-        Mode::Plain => None,
-        Mode::OriginalFirst => Some(
-            match app_services(cx).registry.lock().interlinear_layout(module) {
-                Some(Layout::TranscriptionInNote) => Layout::TranscriptionInNote,
-                _ => Layout::OriginalFirst,
-            },
-        ),
-        Mode::OriginalInNote => Some(Layout::OriginalInNote),
-    };
-    (layout, profile)
-}
-
-pub(super) fn copy_profile(module: &ModuleId, cx: &App) -> Option<(Layout, Profile)> {
-    let (layout, s) = profile(module, cx);
-    layout.map(|l| (l, s))
-}
-
-pub(super) fn copy_text(raw: &str, profile: Option<&(Layout, Profile)>) -> Option<String> {
-    let (layout, s) = profile?;
-    let words = bible_domain::interlinear::parse(raw, *layout);
-    let text = words
-        .iter()
-        .flat_map(|w| {
-            s.order.iter().filter_map(|&i| {
-                (!s.lines[i].hidden && !w.lines[i].is_empty()).then_some(w.lines[i].as_str())
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!text.is_empty()).then_some(text)
-}
-
 impl Interlinear {
     pub(super) fn load(&mut self, module: &ModuleId, cx: &App) {
         if self.module.as_ref() != Some(module) {
@@ -68,12 +21,8 @@ impl Interlinear {
             self.editing = None;
         }
         self.module = Some(module.clone());
-        (self.layout, self.profile) = profile(module, cx);
-        self.scale = app_services(cx)
-            .settings
-            .read()
-            .interface_scale
-            .clamp(0.8, 1.6);
+        (self.layout, self.profile) = shell::interlinear::profile(module, app_services(cx));
+        self.scale = app_services(cx).settings().interface_scale.clamp(0.8, 1.6);
         self.anchor = 0;
     }
 
@@ -266,15 +215,7 @@ impl Interlinear {
                         .border_color(cx.theme().accent);
                 }
                 if cursor.is_some_and(|c| c.matches(module, Some(book), chapter, verse, i as u32)) {
-                    column = column.relative().child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(px(2.))
-                            .bg(cx.theme().accent),
-                    );
+                    column = column.relative().child(super::caret::overlay(cx, rtl));
                 }
                 let empty = word
                     .lines
@@ -790,24 +731,5 @@ impl ReaderPanel {
             panel = panel.child(style);
         }
         panel.into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Layout, Profile, copy_text};
-    #[test]
-    fn copy_uses_visible_rows_in_module_order() {
-        let raw = "אָב <S>1</S> <n>{ав} <e>отец</e></n> אֵת <S>853</S> <n>{эт} <e>»</e></n>";
-        let mut profile = Profile {
-            order: [2, 0, 1],
-            ..Default::default()
-        };
-        profile.lines[1].hidden = true;
-        assert_eq!(
-            copy_text(raw, Some(&(Layout::OriginalFirst, profile))).as_deref(),
-            Some("отец אָב » אֵת")
-        );
-        assert_eq!(copy_text(raw, None), None);
     }
 }

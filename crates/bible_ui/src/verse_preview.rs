@@ -4,7 +4,7 @@ use bible_domain::content::{ContentBlock, ContentInline};
 use bible_domain::ids::{ModuleId, VerseRef};
 use bible_domain::link::LinkTarget;
 use bible_domain::ports::VerseSource as _;
-use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
+
 use gpui_kit::base::{TextView, h_flex, v_flex};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
@@ -34,12 +34,7 @@ pub(crate) fn parallel_link(
                 .text_color(cx.theme().link),
         )
         .content(move |_, window, cx| {
-            let text = app_services(cx)
-                .registry
-                .verse_range(&module, &reference)
-                .ok()
-                .map(|raw| plain_text(&raw))
-                .filter(|text| !text.is_empty());
+            let text = shell::passages::exact_text(app_services(cx), &module, &reference);
             let available = text.is_some();
             let module = module.clone();
             let popup = cx.weak_entity();
@@ -65,7 +60,9 @@ pub(crate) fn parallel_link(
                                 .is_some_and(|text| bidi::is_hebrew_paragraph(text)),
                             |el| el.text_right(),
                         )
-                        .child(text.unwrap_or_else(|| "В текущем модуле стих отсутствует.".into()))
+                        .child(text.unwrap_or_else(|| {
+                            crate::i18n::tr_static("В текущем модуле стих отсутствует.").into()
+                        }))
                         .overflow_y_scrollbar(),
                 )
                 .when(available, |el| el.cursor_pointer())
@@ -74,12 +71,12 @@ pub(crate) fn parallel_link(
                     if available {
                         crate::navigation::request_open_book(
                             cx,
-                            crate::navigation::OpenBook {
-                                module: module.clone(),
-                                book: reference.book,
-                                chapter: Some(reference.chapter),
-                                verse: Some(reference.verse),
-                            },
+                            crate::navigation::OpenBook::at(
+                                module.clone(),
+                                reference.book,
+                                reference.chapter,
+                                reference.verse,
+                            ),
                         );
                         let _ = popup.update(cx, |state, cx| state.dismiss(window, cx));
                     }
@@ -160,7 +157,7 @@ pub(crate) fn parallel_button(
                     0,
                     shell::verse_context::CrossRefGroup {
                         module: ModuleId("personal".into()),
-                        label: "Мои параллельные места".into(),
+                        label: crate::i18n::tr_static("Мои параллельные места").into(),
                         targets: personal,
                     },
                 );
@@ -174,7 +171,7 @@ pub(crate) fn parallel_button(
                         .xsmall()
                         .ghost()
                         .icon(gpui_kit::assets::IconName::Plus)
-                        .label("Добавить параллельный стих")
+                        .label(crate::i18n::tr_static("Добавить параллельный стих"))
                         .on_click(move |_, window, cx| {
                             let _ = popup.update(cx, |state, cx| state.dismiss(window, cx));
                             crate::verse_picker::open_for_personal_cross_ref(
@@ -192,7 +189,9 @@ pub(crate) fn parallel_button(
                     .max(px(120.)))
                 .max_h((window.viewport_size().height * 0.6).min(px(480.)))
                 .when(groups.is_empty(), |el| {
-                    el.child("Нет параллельных мест для этого стиха.")
+                    el.child(crate::i18n::tr_static(
+                        "Нет параллельных мест для этого стиха.",
+                    ))
                 })
                 .children(groups.iter().enumerate().map(|(index, group)| {
                     div()
@@ -222,50 +221,14 @@ fn with_preview_in(view: TextView, preferred: Option<ModuleId>) -> TextView {
 
 pub(crate) fn bible_modules(cx: &App) -> Vec<ModuleId> {
     app_services(cx)
-        .registry
-        .modules()
-        .into_iter()
-        .filter(|meta| meta.kind == ModuleKind::BibleTranslation)
+        .translations()
         .map(|meta| meta.id)
         .collect()
 }
 
-pub(crate) fn read_clean(
-    services: &shell::AppServices,
-    reference: &VerseRef,
-    preferred: Option<ModuleId>,
-) -> Option<(ModuleId, String)> {
-    candidate_modules(services, preferred)
-        .into_iter()
-        .find_map(|module| {
-            let raw = services.registry.verse_range(&module, reference).ok()?;
-            let text = plain_text(&raw);
-            (!text.is_empty()).then_some((module, text))
-        })
-}
+pub(crate) use shell::passages::read_clean;
 
-pub(crate) fn candidate_modules(
-    services: &shell::AppServices,
-    preferred: Option<ModuleId>,
-) -> Vec<ModuleId> {
-    let current = services
-        .current_location
-        .lock()
-        .as_ref()
-        .map(|loc| loc.module.clone());
-    let mut modules: Vec<_> = preferred
-        .into_iter()
-        .chain(current)
-        .chain(services.default_translation())
-        .collect();
-    modules.dedup();
-    for meta in services.registry.modules() {
-        if meta.kind == ModuleKind::BibleTranslation && !modules.contains(&meta.id) {
-            modules.push(meta.id);
-        }
-    }
-    modules
-}
+use shell::passages::candidate_modules;
 
 pub(crate) fn follow(reference: VerseRef, preferred: Option<ModuleId>, cx: &mut App) {
     let services = app_services(cx);
@@ -273,19 +236,18 @@ pub(crate) fn follow(reference: VerseRef, preferred: Option<ModuleId>, cx: &mut 
         .into_iter()
         .find(|module| {
             services
-                .registry
                 .verse_range(module, &reference)
                 .is_ok_and(|text| !text.is_empty())
         });
     if let Some(module) = module {
         crate::navigation::request_open_book(
             cx,
-            crate::navigation::OpenBook {
+            crate::navigation::OpenBook::at(
                 module,
-                book: reference.book,
-                chapter: Some(reference.chapter),
-                verse: Some(reference.verse),
-            },
+                reference.book,
+                reference.chapter,
+                reference.verse,
+            ),
         );
     }
 }
@@ -300,7 +262,12 @@ pub(crate) fn text_link(
     if crate::mobile::is_mobile_layout() {
         let preview = read_clean(app_services(cx), &reference, preferred.clone())
             .map(|(module, text)| (module.to_string(), text))
-            .unwrap_or_else(|| ("Модуль".to_string(), "Стих не найден.".to_string()));
+            .unwrap_or_else(|| {
+                (
+                    crate::i18n::tr_static("Модуль").to_string(),
+                    crate::i18n::tr_static("Стих не найден.").to_string(),
+                )
+            });
         let follow_preferred = preferred.clone();
         return gpui_kit::component::hover_card::HoverCard::new(id)
             .trigger(
@@ -347,21 +314,7 @@ pub(crate) fn text_link(
         .into_any_element()
 }
 
-pub(crate) fn plain_text(raw: &str) -> String {
-    display_text(raw, false)
-}
-
-pub(crate) fn display_text(raw: &str, critical: bool) -> String {
-    let raw = raw
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("<p/>", "\n")
-        .replace("</p>", "\n");
-    let parsed = bible_domain::verse::parse_verse_full(&raw, false, false, critical);
-    let text = crate::verse_formatting::format_text(&parsed.clean_text);
-    text.trim().to_owned()
-}
+pub(crate) use shell::verse_formatting::{display_text, plain_text};
 
 struct VersePreview {
     reference: VerseRef,
@@ -375,8 +328,7 @@ struct VersePreview {
 impl VersePreview {
     fn new(reference: VerseRef, preferred: Option<ModuleId>, cx: &mut Context<Self>) -> Self {
         let module = app_services(cx)
-            .settings
-            .read()
+            .settings()
             .verse_preview_module
             .clone()
             .map(ModuleId);
@@ -399,20 +351,17 @@ impl VersePreview {
         self.module = preferred.clone();
         let job = cx.background_executor().spawn(async move {
             if exact && let Some(module) = preferred {
-                let text = services
-                    .registry
-                    .verse_range(&module, &reference)
-                    .ok()
-                    .map(|raw| plain_text(&raw))
-                    .filter(|text| !text.is_empty());
+                let text = shell::passages::exact_text(&services, &module, &reference);
                 return (
                     Some(module),
-                    Some(text.unwrap_or_else(|| "В этом модуле стих отсутствует.".into())),
+                    Some(text.unwrap_or_else(|| {
+                        crate::i18n::tr_static("В этом модуле стих отсутствует.").into()
+                    })),
                 );
             }
             match read_clean(&services, &reference, preferred) {
                 Some((module, text)) => (Some(module), Some(text)),
-                None => (None, Some("Стих не найден.".into())),
+                None => (None, Some(crate::i18n::tr_static("Стих не найден.").into())),
             }
         });
         self.load = Some(cx.spawn(async move |this, cx| {
@@ -428,7 +377,10 @@ impl VersePreview {
 
 impl Render for VersePreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = self.text.as_deref().unwrap_or("Загрузка…");
+        let text = self
+            .text
+            .as_deref()
+            .unwrap_or(crate::i18n::tr_static("Загрузка…"));
         let reference = self.reference;
         let selected_module = self.module.clone();
         v_flex()
@@ -453,7 +405,9 @@ impl Render for VersePreview {
                         .label(
                             self.module
                                 .as_ref()
-                                .map_or("Модуль", |module| module.0.as_str())
+                                .map_or(crate::i18n::tr_static("Модуль"), |module| {
+                                    module.0.as_str()
+                                })
                                 .to_owned(),
                         )
                         .accessibility_label(crate::i18n::tr_static(

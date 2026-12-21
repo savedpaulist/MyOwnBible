@@ -103,12 +103,7 @@ impl VerseJumpPalette {
         };
         navigation::request_open_book(
             cx,
-            OpenBook {
-                module: target.module,
-                book: target.book,
-                chapter: Some(target.chapter),
-                verse: target.verse,
-            },
+            OpenBook::at(target.module, target.book, target.chapter, target.verse),
         );
         window.close_dialog(cx);
     }
@@ -218,10 +213,12 @@ impl Render for VerseJumpPalette {
                             .text_color(accent)
                             .child(label),
                     )
-                    .child(div().text_xs().text_color(muted_foreground).child(format!(
-                        "Enter — перейти · {}",
-                        target.module.to_string().to_uppercase()
-                    )));
+                    .child(div().text_xs().text_color(muted_foreground).child(
+                        crate::i18n::message(
+                            "Enter — перейти · {}",
+                            target.module.to_string().to_uppercase(),
+                        ),
+                    ));
             }
         } else if !input_empty && self.suggestions.is_empty() {
             status = status.child(div().text_xs().text_color(muted_foreground).child(

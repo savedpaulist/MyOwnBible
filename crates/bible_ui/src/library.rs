@@ -108,7 +108,7 @@ impl Panel for LibraryPanel {
 
 impl Render for LibraryPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let modules = app_services(cx).registry.modules();
+        let modules = app_services(cx).modules();
         let by_kind = |kinds: &[ModuleKind]| -> Vec<ModuleMeta> {
             modules
                 .iter()
@@ -138,7 +138,7 @@ impl Render for LibraryPanel {
         }
 
         if !any {
-            let modules_dir = app_services(cx).settings.read().modules_dir.clone();
+            let modules_dir = app_services(cx).settings().modules_dir.clone();
             list = list.child(
                 div()
                     .p_3()

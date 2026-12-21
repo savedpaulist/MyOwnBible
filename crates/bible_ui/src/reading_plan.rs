@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use bible_domain::ids::ModuleId;
-use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
+
 use chrono::{Datelike as _, NaiveDate, Weekday};
 use gpui_kit::base::{
     Calendar, CalendarEvent, CalendarItemKind, CalendarState, Date, h_flex, v_flex,
@@ -15,7 +15,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use shell::reading_plan::{ReadingPlan, ReadingPlanSection};
+use shell::reading_plan::{ReadingPlan, parse_date};
 
 use crate::navigation;
 use crate::services::app_services;
@@ -107,10 +107,7 @@ impl ReadingPlanPanel {
 
     fn module_options(cx: &App) -> Vec<(ModuleId, String)> {
         app_services(cx)
-            .registry
-            .modules()
-            .into_iter()
-            .filter(|module| module.kind == ModuleKind::BibleTranslation)
+            .translations()
             .map(|module| {
                 let label = module
                     .description
@@ -136,7 +133,10 @@ impl ReadingPlanPanel {
         } else {
             self.plan.module = Some(module.0);
             if let Err(error) = shell::reading_plan::save(&self.plan) {
-                self.error = Some(format!("Не удалось сохранить модуль: {error:#}"));
+                self.error = Some(crate::i18n::message(
+                    "Не удалось сохранить модуль: {}",
+                    format_args!("{error:#}"),
+                ));
             } else {
                 crate::sync::local_edit(cx);
             }
@@ -151,7 +151,7 @@ impl ReadingPlanPanel {
             .sections
             .iter()
             .map(|section| {
-                let name = section.name.clone();
+                let name = crate::i18n::plan_section(&section.id, &section.name, cx);
                 cx.new(|cx| InputState::new(window, cx).default_value(name))
             })
             .collect();
@@ -176,7 +176,9 @@ impl ReadingPlanPanel {
         };
         for (section, input) in draft.sections.iter_mut().zip(&self.section_name_inputs) {
             let value = input.read(cx).value().trim().to_string();
-            if !value.is_empty() {
+            if !value.is_empty()
+                && value != crate::i18n::plan_section(&section.id, &section.name, cx)
+            {
                 section.name = value;
             }
         }
@@ -198,15 +200,13 @@ impl ReadingPlanPanel {
             return;
         };
         let number = draft.sections.len() + 1;
-        draft.sections.push(ReadingPlanSection {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: format!("Секция {number}"),
-            books: Vec::new(),
-        });
-        self.section_name_inputs.push(
-            cx.new(|cx| InputState::new(window, cx).default_value(format!("Секция {number}"))),
+        let name = crate::i18n::message("Секция {}", number);
+        shell::reading_plan::add_section(draft, name.clone());
+        self.section_name_inputs
+            .push(cx.new(|cx| InputState::new(window, cx).default_value(name)));
+        self.error = Some(
+            crate::i18n::tr_static("Есть пустые секции или нераспределённые книги").to_string(),
         );
-        self.error = Some("Есть пустые секции или нераспределённые книги".to_string());
         cx.notify();
     }
 
@@ -214,16 +214,9 @@ impl ReadingPlanPanel {
         let Some(draft) = &mut self.draft else {
             return;
         };
-        if draft.sections.len() <= 1 {
+        if !shell::reading_plan::remove_last_section(draft) {
             return;
         }
-        let removed = draft.sections.pop().unwrap();
-        draft
-            .sections
-            .last_mut()
-            .unwrap()
-            .books
-            .extend(removed.books);
         self.section_name_inputs.pop();
         self.error = None;
         cx.notify();
@@ -233,12 +226,7 @@ impl ReadingPlanPanel {
         let Some(draft) = &mut self.draft else {
             return;
         };
-        for section in &mut draft.sections {
-            section.books.retain(|candidate| *candidate != book);
-        }
-        if let Some(section) = draft.sections.get_mut(target) {
-            section.books.push(book);
-        }
+        shell::reading_plan::move_book(draft, book, target);
         self.error = None;
         cx.notify();
     }
@@ -246,7 +234,8 @@ impl ReadingPlanPanel {
     fn toggle_selected_completed(&mut self, cx: &mut Context<Self>) {
         let date = self.selected_date(cx);
         let Some(module) = Self::current_module(&self.plan, cx) else {
-            self.error = Some("Выберите установленный модуль Библии".to_string());
+            self.error =
+                Some(crate::i18n::tr_static("Выберите установленный модуль Библии").to_string());
             cx.notify();
             return;
         };
@@ -273,7 +262,12 @@ impl ReadingPlanPanel {
                 self.error = None;
                 navigation::bus(cx).update(cx, |_, cx| cx.emit(navigation::ReadingPlanChanged));
             }
-            Err(error) => self.error = Some(format!("Не удалось сохранить отметку: {error:#}")),
+            Err(error) => {
+                self.error = Some(crate::i18n::message(
+                    "Не удалось сохранить отметку: {}",
+                    format_args!("{error:#}"),
+                ))
+            }
         }
         cx.notify();
     }
@@ -281,12 +275,14 @@ impl ReadingPlanPanel {
     fn open_selected(&mut self, cx: &mut Context<Self>) {
         let date = self.selected_date(cx);
         if date < parse_date(&self.plan.start_date).unwrap_or(date) {
-            self.error = Some("Выбранная дата раньше начала плана".to_string());
+            self.error =
+                Some(crate::i18n::tr_static("Выбранная дата раньше начала плана").to_string());
             cx.notify();
             return;
         }
         if Self::current_module(&self.plan, cx).is_none() {
-            self.error = Some("Выберите установленный модуль Библии".to_string());
+            self.error =
+                Some(crate::i18n::tr_static("Выберите установленный модуль Библии").to_string());
             cx.notify();
             return;
         }
@@ -298,8 +294,6 @@ impl ReadingPlanPanel {
             return HashMap::new();
         };
         app_services(cx)
-            .registry
-            .lock()
             .books_of(&module)
             .into_iter()
             .map(|book| (book.book_number, book.short_name))
@@ -315,7 +309,7 @@ impl ReadingPlanPanel {
         let selected = plan.module.clone();
         let current = selected
             .clone()
-            .unwrap_or_else(|| "Выберите модуль".to_string());
+            .unwrap_or_else(|| crate::i18n::tr_static("Выберите модуль").to_string());
         let options = Self::module_options(cx);
         let weak = cx.weak_entity();
         Button::new(if editing {
@@ -428,49 +422,32 @@ impl ReadingPlanPanel {
         let plan_start =
             parse_date(&self.plan.start_date).unwrap_or_else(shell::reading_plan::today);
         let before_start = date < plan_start;
-        let mut body = v_flex()
-            .w_full()
-            .gap_3()
-            .p_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("План профессора Хорнера"),
-                    )
-                    .child(
-                        Button::new("edit-reading-plan")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings)
-                            .tooltip("Настроить план")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.begin_edit(window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{} глав в день · начало {}",
-                        self.plan.sections.len(),
-                        format_date(plan_start)
-                    )),
-            )
-            .child(self.render_module_picker(&self.plan, false, cx))
-            .child(Self::render_calendar(
-                &self.day_calendar,
-                completed_dates,
-                "reading-plan-calendar",
-                cx,
-            ));
+        let mut body = plan_body(
+            crate::i18n::tr_static("План профессора Хорнера"),
+            Button::new("edit-reading-plan")
+                .ghost()
+                .small()
+                .icon(IconName::Settings)
+                .tooltip(crate::i18n::tr_static("Настроить план"))
+                .on_click(cx.listener(|this, _, window, cx| this.begin_edit(window, cx))),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::i18n::pair(
+                    "{} глав в день · начало {}",
+                    self.plan.sections.len(),
+                    format_date(plan_start),
+                )),
+        )
+        .child(self.render_module_picker(&self.plan, false, cx))
+        .child(Self::render_calendar(
+            &self.day_calendar,
+            completed_dates,
+            "reading-plan-calendar",
+            cx,
+        ));
         if let Some(missed) = missed
             && missed < date
         {
@@ -481,10 +458,10 @@ impl ReadingPlanPanel {
                     .p_2()
                     .bg(cx.theme().warning.opacity(0.14))
                     .text_sm()
-                    .child(format!(
+                    .child(crate::i18n::pair(
                         "Есть пропущенный день: {}. Сейчас будет выгружен выбранный день {}.",
                         format_date(missed),
-                        format_date(date)
+                        format_date(date),
                     )),
             );
         }
@@ -496,9 +473,9 @@ impl ReadingPlanPanel {
                     button.primary().icon(gpui_kit::assets::IconName::Check)
                 })
                 .label(if completed {
-                    "Прочитано — нажмите, чтобы снять отметку"
+                    crate::i18n::tr_static("Прочитано — нажмите, чтобы снять отметку")
                 } else {
-                    "Отметить выбранный день прочитанным"
+                    crate::i18n::tr_static("Отметить выбранный день прочитанным")
                 })
                 .disabled(before_start)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_selected_completed(cx))),
@@ -509,9 +486,9 @@ impl ReadingPlanPanel {
                 .large()
                 .w_full()
                 .label(if completed {
-                    "Открыть прочитанный день"
+                    crate::i18n::tr_static("Открыть прочитанный день")
                 } else {
-                    "Выгрузить план в новую вкладку"
+                    crate::i18n::tr_static("Выгрузить план в новую вкладку")
                 })
                 .disabled(before_start)
                 .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
@@ -521,7 +498,7 @@ impl ReadingPlanPanel {
                 div()
                     .text_sm()
                     .text_color(cx.theme().danger)
-                    .child("Выбранная дата раньше начала плана"),
+                    .child(crate::i18n::tr_static("Выбранная дата раньше начала плана")),
             );
         }
         if let Some(error) = &self.error {
@@ -529,7 +506,7 @@ impl ReadingPlanPanel {
                 div()
                     .text_sm()
                     .text_color(cx.theme().danger)
-                    .child(error.clone()),
+                    .child(crate::i18n::error_message(error)),
             );
         }
         div()
@@ -554,7 +531,7 @@ impl ReadingPlanPanel {
             let section_names = draft
                 .sections
                 .iter()
-                .map(|candidate| candidate.name.clone())
+                .map(|candidate| crate::i18n::plan_section(&candidate.id, &candidate.name, cx))
                 .collect::<Vec<_>>();
             let mut books = h_flex().w_full().flex_wrap().gap_1();
             for book in &section.books {
@@ -563,7 +540,7 @@ impl ReadingPlanPanel {
                 let label = crate::i18n::short_book(*book, cx)
                     .map(str::to_owned)
                     .or_else(|| labels.get(book).cloned())
-                    .unwrap_or_else(|| format!("Книга {book}"));
+                    .unwrap_or_else(|| crate::i18n::message("Книга {}", &book));
                 let weak = cx.weak_entity();
                 books = books.child(
                     Button::new(SharedString::from(format!("plan-book-{book_number}")))
@@ -573,13 +550,18 @@ impl ReadingPlanPanel {
                             for (target, name) in section_names.iter().cloned().enumerate() {
                                 let weak = weak.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(format!("Переместить в «{name}»"))
-                                        .checked(target == section_index)
-                                        .on_click(move |_, _, cx| {
+                                    PopupMenuItem::new(crate::i18n::message(
+                                        "Переместить в «{}»",
+                                        &name,
+                                    ))
+                                    .checked(target == section_index)
+                                    .on_click(
+                                        move |_, _, cx| {
                                             let _ = weak.update(cx, |panel, cx| {
                                                 panel.move_book(book_number, target, cx)
                                             });
-                                        }),
+                                        },
+                                    ),
                                 );
                             }
                             menu
@@ -611,14 +593,16 @@ impl ReadingPlanPanel {
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{chapter_total} гл.")),
+                                    .child(crate::i18n::message("{} гл.", &chapter_total)),
                             ),
                     )
                     .child(if section.books.is_empty() {
                         div()
                             .text_sm()
                             .text_color(cx.theme().danger)
-                            .child("Пустая секция — переместите сюда книги")
+                            .child(crate::i18n::tr_static(
+                                "Пустая секция — переместите сюда книги",
+                            ))
                             .into_any_element()
                     } else {
                         books.into_any_element()
@@ -627,98 +611,83 @@ impl ReadingPlanPanel {
         }
 
         let completed_dates = BTreeSet::new();
-        let mut body = v_flex()
-            .w_full()
-            .gap_3()
-            .p_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Настройка плана"),
-                    )
-                    .child(
-                        Button::new("cancel-reading-plan-edit")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::X)
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Модуль Библии"),
-            )
-            .child(self.render_module_picker(&draft, true, cx))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Обязательная дата начала"),
-            )
-            .child(Self::render_calendar(
-                &self.start_calendar,
-                completed_dates,
-                "reading-plan-start-calendar",
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Глав в день"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Одна глава из каждой секции"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("plan-remove-section")
-                                    .small()
-                                    .icon(gpui_kit::assets::IconName::Minus)
-                                    .disabled(draft.sections.len() <= 1)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.remove_last_section(cx)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(42.))
-                                    .text_center()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(draft.sections.len().to_string()),
-                            )
-                            .child(
-                                Button::new("plan-add-section")
-                                    .small()
-                                    .icon(gpui_kit::assets::IconName::Plus)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_section(window, cx)
-                                    })),
-                            ),
-                    ),
-            )
-            .child(sections);
+        let mut body = plan_body(
+            crate::i18n::tr_static("Настройка плана"),
+            Button::new("cancel-reading-plan-edit")
+                .ghost()
+                .small()
+                .icon(gpui_kit::assets::IconName::X)
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(crate::i18n::tr_static("Модуль Библии")),
+        )
+        .child(self.render_module_picker(&draft, true, cx))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(crate::i18n::tr_static("Обязательная дата начала")),
+        )
+        .child(Self::render_calendar(
+            &self.start_calendar,
+            completed_dates,
+            "reading-plan-start-calendar",
+            cx,
+        ))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(crate::i18n::tr_static("Глав в день")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(crate::i18n::tr_static("Одна глава из каждой секции")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("plan-remove-section")
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Minus)
+                                .disabled(draft.sections.len() <= 1)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.remove_last_section(cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(42.))
+                                .text_center()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(draft.sections.len().to_string()),
+                        )
+                        .child(
+                            Button::new("plan-add-section")
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Plus)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.add_section(window, cx)),
+                                ),
+                        ),
+                ),
+        )
+        .child(sections);
         if let Some(error) = &self.error {
             body = body.child(
                 div()
@@ -728,7 +697,7 @@ impl ReadingPlanPanel {
                     .bg(cx.theme().danger.opacity(0.12))
                     .text_sm()
                     .text_color(cx.theme().danger)
-                    .child(error.clone()),
+                    .child(crate::i18n::error_message(error)),
             );
         }
         body = body.child(
@@ -736,7 +705,7 @@ impl ReadingPlanPanel {
                 .primary()
                 .large()
                 .w_full()
-                .label("Сохранить план")
+                .label(crate::i18n::tr_static("Сохранить план"))
                 .on_click(cx.listener(|this, _, _, cx| this.save_edit(cx))),
         );
         div()
@@ -748,10 +717,6 @@ impl ReadingPlanPanel {
     }
 }
 
-fn parse_date(value: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()
-}
-
 fn format_date(date: NaiveDate) -> String {
     format!("{:02}.{:02}.{}", date.day(), date.month(), date.year())
 }
@@ -759,25 +724,33 @@ fn format_date(date: NaiveDate) -> String {
 fn calendar_label(kind: CalendarItemKind, value: i32) -> SharedString {
     match kind {
         CalendarItemKind::Previous | CalendarItemKind::Next => "".into(),
-        CalendarItemKind::Weekday => ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
-            .get(value as usize)
-            .copied()
-            .unwrap_or("")
-            .into(),
+        CalendarItemKind::Weekday => [
+            crate::i18n::tr_static("Вс"),
+            crate::i18n::tr_static("Пн"),
+            crate::i18n::tr_static("Вт"),
+            crate::i18n::tr_static("Ср"),
+            crate::i18n::tr_static("Чт"),
+            crate::i18n::tr_static("Пт"),
+            crate::i18n::tr_static("Сб"),
+        ]
+        .get(value as usize)
+        .copied()
+        .unwrap_or("")
+        .into(),
         CalendarItemKind::MonthToggle | CalendarItemKind::Month => [
             "",
-            "Январь",
-            "Февраль",
-            "Март",
-            "Апрель",
-            "Май",
-            "Июнь",
-            "Июль",
-            "Август",
-            "Сентябрь",
-            "Октябрь",
-            "Ноябрь",
-            "Декабрь",
+            crate::i18n::tr_static("Январь"),
+            crate::i18n::tr_static("Февраль"),
+            crate::i18n::tr_static("Март"),
+            crate::i18n::tr_static("Апрель"),
+            crate::i18n::tr_static("Май"),
+            crate::i18n::tr_static("Июнь"),
+            crate::i18n::tr_static("Июль"),
+            crate::i18n::tr_static("Август"),
+            crate::i18n::tr_static("Сентябрь"),
+            crate::i18n::tr_static("Октябрь"),
+            crate::i18n::tr_static("Ноябрь"),
+            crate::i18n::tr_static("Декабрь"),
         ]
         .get(value as usize)
         .copied()
@@ -795,4 +768,20 @@ impl Render for ReadingPlanPanel {
             self.render_main(cx)
         }
     }
+}
+
+fn plan_body(title: &'static str, action: Button) -> Div {
+    v_flex().w_full().gap_3().p_3().child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(action),
+    )
 }

@@ -57,7 +57,7 @@ impl SelectItem for DictOption {
     fn title(&self) -> SharedString {
         match &self.id {
             Some(id) => id.to_string().into(),
-            None => "Авто".into(),
+            None => crate::i18n::tr_static("Авто").into(),
         }
     }
 
@@ -66,18 +66,7 @@ impl SelectItem for DictOption {
     }
 
     fn matches(&self, query: &str) -> bool {
-        let query = bible_domain::normalize::normalize(query);
-        if query.is_empty() {
-            return true;
-        }
-        let text = format!(
-            "{} {}",
-            self.id
-                .as_ref()
-                .map_or_else(|| "Авто".to_string(), ToString::to_string),
-            self.description.as_deref().unwrap_or_default(),
-        );
-        fuzzy_search::matches(&query, &bible_domain::normalize::normalize(&text))
+        shell::search::matches_option(query, &self.title(), self.description.as_deref())
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -138,17 +127,17 @@ impl ContextPanel {
         // Пикер Strong's-словаря: «Авто» + все Strong's-словари каталога;
         // выбранный — из настроек (preferred_strongs_dictionary).
         let preferred = app_services(cx)
-            .settings
-            .read()
+            .settings()
             .preferred_strongs_dictionary
             .clone();
         let mut dict_options = vec![DictOption {
             id: None,
-            description: Some("первый словарь, где есть статья".to_string()),
+            description: Some(
+                crate::i18n::tr_static("первый словарь, где есть статья").to_string(),
+            ),
         }];
         dict_options.extend(
             app_services(cx)
-                .registry
                 .modules()
                 .into_iter()
                 .filter(|m| m.kind == ModuleKind::StrongsDictionary)
@@ -273,7 +262,7 @@ impl ContextPanel {
 
         // Открылись при уже открытой книге — показываем контекст текущего
         // места чтения сразу.
-        let location = app_services(cx).current_location.lock().clone();
+        let location = app_services(cx).location();
         let context = location
             .as_ref()
             .map(|location| shell::verse_context(app_services(cx), location));
@@ -561,7 +550,7 @@ impl ContextPanel {
             let source_label = description
                 .strongs_dict
                 .as_ref()
-                .and_then(|id| app_services(cx).registry.module(id))
+                .and_then(|id| app_services(cx).module(id))
                 .map(|meta| meta.description.unwrap_or_else(|| meta.id.to_string()));
             sections = sections.child(divider()).child(
                 v_flex()
@@ -639,7 +628,7 @@ impl ContextPanel {
                 Button::new("word-search-strong")
                     .ghost()
                     .xsmall()
-                    .label(format!("Искать {strong}"))
+                    .label(crate::i18n::message("Искать {}", &strong))
                     .when(!crate::mobile::is_mobile_layout(), |item| {
                         item.tooltip(crate::i18n::tr(cx, "Найти номер Strong's в переводах"))
                     })
@@ -657,7 +646,7 @@ impl ContextPanel {
                 .when(!crate::mobile::is_mobile_layout(), |item| {
                     item.tooltip(crate::i18n::tr(
                         cx,
-                        "Количество употреблений по книгам текущего модуля",
+                        crate::i18n::tr_static("Количество употреблений по книгам текущего модуля"),
                     ))
                 })
                 .on_click(move |_, _, cx| {
@@ -705,7 +694,6 @@ impl ContextPanel {
             return Self::empty_hint("Другие переводы не найдены.", cx);
         }
         let weak = cx.entity().downgrade();
-        let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
         let border = cx.theme().border;
         let mut list = v_flex().w_full().min_w_0();
@@ -719,43 +707,13 @@ impl ContextPanel {
             let trigger = {
                 let weak = weak.clone();
                 let module_key = module_key.clone();
-                h_flex()
-                    .id(ElementId::Name(
-                        format!("translation-trigger-{module_key}").into(),
-                    ))
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .border_b_1()
-                    .border_color(border)
-                    .hover(|style| style.bg(cx.theme().list_hover))
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .xsmall()
-                            .flex_none()
-                            .text_color(muted)
-                            .rotate(percentage(if open { 0.5 } else { 0. })),
-                    )
+                section_trigger(format!("translation-trigger-{module_key}"), open, cx)
                     .child(
                         div().flex_1().min_w_0().overflow_hidden().child(
                             HoverCard::new(ElementId::Name(
                                 format!("translation-info-{module_key}").into(),
                             ))
-                            .trigger(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(foreground)
-                                    .truncate()
-                                    .child(label.clone()),
-                            )
+                            .trigger(section_label(label.clone(), cx))
                             .content({
                                 let detail = format!("{label}\n{module_key}");
                                 move |_, _, cx| {
@@ -805,16 +763,16 @@ impl ContextPanel {
                             .xsmall()
                             .label(crate::i18n::tr(cx, "Открыть перевод"))
                             .on_click(move |_, _, cx| {
-                                let location = app_services(cx).current_location.lock().clone();
+                                let location = app_services(cx).location();
                                 if let Some(location) = location {
                                     navigation::request_open_book(
                                         cx,
-                                        navigation::OpenBook {
-                                            module: module.clone(),
-                                            book: location.book,
-                                            chapter: Some(location.chapter),
-                                            verse: Some(location.verse),
-                                        },
+                                        navigation::OpenBook::at(
+                                            module.clone(),
+                                            location.book,
+                                            location.chapter,
+                                            location.verse,
+                                        ),
                                     );
                                 }
                             }),
@@ -822,12 +780,7 @@ impl ContextPanel {
                     )
             };
 
-            list = list.child(
-                Collapsible::new()
-                    .open(open)
-                    .child(trigger)
-                    .content(content),
-            );
+            list = list.child(collapsible(open, trigger, content));
         }
         list.into_any_element()
     }
@@ -842,8 +795,6 @@ impl ContextPanel {
             return Self::no_verse_hint(cx);
         };
         let weak = cx.entity().downgrade();
-        let muted = cx.theme().muted_foreground;
-        let foreground = cx.theme().foreground;
         let border = cx.theme().border;
         let open_editor = weak.clone();
         let mut list = v_flex().w_full().min_w_0().child(
@@ -881,50 +832,13 @@ impl ContextPanel {
             let trigger = {
                 let weak = weak.clone();
                 let key = key.clone();
-                h_flex()
-                    .id(ElementId::Name(format!("commentary-trigger-{key}").into()))
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .border_b_1()
-                    .border_color(border)
-                    .hover(|style| style.bg(cx.theme().list_hover))
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .xsmall()
-                            .flex_none()
-                            .text_color(muted)
-                            .rotate(percentage(if open { 0.5 } else { 0. })),
-                    )
+                section_trigger(format!("commentary-trigger-{key}"), open, cx)
                     .child(div().flex_1().min_w_0().overflow_hidden().child(
                         if crate::mobile::is_mobile_layout() {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(foreground)
-                                .truncate()
-                                .child(label.clone())
-                                .into_any_element()
+                            section_label(label.clone(), cx).into_any_element()
                         } else {
                             HoverCard::new(ElementId::Name(format!("commentary-info-{key}").into()))
-                                .trigger(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(foreground)
-                                        .truncate()
-                                        .child(label.clone()),
-                                )
+                                .trigger(section_label(label.clone(), cx))
                                 .content({
                                     let detail = format!("{label}\n{module_key} · {anchor}");
                                     move |_, _, cx| {
@@ -973,12 +887,7 @@ impl ContextPanel {
                 div().into_any_element()
             };
 
-            list = list.child(
-                Collapsible::new()
-                    .open(open)
-                    .child(trigger)
-                    .content(content),
-            );
+            list = list.child(collapsible(open, trigger, content));
         }
         list.into_any_element()
     }
@@ -1012,7 +921,7 @@ impl ContextPanel {
                 div()
                     .text_sm()
                     .text_color(cx.theme().danger)
-                    .child(error.clone()),
+                    .child(crate::i18n::error_message(error)),
             );
         }
         if !context.user_cross_refs.is_empty() {
@@ -1325,24 +1234,11 @@ impl ContextPanel {
             .as_ref()
             .is_some_and(|group| group.read(cx).is_zoomed());
         let zoom = zoom_group.map(|group| {
-            Button::new("mobile-context-zoom")
-                .ghost()
-                .small()
-                .w(px(crate::design::TOUCH_TARGET))
-                .h(px(crate::design::TOUCH_TARGET))
-                .icon(if zoomed {
-                    gpui_kit::assets::IconName::ZoomOut
-                } else {
-                    gpui_kit::assets::IconName::ZoomIn
-                })
-                .accessibility_label(if zoomed {
-                    crate::i18n::tr(cx, "Восстановить размер")
-                } else {
-                    crate::i18n::tr(cx, "Развернуть вкладку")
-                })
-                .on_click(move |_, window, cx| {
+            crate::panel_window::zoom_button("mobile-context-zoom", zoomed, cx).on_click(
+                move |_, window, cx| {
                     group.update(cx, |group, cx| group.toggle_zoom(window, cx));
-                })
+                },
+            )
         });
         let close = Button::new("mobile-context-close")
             .ghost()
@@ -1380,9 +1276,9 @@ impl ContextPanel {
         let border = cx.theme().border;
         let accent = cx.theme().accent;
         let summary = if self.chain_hits.len() == 1 {
-            "В 1 цепочке:".to_string()
+            crate::i18n::tr_static("В 1 цепочке:").to_string()
         } else {
-            format!("В {} цепочках:", self.chain_hits.len())
+            crate::i18n::message("В {} цепочках:", self.chain_hits.len())
         };
         let chips = self.chain_hits.iter().map(|hit| {
             let id = hit.id.clone();
@@ -1401,7 +1297,7 @@ impl ContextPanel {
                     navigation::request_open_chain(cx, Some(id.clone()));
                 })
                 .child(if hit.title.trim().is_empty() {
-                    "(без названия)".to_string()
+                    crate::i18n::tr_static("(без названия)").to_string()
                 } else {
                     hit.title.clone()
                 })
@@ -1537,7 +1433,7 @@ impl Render for ContextPanel {
                     return;
                 }
                 let step = if delta > px(0.) { 1.0 } else { -1.0 };
-                let current = app_services(cx).settings.read().side_panel_font_size;
+                let current = app_services(cx).settings().side_panel_font_size;
                 if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
                     settings.side_panel_font_size = (current + step).clamp(10.0, 32.0);
                 }) {
@@ -1616,4 +1512,51 @@ impl Render for ContextPanel {
         .overflow_y_scrollbar()
         .into_any_element()
     }
+}
+
+fn section_trigger(id: String, open: bool, cx: &App) -> Stateful<Div> {
+    let muted = cx.theme().muted_foreground;
+    let border = cx.theme().border;
+    h_flex()
+        .id(ElementId::Name(id.into()))
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .cursor_pointer()
+        .border_b_1()
+        .border_color(border)
+        .hover(|style| style.bg(cx.theme().list_hover))
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .xsmall()
+                .flex_none()
+                .text_color(muted)
+                .rotate(percentage(if open { 0.5 } else { 0. })),
+        )
+}
+fn section_label(label: impl IntoElement, cx: &App) -> Div {
+    let foreground = cx.theme().foreground;
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(foreground)
+        .truncate()
+        .child(label)
+}
+
+fn collapsible(
+    open: bool,
+    trigger: impl IntoElement,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    Collapsible::new()
+        .open(open)
+        .child(trigger)
+        .content(content)
 }

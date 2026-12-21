@@ -11,7 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::note_events::PendingNotes;
+use crate::note_events::{PendingNotes, VaultListener, notes_index};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -21,7 +21,6 @@ use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
 use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
 use bible_domain::tags::Tag;
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
-use shell::notes::{NotesHandle, NotesSubscription};
 
 use crate::annotations as palette;
 use crate::dictionary::DictionaryBrowser;
@@ -148,8 +147,13 @@ fn note_tree_items(
             let id = format!("folder:{relpath}");
             let mut children = build(child, &relpath, expanded);
             if children.is_empty() {
-                children
-                    .push(TreeItem::new(format!("empty:{relpath}"), "Пустая папка").disabled(true));
+                children.push(
+                    TreeItem::new(
+                        format!("empty:{relpath}"),
+                        crate::i18n::tr_static("Пустая папка"),
+                    )
+                    .disabled(true),
+                );
             }
             items.push(
                 TreeItem::new(id.clone(), name)
@@ -218,7 +222,7 @@ impl Section {
             cx,
             match self {
                 Self::Search => "Поиск",
-                Self::ReadingPlan => "План чтения",
+                Self::ReadingPlan => crate::i18n::tr_static("План чтения"),
                 Self::Dictionaries => "Словари",
                 Self::Notes => "Заметки",
                 Self::Comments => "Комментарии",
@@ -269,9 +273,7 @@ pub struct SidebarView {
     commentary_tree: Entity<TreeState>,
     expanded_commentary_books: HashSet<String>,
     /// События индекса с потока наблюдателя.
-    pending_events: PendingNotes,
-    subscribed_index: Option<NotesHandle>,
-    _index_token: Option<NotesSubscription>,
+    vault: VaultListener,
     /// Теги (этап 21): список со счётчиками, drill-down в стихи тега.
     tags: Vec<Tag>,
     tag_counts: HashMap<i64, i64>,
@@ -491,9 +493,7 @@ impl SidebarView {
             commentary_rows: Arc::new(Vec::new()),
             commentary_tree,
             expanded_commentary_books: HashSet::new(),
-            pending_events,
-            subscribed_index: None,
-            _index_token: None,
+            vault: VaultListener::new(pending_events, cx),
             tags: Vec::new(),
             tag_counts: HashMap::new(),
             open_tag: None,
@@ -506,7 +506,6 @@ impl SidebarView {
                 .chain([color_subscription])
                 .collect(),
         };
-        this.subscribe_notes_index(cx);
         this.reload_notes(cx);
         // Восстановленный раздел «Теги» грузим сразу (ленивая загрузка
         // срабатывает только при смене раздела).
@@ -622,41 +621,15 @@ impl SidebarView {
 
     // --- Заметки (этап 15.2: список, открытие — вкладкой в центре) -------
 
-    fn notes_index(cx: &App) -> Option<NotesHandle> {
-        shell::notes::current(app_services(cx))
-    }
-
-    /// Подписаться на текущий индекс заметок (старт и смена хранилища).
-    fn subscribe_notes_index(&mut self, cx: &mut Context<Self>) {
-        let index = Self::notes_index(cx);
-        self._index_token = index.as_ref().map(|index| {
-            let pending = self.pending_events.clone();
-            index.subscribe(move |event| {
-                pending.push(event.clone());
-            })
-        });
-        self.subscribed_index = index;
-    }
-
-    /// Настройки изменились: если хранилище заметок заменили (другой Arc
-    /// индекса) — переподписаться и перечитать список.
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
-        let current = Self::notes_index(cx);
-        let changed = match (&self.subscribed_index, &current) {
-            (None, None) => false,
-            (Some(old), Some(new)) => !old.same_storage(new),
-            _ => true,
-        };
-        if changed {
-            self.subscribe_notes_index(cx);
-            self.pending_events.clear();
+        if self.vault.refresh(cx) {
             self.reload_notes(cx);
         }
         cx.notify();
     }
 
     fn reload_notes(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = Self::notes_index(cx) else {
+        let Some(index) = notes_index(cx) else {
             self.notes_list = Vec::new();
             self.note_folders = Vec::new();
             self.notes_tree
@@ -677,7 +650,7 @@ impl SidebarView {
     }
 
     fn open_commentary_module(&mut self, module: ModuleId, cx: &mut Context<Self>) {
-        let entries = app_services(cx).registry.lock().commentary_entries(&module);
+        let entries = app_services(cx).commentary_entries(&module);
         let mut book_labels = std::collections::HashMap::new();
         let rows = entries
             .into_iter()
@@ -686,19 +659,7 @@ impl SidebarView {
                     .entry(entry.book)
                     .or_insert_with(|| self.book_label(entry.book, cx))
                     .clone();
-                let label = if entry.chapter_to != entry.chapter_from {
-                    format!(
-                        "{}:{}–{}:{}",
-                        entry.chapter_from, entry.verse_from, entry.chapter_to, entry.verse_to
-                    )
-                } else if entry.verse_to != entry.verse_from {
-                    format!(
-                        "{}:{}–{}",
-                        entry.chapter_from, entry.verse_from, entry.verse_to
-                    )
-                } else {
-                    format!("{}:{}", entry.chapter_from, entry.verse_from)
-                };
+                let label = shell::article::commentary_range(&entry);
                 SidebarCommentaryRow {
                     book: entry.book,
                     book_label: book,
@@ -743,11 +704,11 @@ impl SidebarView {
     /// Создать заметку и открыть её вкладкой в центре.
     fn create_note(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
-        let Some(index) = Self::notes_index(cx) else {
+        let Some(index) = notes_index(cx) else {
             return;
         };
         let result = if name.is_empty() {
-            shell::notes::create_untitled_note(&index)
+            shell::notes::create_untitled_note(&index, crate::i18n::tr_static("Новая заметка"))
         } else {
             shell::notes::create_note(&index, &name)
         };
@@ -769,7 +730,7 @@ impl SidebarView {
         if name.is_empty() {
             return;
         }
-        let Some(index) = Self::notes_index(cx) else {
+        let Some(index) = notes_index(cx) else {
             return;
         };
         match shell::notes::create_folder(&index, name) {
@@ -878,21 +839,11 @@ impl SidebarView {
             return;
         };
         let tag_id = tag.id;
-        let receiver = window.prompt(
-            PromptLevel::Critical,
+        crate::panel_window::confirm_delete(
             crate::i18n::tr_static("Удалить тег?"),
-            Some(crate::i18n::tr_static("Эту операцию нельзя отменить")),
-            &[
-                crate::i18n::tr_static("Удалить"),
-                crate::i18n::tr_static("Отмена"),
-            ],
+            window,
             cx,
-        );
-        cx.spawn_in(window, async move |this, window| {
-            if receiver.await != Ok(0) {
-                return;
-            }
-            let _ = this.update_in(window, |this, _, cx| {
+            move |this, cx| {
                 if let Err(error) = shell::tags::delete_tag(app_services(cx), tag_id) {
                     log::error!("delete tag failed: {error:#}");
                     return;
@@ -900,9 +851,8 @@ impl SidebarView {
                 this.open_tag = None;
                 navigation::notify_tags_changed(cx);
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     /// Подпись книги для строки стиха тега: короткое имя из перевода
@@ -912,7 +862,7 @@ impl SidebarView {
     /// открыт в чтении; если чтение пусто — в переводе по умолчанию.
     fn preferred_bible_module(cx: &App) -> Option<ModuleId> {
         let services = app_services(cx);
-        if let Some(location) = services.current_location.lock().as_ref() {
+        if let Some(location) = services.location().as_ref() {
             return Some(location.module.clone());
         }
         services.default_translation()
@@ -925,8 +875,6 @@ impl SidebarView {
         let services = app_services(cx);
         if let Some(module) = Self::preferred_bible_module(cx) {
             let entry = services
-                .registry
-                .lock()
                 .books_of(&module)
                 .into_iter()
                 .find(|entry| entry.book_number == book.0);
@@ -944,7 +892,7 @@ impl SidebarView {
                     .or_else(|| names.first())
             })
             .map(|name| (*name).to_string())
-            .unwrap_or_else(|| format!("Кн.{}", book.0))
+            .unwrap_or_else(|| crate::i18n::message("Кн.{}", book.0))
     }
 
     /// Список тегов со счётчиками стихов (drill-down — render_tag_verses).
@@ -1022,12 +970,7 @@ impl SidebarView {
             .h_full()
             .min_h_0()
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                section_actions(cx)
                     .child(
                         div()
                             .w_full()
@@ -1062,7 +1005,6 @@ impl SidebarView {
     fn render_comments(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(module) = self.commentary_module.clone() else {
             let modules = app_services(cx)
-                .registry
                 .modules()
                 .into_iter()
                 .filter(|module| module.kind == ModuleKind::Commentary)
@@ -1108,7 +1050,6 @@ impl SidebarView {
         };
 
         let module_title = app_services(cx)
-            .registry
             .module(&module)
             .map(|meta| match meta.description {
                 Some(description) if description != meta.id.to_string() => {
@@ -1145,19 +1086,7 @@ impl SidebarView {
                     })
                     .xsmall()
                 })))
-                .child(
-                    Icon::new(if is_book {
-                        gpui_kit::assets::IconName::BookOpen
-                    } else {
-                        gpui_kit::assets::IconName::FileText
-                    })
-                    .xsmall()
-                    .text_color(if is_book {
-                        cx.theme().accent
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
-                )
+                .child(tree_icon(is_book, gpui_kit::assets::IconName::BookOpen, cx))
                 .child(
                     div()
                         .min_w_0()
@@ -1279,12 +1208,12 @@ impl SidebarView {
                         };
                         navigation::request_open_book(
                             cx,
-                            navigation::OpenBook {
+                            navigation::OpenBook::at(
                                 module,
-                                book: reference.book,
-                                chapter: Some(reference.chapter),
-                                verse: Some(reference.verse),
-                            },
+                                reference.book,
+                                reference.chapter,
+                                reference.verse,
+                            ),
                         );
                     })),
             );
@@ -1353,7 +1282,7 @@ impl SidebarView {
     /// Список заметок хранилища: действия создания сверху, затем реальные
     /// папки (алфавитно), затем Markdown-файлы.
     fn render_notes(&self, cx: &mut Context<Self>) -> AnyElement {
-        if Self::notes_index(cx).is_none() {
+        if notes_index(cx).is_none() {
             return v_flex()
                 .w_full()
                 .h_full()
@@ -1399,19 +1328,7 @@ impl SidebarView {
                             .xsmall()
                         })),
                 )
-                .child(
-                    Icon::new(if is_folder {
-                        gpui_kit::assets::IconName::Folder
-                    } else {
-                        gpui_kit::assets::IconName::FileText
-                    })
-                    .xsmall()
-                    .text_color(if is_folder {
-                        cx.theme().accent
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
-                )
+                .child(tree_icon(is_folder, gpui_kit::assets::IconName::Folder, cx))
                 .child(
                     div()
                         .min_w_0()
@@ -1465,14 +1382,16 @@ impl SidebarView {
             menu = menu.scrollable(true);
             let root_note = relpath.clone();
             menu = menu.item(
-                PopupMenuItem::new("Перенести в корень").on_click(move |_, _, cx| {
-                    let Some(notes) = shell::notes::current(app_services(cx)) else {
-                        return;
-                    };
-                    if let Err(error) = shell::notes::move_note(&notes, &root_note, "") {
-                        log::error!("move note to root: {error:#}");
-                    }
-                }),
+                PopupMenuItem::new(crate::i18n::tr_static("Перенести в корень")).on_click(
+                    move |_, _, cx| {
+                        let Some(notes) = shell::notes::current(app_services(cx)) else {
+                            return;
+                        };
+                        if let Err(error) = shell::notes::move_note(&notes, &root_note, "") {
+                            log::error!("move note to root: {error:#}");
+                        }
+                    },
+                ),
             );
             if !folders.is_empty() {
                 menu = menu.separator();
@@ -1481,16 +1400,15 @@ impl SidebarView {
                 let note = relpath.clone();
                 let target = folder.relpath.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(format!("Перенести в {}", folder.relpath)).on_click(
-                        move |_, _, cx| {
+                    PopupMenuItem::new(crate::i18n::message("Перенести в {}", &folder.relpath))
+                        .on_click(move |_, _, cx| {
                             let Some(notes) = shell::notes::current(app_services(cx)) else {
                                 return;
                             };
                             if let Err(error) = shell::notes::move_note(&notes, &note, &target) {
                                 log::error!("move note from menu: {error:#}");
                             }
-                        },
-                    ),
+                        }),
                 );
             }
             menu = menu.separator();
@@ -1528,7 +1446,7 @@ impl SidebarView {
             );
             menu
         });
-        let templates = Self::notes_index(cx)
+        let templates = notes_index(cx)
             .and_then(|index| shell::notes::load_templates(&index).ok())
             .unwrap_or_default();
         let template_title = self.new_note_input.read(cx).value().to_string();
@@ -1556,12 +1474,7 @@ impl SidebarView {
             .h_full()
             .min_h_0()
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+section_actions(cx)
                     .child(
                         Button::new("sidebar-note-create")
                             .small()
@@ -1603,7 +1516,7 @@ impl SidebarView {
                             .child(
                                 Button::new("sidebar-note-template")
                                     .xsmall()
-                                    .label("Создать по шаблону")
+                                    .label(crate::i18n::tr_static("Создать по шаблону"))
                                     .dropdown_menu(move |mut menu, _, _| {
                                         for template in &templates {
                                             let template = template.clone();
@@ -1629,7 +1542,7 @@ impl SidebarView {
                                 Button::new("sidebar-note-template-settings")
                                     .xsmall()
                                     .ghost()
-                                    .label("Шаблоны…")
+                                    .label(crate::i18n::tr_static("Шаблоны…"))
                                     .on_click(|_, _, cx| crate::note_templates::open(cx)),
                             ),
                     ),
@@ -1859,7 +1772,7 @@ impl Render for SidebarView {
                             return;
                         }
                         let step = if delta > px(0.) { 1.0 } else { -1.0 };
-                        let current = app_services(cx).settings.read().left_panel_font_size;
+                        let current = app_services(cx).settings().left_panel_font_size;
                         if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
                             settings.left_panel_font_size = (current + step).clamp(10.0, 32.0);
                         }) {
@@ -1881,7 +1794,10 @@ impl Render for SidebarView {
                                     else {
                                         return;
                                     };
-                                    match shell::notes::create_untitled_note(&index) {
+                                    match shell::notes::create_untitled_note(
+                                        &index,
+                                        crate::i18n::tr_static("Новая заметка"),
+                                    ) {
                                         Ok(note) => navigation::request_open_note(cx, note.relpath),
                                         Err(error) => log::error!("create note: {error:#}"),
                                     }
@@ -1928,4 +1844,26 @@ impl Render for SidebarView {
             })
             .into_any_element()
     }
+}
+
+fn tree_icon(is_book: bool, parent: gpui_kit::assets::IconName, cx: &App) -> impl IntoElement {
+    Icon::new(if is_book {
+        parent
+    } else {
+        gpui_kit::assets::IconName::FileText
+    })
+    .xsmall()
+    .text_color(if is_book {
+        cx.theme().accent
+    } else {
+        cx.theme().muted_foreground
+    })
+}
+fn section_actions(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .gap_1()
+        .p_2()
+        .border_b_1()
+        .border_color(cx.theme().border)
 }

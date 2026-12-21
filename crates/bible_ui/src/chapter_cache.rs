@@ -235,7 +235,7 @@ impl<T: Send + 'static> ChapterCache<T> {
                 if alive.strong_count() == 0 {
                     return None;
                 }
-                let rows = match services.registry.chapter(&module, book, chapter) {
+                let rows = match services.chapter(&module, book, chapter) {
                     Ok(rows) => rows,
                     Err(err) => {
                         log::error!("Loading {module} {}:{chapter}: {err:#}", book.0);

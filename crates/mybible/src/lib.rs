@@ -11,3 +11,6 @@ pub use registry::{BookEntry, CommentaryEntry, DictionaryEntry, ModuleRegistry, 
 pub use search_index::{
     CommentarySearchRow, DictionarySearchRow, IndexMeta, SearchIndex, SearchRow,
 };
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;

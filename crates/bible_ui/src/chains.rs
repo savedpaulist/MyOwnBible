@@ -13,80 +13,16 @@ use gpui_kit::component::{ActiveTheme as _, popover::Popover};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use bible_domain::ids::{BookNumber, ModuleId, VerseRef};
-use bible_domain::ports::VerseSource as _;
-use bible_domain::reference::{self, Reference};
+use bible_domain::ids::{BookNumber, ModuleId};
+use bible_domain::reference::Reference;
+use shell::passages::{ChainVerse, candidate_modules, read_reference};
 
 use crate::navigation::{self, OpenBook};
 use crate::services::{app_services, app_services_arc};
 use crate::verse_preview;
 use std::collections::HashMap;
 
-/// Где окажется узел после подтверждения формы.
-#[derive(Debug, Clone)]
-pub(crate) enum Placement {
-    Parallel {
-        anchor: String,
-    },
-    /// Новый корень (без родителей).
-    Root,
-    /// Следствие узла (ребро parent -> новый).
-    Conclusion {
-        parent: String,
-    },
-    Before {
-        target: String,
-    },
-    Between {
-        source: String,
-        target: String,
-    },
-    /// Правка существующего узла.
-    Edit {
-        node: String,
-    },
-}
-
-impl Placement {
-    pub(crate) fn save(
-        &self,
-        services: &shell::AppServices,
-        chain: &str,
-        refs: Vec<Reference>,
-        assertion: String,
-    ) -> anyhow::Result<String> {
-        self.save_in(services, chain, refs, assertion, None)
-    }
-
-    fn save_in(
-        &self,
-        services: &shell::AppServices,
-        chain: &str,
-        refs: Vec<Reference>,
-        assertion: String,
-        module: Option<&ModuleId>,
-    ) -> anyhow::Result<String> {
-        let mut position = shell::chains::NewPosition {
-            module,
-            ..Default::default()
-        };
-        match self {
-            Self::Parallel { anchor } => position.parallel = Some(anchor),
-            Self::Root => {}
-            Self::Conclusion { parent } => position.source = Some(parent),
-            Self::Before { target } => position.target = Some(target),
-            Self::Between { source, target } => {
-                position.source = Some(source);
-                position.target = Some(target);
-            }
-            Self::Edit { node } => {
-                shell::chains::update_node(services, node, refs, assertion)?;
-                return Ok(node.clone());
-            }
-        }
-        Ok(shell::chains::create_at(services, chain, position, refs, assertion)?.id)
-    }
-}
+pub(crate) use shell::chains::Placement;
 
 /// Раскрытая форма ввода узла (refs + утверждение).
 struct PendingForm {
@@ -106,43 +42,17 @@ struct OpenChainState {
     reading_module: Option<ModuleId>,
 }
 
-struct ChainVerse {
-    module: ModuleId,
-    text: String,
-}
-
-fn read_reference(
-    services: &shell::AppServices,
-    reference: &Reference,
-    modules: &[ModuleId],
-) -> Option<ChainVerse> {
-    let book = BookNumber(reference.book_number);
-    let chapter = reference.chapter;
-    modules.iter().find_map(|module| {
-        let text = if let Some(verse) = reference.verse {
-            let address = VerseRef {
-                book,
-                chapter,
-                verse,
-                end_verse: reference.end_verse,
-            };
-            let raw = services.registry.verse_range(module, &address).ok()?;
-            verse_preview::plain_text(&raw)
-        } else {
-            services
-                .registry
-                .chapter(module, book, chapter)
-                .ok()?
-                .into_iter()
-                .map(|verse| verse_preview::plain_text(&verse.text))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        (!text.is_empty()).then_some(ChainVerse {
-            module: module.clone(),
-            text,
-        })
-    })
+impl OpenChainState {
+    fn reference_text(&self, id: &str, index: usize) -> &str {
+        match self.texts.get(id) {
+            None => crate::i18n::tr_static("Загрузка текста…"),
+            Some(verses) => verses
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|verse| verse.text.as_str())
+                .unwrap_or_else(|| crate::i18n::tr_static("Место отсутствует в выбранном модуле.")),
+        }
+    }
 }
 
 pub struct ChainsPanel {
@@ -270,10 +180,13 @@ impl ChainsPanel {
                             open.graph.refresh_positions(positions);
                         }
                         Err(e) => {
-                            self.error =
-                                Some(format!("Не удалось загрузить расположение графа — {e:#}"))
+                            self.error = Some(crate::i18n::message(
+                                "Не удалось загрузить расположение графа — {}",
+                                format_args!("{e:#}"),
+                            ))
                         }
                     }
+                    open.graph.cancel_missing_drag(&view.reasoning);
                     open.view = view;
                     self.load_texts(cx);
                 }
@@ -312,8 +225,9 @@ impl ChainsPanel {
                     graph: {
                         let mut positions = shell::chains::graph_positions(app_services(cx), id)
                             .unwrap_or_else(|e| {
-                                self.error = Some(format!(
-                                    "Не удалось загрузить расположение графа — {e:#}"
+                                self.error = Some(crate::i18n::message(
+                                    "Не удалось загрузить расположение графа — {}",
+                                    format_args!("{e:#}"),
                                 ));
                                 HashMap::new()
                             });
@@ -330,7 +244,8 @@ impl ChainsPanel {
                 self.load_texts(cx);
             }
             Ok(None) => {
-                self.error = Some("цепочка не найдена (удалена?)".to_string());
+                self.error =
+                    Some(crate::i18n::tr_static("цепочка не найдена (удалена?)").to_string());
             }
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
@@ -343,13 +258,8 @@ impl ChainsPanel {
         let Some(open) = &mut self.open else { return };
         let services = app_services_arc(cx);
         let default_module = open.view.bible_module.clone();
-        open.reading_module = services
-            .current_location
-            .lock()
-            .as_ref()
-            .map(|loc| loc.module.clone());
-        let automatic_modules =
-            verse_preview::candidate_modules(&services, open.reading_module.clone());
+        open.reading_module = services.current_module();
+        let automatic_modules = candidate_modules(&services, open.reading_module.clone());
         let nodes = open
             .view
             .nodes
@@ -372,7 +282,9 @@ impl ChainsPanel {
                         .map_or(automatic_modules.as_slice(), std::slice::from_ref);
                     let verses = refs
                         .iter()
-                        .map(|reference| read_reference(&services, reference, modules))
+                        .map(|reference| {
+                            read_reference(&services, reference, modules, verse_preview::plain_text)
+                        })
                         .collect();
                     (id, verses)
                 })
@@ -405,9 +317,9 @@ impl ChainsPanel {
             None => open.view.bible_module.as_ref(),
         };
         let automatic = if node.is_some() {
-            "Как в цепочке"
+            crate::i18n::tr_static("Как в цепочке")
         } else {
-            "Текущий перевод"
+            crate::i18n::tr_static("Текущий перевод")
         };
         let label = selected.map_or(automatic, |id| id.0.as_str());
         let key = SharedString::from(format!(
@@ -424,9 +336,9 @@ impl ChainsPanel {
                     .label(format!(
                         "{} · {label}",
                         if node.is_some() {
-                            "Стих"
+                            crate::i18n::tr_static("Стих")
                         } else {
-                            "Граф"
+                            crate::i18n::tr_static("Граф")
                         }
                     )),
             )
@@ -492,21 +404,11 @@ impl ChainsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let receiver = window.prompt(
-            PromptLevel::Critical,
+        crate::panel_window::confirm_delete(
             crate::i18n::tr_static("Удалить цепочку?"),
-            Some(crate::i18n::tr_static("Эту операцию нельзя отменить")),
-            &[
-                crate::i18n::tr_static("Удалить"),
-                crate::i18n::tr_static("Отмена"),
-            ],
+            window,
             cx,
-        );
-        cx.spawn_in(window, async move |this, window| {
-            if receiver.await != Ok(0) {
-                return;
-            }
-            let _ = this.update_in(window, |this, _, cx| {
+            move |this, cx| {
                 if let Err(error) = shell::chains::delete_chain(app_services(cx), &id) {
                     this.error = Some(format!("{error:#}"));
                 } else {
@@ -517,9 +419,8 @@ impl ChainsPanel {
                     navigation::notify_chains_changed(cx);
                 }
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -560,11 +461,11 @@ impl ChainsPanel {
         }
         let Some(open) = &self.open else { return };
         let title = match &placement {
-            Placement::Root => "Добавить стих",
-            Placement::Parallel { .. } => "Параллельный стих",
-            Placement::Before { .. } => "Добавить основание",
-            Placement::Conclusion { .. } => "Добавить следствие",
-            Placement::Between { .. } => "Вставить стих между узлами",
+            Placement::Root => crate::i18n::tr_static("Добавить стих"),
+            Placement::Parallel { .. } => crate::i18n::tr_static("Параллельный стих"),
+            Placement::Before { .. } => crate::i18n::tr_static("Добавить основание"),
+            Placement::Conclusion { .. } => crate::i18n::tr_static("Добавить следствие"),
+            Placement::Between { .. } => crate::i18n::tr_static("Вставить стих между узлами"),
             Placement::Edit { .. } => unreachable!(),
         };
         let chain = open.view.id.clone();
@@ -581,7 +482,7 @@ impl ChainsPanel {
                 owner.update(cx, |this, cx| -> anyhow::Result<()> {
                     anyhow::ensure!(
                         this.open.as_ref().is_some_and(|o| o.view.id == chain),
-                        "Цепочка уже закрыта"
+                        crate::i18n::tr_static("Цепочка уже закрыта")
                     );
                     let r = picked.reference;
                     let reference = Reference {
@@ -626,37 +527,9 @@ impl ChainsPanel {
 
     fn manual_form(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
-        let (refs_value, assertion_value) = match &placement {
-            Placement::Edit { node } => {
-                let values = self.open.as_ref().and_then(|open| {
-                    open.view
-                        .nodes
-                        .iter()
-                        .find(|view| &view.node.id == node)
-                        .map(|view| {
-                            let refs = view
-                                .labels
-                                .iter()
-                                .map(|label| label.label.clone())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            (refs, view.node.assertion.clone())
-                        })
-                });
-                values.unwrap_or_default()
-            }
-            _ => (String::new(), String::new()),
-        };
-        let refs_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(crate::i18n::tr_static("Ссылки: Ин 3:16, Рим 5:8…"))
-        });
-        refs_input.update(cx, |input, cx| {
-            input.set_value(refs_value, window, cx);
-        });
-        let assertion_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(crate::i18n::tr_static("Утверждение…"))
-        });
+        let (refs_value, assertion_value) =
+            placement.form_values(self.open.as_ref().map(|open| &open.view));
+        let (refs_input, assertion_input) = form_inputs(refs_value, window, cx);
         assertion_input.update(cx, |input, cx| {
             input.set_value(assertion_value, window, cx);
         });
@@ -686,23 +559,14 @@ impl ChainsPanel {
             return;
         };
         let chain_id = open.view.id.clone();
-        let refs_text = form.refs_input.read(cx).value().to_string();
-        let assertion = form.assertion_input.read(cx).value().trim().to_string();
-
-        let services = app_services(cx);
-        let refs = match parse_refs_input(services, &refs_text) {
-            Ok(refs) => refs,
-            Err(bad) => {
-                self.error = Some(format!("не разобрал ссылку: {bad}"));
+        let (refs, assertion) = match form_values(&form.refs_input, &form.assertion_input, cx) {
+            Ok(values) => values,
+            Err(message) => {
+                self.error = Some(message);
                 cx.notify();
                 return;
             }
         };
-        if refs.is_empty() && assertion.is_empty() {
-            self.error = Some("Добавьте ссылку или утверждение.".into());
-            cx.notify();
-            return;
-        }
         let placement = form.placement.clone();
         match self.graph_change(cx, |services| {
             placement.save(services, &chain_id, refs, assertion)
@@ -735,26 +599,9 @@ impl ChainsPanel {
             let theme = cx.theme();
             (theme.muted_foreground, theme.border, theme.danger)
         };
-        let filter = bible_domain::normalize::normalize(self.filter_input.read(cx).value().trim());
-        let mut visible: Vec<_> = self
-            .list
-            .iter()
-            .filter_map(|chain| {
-                if filter.is_empty() {
-                    Some((0, chain))
-                } else {
-                    fuzzy_search::score(&filter, &bible_domain::normalize::normalize(&chain.title))
-                        .map(|matched| (matched.score, chain))
-                }
-            })
-            .collect();
-        if !filter.is_empty() {
-            visible.sort_by(|(left_score, left), (right_score, right)| {
-                right_score
-                    .cmp(left_score)
-                    .then_with(|| left.title.cmp(&right.title))
-            });
-        }
+        let visible = shell::search::ranked(&self.list, &self.filter_input.read(cx).value(), |c| {
+            &c.title
+        });
 
         let mut list_column = v_flex().w_full().gap_px();
         if visible.is_empty() {
@@ -764,17 +611,17 @@ impl ChainsPanel {
                     .text_size(px(crate::ui_scale::left_font_size(cx, 14.0)))
                     .text_color(muted)
                     .child(if self.list.is_empty() {
-                        "Цепочек пока нет — создайте первую выше."
+                        crate::i18n::tr_static("Цепочек пока нет — создайте первую выше.")
                     } else {
-                        "По фильтру ничего не найдено."
+                        crate::i18n::tr_static("По фильтру ничего не найдено.")
                     }),
             );
         }
-        for (_, chain) in visible {
+        for chain in visible {
             let id = chain.id.clone();
             let id_for_delete = chain.id.clone();
             let title = if chain.title.trim().is_empty() {
-                "(без названия)".to_string()
+                crate::i18n::tr_static("(без названия)").to_string()
             } else {
                 chain.title.clone()
             };
@@ -805,7 +652,7 @@ impl ChainsPanel {
                                 div()
                                     .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
                                     .text_color(muted)
-                                    .child(format!("узлов: {}", chain.node_count)),
+                                    .child(crate::i18n::message("узлов: {}", chain.node_count)),
                             ),
                     )
                     .child(
@@ -820,7 +667,7 @@ impl ChainsPanel {
             );
         }
 
-        let mut column = v_flex()
+        let column = v_flex()
             .size_full()
             .min_h_0()
             .child(
@@ -866,16 +713,7 @@ impl ChainsPanel {
                     .child(list_column)
                     .overflow_y_scrollbar(),
             );
-        if let Some(error) = &self.error {
-            column = column.child(
-                div()
-                    .p_2()
-                    .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
-                    .text_color(danger)
-                    .child(error.clone()),
-            );
-        }
-        column.into_any_element()
+        finish_column(column, self.error.as_deref(), danger, cx)
     }
 
     fn render_form(&self, form: &PendingForm, cx: &mut Context<Self>) -> AnyElement {
@@ -897,27 +735,7 @@ impl ChainsPanel {
                     )),
             )
             .child(Input::new(&form.refs_input))
-            .child(
-                Button::new("chain-add-verse")
-                    .xsmall()
-                    .ghost()
-                    .icon(gpui_kit::assets::IconName::Plus)
-                    .label(
-                        crate::i18n::tr_static("+ Добавить ссылку на стих")
-                            .trim_start_matches("+ "),
-                    )
-                    .on_click({
-                        let input = form.refs_input.clone();
-                        move |_, window, cx| {
-                            crate::verse_picker::append_to_field(
-                                input.clone(),
-                                "Добавить ссылку на стих",
-                                window,
-                                cx,
-                            )
-                        }
-                    }),
-            )
+            .child(add_reference_button("chain-add-verse", &form.refs_input))
             .child(Textarea::new(&form.assertion_input).h(px(70.)))
             .child(
                 h_flex()
@@ -986,21 +804,21 @@ impl ChainsPanel {
                     if let Some(module) = &module {
                         navigation::request_open_book(
                             cx,
-                            OpenBook {
-                                module: module.clone(),
-                                book: BookNumber(reference.book_number),
-                                chapter: Some(reference.chapter),
-                                verse: reference.verse,
-                            },
+                            OpenBook::at(
+                                module.clone(),
+                                BookNumber(reference.book_number),
+                                reference.chapter,
+                                reference.verse,
+                            ),
                         );
                     }
                 }))
                 .child(title);
-            let text = match (verse, preview.is_some()) {
-                (Some(verse), _) => verse.text.as_str(),
-                (None, true) => "Место отсутствует в выбранном модуле.",
-                (None, false) => "Загрузка текста…",
-            };
+            let text = self
+                .open
+                .as_ref()
+                .map(|o| o.reference_text(&view.node.id, index))
+                .unwrap_or_default();
             chips = chips.child(
                 v_flex().gap_1().child(link).child(
                     div()
@@ -1064,7 +882,7 @@ impl ChainsPanel {
                         (!target.node.assertion.is_empty())
                             .then_some(target.node.assertion.as_str())
                     })
-                    .unwrap_or("узел");
+                    .unwrap_or(crate::i18n::tr_static("узел"));
                 Some((
                     edge.source_node_id.clone(),
                     edge.target_node_id.clone(),
@@ -1154,7 +972,7 @@ impl ChainsPanel {
                             .small()
                             .ghost()
                             .icon(IconName::CirclePlus)
-                            .label("Вставить")
+                            .label(crate::i18n::tr_static("Вставить"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_form(
                                     Placement::Between {
@@ -1172,7 +990,7 @@ impl ChainsPanel {
                             .ghost()
                             .icon(IconName::Unlink)
                             .when(!crate::mobile::is_mobile_layout(), |b| {
-                                b.tooltip("Убрать связь")
+                                b.tooltip(crate::i18n::tr_static("Убрать связь"))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 match this.graph_change(cx, |services| {
@@ -1235,7 +1053,7 @@ impl ChainsPanel {
                 .into_any_element()
         } else {
             let title = if open.view.title.trim().is_empty() {
-                "(без названия)".to_string()
+                crate::i18n::tr_static("(без названия)").to_string()
             } else {
                 open.view.title.clone()
             };
@@ -1296,45 +1114,13 @@ impl ChainsPanel {
                     })),
             );
 
-        let mut column = v_flex()
+        let column = v_flex()
             .size_full()
             .min_h_0()
             .child(header)
             .child(self.graph_body(open, cx));
-        if let Some(error) = &self.error {
-            column = column.child(
-                div()
-                    .p_2()
-                    .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
-                    .text_color(danger)
-                    .child(error.clone()),
-            );
-        }
-        column.into_any_element()
+        finish_column(column, self.error.as_deref(), danger, cx)
     }
-}
-
-/// Разобрать «Ин 3:16, Рим 5:8-10» в ссылки; Err — кусок, который не
-/// разобрался (показываем пользователю как есть). pub(crate) — пикер
-/// «стих → цепочка» в reader.rs пользуется тем же разбором.
-pub(crate) fn parse_refs_input(
-    services: &shell::AppServices,
-    input: &str,
-) -> std::result::Result<Vec<Reference>, String> {
-    let mut refs = Vec::new();
-    for piece in input.split([',', ';']) {
-        let piece = piece.trim();
-        if piece.is_empty() {
-            continue;
-        }
-        let parsed = bible_domain::chains::parse_compact_reference(piece)
-            .or_else(|| reference::parse(piece, |name| services.registry.lock().lookup_book(name)));
-        match parsed {
-            Some(reference) => refs.push(reference),
-            None => return Err(piece.to_string()),
-        }
-    }
-    Ok(refs)
 }
 
 impl EventEmitter<PanelEvent> for ChainsPanel {}
@@ -1373,4 +1159,69 @@ impl Render for ChainsPanel {
             })
             .child(body)
     }
+}
+
+fn finish_column(mut column: Div, error: Option<&str>, danger: Hsla, cx: &App) -> AnyElement {
+    if let Some(error) = error {
+        column = column.child(
+            div()
+                .p_2()
+                .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
+                .text_color(danger)
+                .child(crate::i18n::error_message(error)),
+        );
+    }
+    column.into_any_element()
+}
+
+pub(crate) fn form_inputs(
+    refs_value: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Entity<InputState>, Entity<TextareaState>) {
+    let refs_input = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(crate::i18n::tr_static("Ссылки: Ин 3:16, Рим 5:8…"))
+    });
+    refs_input.update(cx, |input, cx| {
+        input.set_value(refs_value, window, cx);
+    });
+    let assertion_input = cx.new(|cx| {
+        TextareaState::new(window, cx).placeholder(crate::i18n::tr_static("Утверждение…"))
+    });
+    (refs_input, assertion_input)
+}
+pub(crate) fn add_reference_button(id: &'static str, input: &Entity<InputState>) -> Button {
+    Button::new(id)
+        .xsmall()
+        .ghost()
+        .icon(gpui_kit::assets::IconName::Plus)
+        .label(crate::i18n::tr_static("+ Добавить ссылку на стих").trim_start_matches("+ "))
+        .on_click({
+            let input = input.clone();
+            move |_, window, cx| {
+                crate::verse_picker::append_to_field(
+                    input.clone(),
+                    crate::i18n::tr_static("Добавить ссылку на стих"),
+                    window,
+                    cx,
+                )
+            }
+        })
+}
+
+pub(crate) fn form_values(
+    refs: &Entity<InputState>,
+    assertion: &Entity<TextareaState>,
+    cx: &App,
+) -> Result<(Vec<Reference>, String), String> {
+    use shell::chains::FormError;
+    shell::chains::parse_form(
+        app_services(cx),
+        &refs.read(cx).value(),
+        &assertion.read(cx).value(),
+    )
+    .map_err(|error| match error {
+        FormError::InvalidReference(bad) => crate::i18n::message("не разобрал ссылку: {}", bad),
+        FormError::Empty => crate::i18n::tr_static("Добавьте ссылку или утверждение.").to_owned(),
+    })
 }

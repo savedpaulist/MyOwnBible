@@ -262,8 +262,8 @@ impl ArticleTab {
     /// одним путём, как место чтения в ReaderPanel).
     fn reload(&mut self, cx: &mut App) {
         let services = app_services(cx);
-        let Some(meta) = services.registry.module(&self.module) else {
-            self.error = Some(format!("Модуль «{}» не найден.", self.module));
+        let Some(meta) = services.module(&self.module) else {
+            self.error = Some(crate::i18n::message("Модуль «{}» не найден.", &self.module));
             self.title = "Статья".to_string();
             return;
         };
@@ -288,7 +288,7 @@ impl ArticleTab {
                     None => {
                         self.title = topic.clone();
                         self.heading = label;
-                        self.html = "<p>Статья не найдена.</p>".to_string();
+                        self.html = crate::i18n::tr_static("<p>Статья не найдена.</p>").to_string();
                         self.dictionary_text
                             .update(cx, |state, cx| state.set_text(&self.html, cx));
                         self.error = None;
@@ -296,39 +296,17 @@ impl ArticleTab {
                 }
             }
             ArticleKind::Commentary => {
-                let (entries, book_labels) = {
-                    let mut registry = services.registry.lock();
-                    let entries = registry.commentary_entries(&self.module);
-                    let labels = registry
-                        .book_entries()
-                        .iter()
-                        .map(|entry| (entry.book_number, entry.short_name.clone()))
-                        .collect::<std::collections::HashMap<_, _>>();
-                    (entries, labels)
-                };
+                let entries = services.commentary_entries(&self.module);
+                let book_labels = shell::services::book_labels(services);
                 let rows = entries
                     .into_iter()
                     .map(|entry| {
                         let book = book_labels
                             .get(&entry.book.0)
                             .cloned()
-                            .unwrap_or_else(|| format!("Кн.{}", entry.book.0));
-                        let row_label = if entry.chapter_to != entry.chapter_from {
-                            format!(
-                                "{book} {}:{}–{}:{}",
-                                entry.chapter_from,
-                                entry.verse_from,
-                                entry.chapter_to,
-                                entry.verse_to
-                            )
-                        } else if entry.verse_to != entry.verse_from {
-                            format!(
-                                "{book} {}:{}–{}",
-                                entry.chapter_from, entry.verse_from, entry.verse_to
-                            )
-                        } else {
-                            format!("{book} {}:{}", entry.chapter_from, entry.verse_from)
-                        };
+                            .unwrap_or_else(|| crate::i18n::message("Кн.{}", entry.book.0));
+                        let row_label =
+                            format!("{book} {}", shell::article::commentary_range(&entry));
                         CommentaryArticleRow {
                             book: entry.book,
                             chapter_from: entry.chapter_from,
@@ -462,7 +440,7 @@ impl Render for ArticleTab {
                     div()
                         .text_size(px(crate::ui_scale::panel_font_size(cx, 14.0)))
                         .text_color(cx.theme().danger)
-                        .child(error.clone()),
+                        .child(crate::i18n::error_message(error)),
                 );
         }
         let content = match self.kind {

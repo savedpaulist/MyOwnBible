@@ -21,6 +21,7 @@ mod network;
 struct SyncUi {
     service: Arc<SyncService>,
     running: bool,
+    cancel: Option<shell::sync::Cancellation>,
     message: Option<String>,
     debounce: Option<Task<()>>,
     pending: Option<Trigger>,
@@ -42,27 +43,7 @@ fn foreground() -> bool {
 
 // A refresh also uploads local edits. Bursts during an in-flight operation
 // collapse into a single follow-up, preserving any explicit refresh.
-fn enqueue(pending: &mut Option<Trigger>, trigger: Trigger) {
-    if *pending != Some(Trigger::Refresh) {
-        *pending = Some(trigger);
-    }
-}
-
-#[core::prelude::v1::test]
-fn pending_edits_coalesce_and_cannot_cancel_a_refresh() {
-    let mut pending = None;
-    for _ in 0..10 {
-        enqueue(&mut pending, Trigger::LocalEdit);
-    }
-    assert_eq!(pending, Some(Trigger::LocalEdit));
-    enqueue(&mut pending, Trigger::Refresh);
-    enqueue(&mut pending, Trigger::LocalEdit);
-    assert_eq!(pending.take(), Some(Trigger::Refresh));
-    assert!(pending.is_none());
-    enqueue(&mut pending, Trigger::LocalEdit);
-    assert_eq!(pending.take(), Some(Trigger::LocalEdit));
-}
-
+use shell::sync::enqueue;
 pub(crate) fn init(cx: &mut App) {
     let data = app_services(cx);
     let service = SyncService::for_services(data);
@@ -70,6 +51,7 @@ pub(crate) fn init(cx: &mut App) {
     cx.set_global(SyncUi {
         service: service.clone(),
         running: true,
+        cancel: None,
         message: None,
         debounce: None,
         pending: None,
@@ -179,18 +161,21 @@ fn start_pending(cx: &mut App) {
     let Some(trigger) = ui.pending.take() else {
         return;
     };
+    let stop = shell::sync::Cancellation::default();
+    ui.cancel = Some(stop.clone());
     run(cx, move |service, vault| {
         let trigger = if trigger == Trigger::LocalEdit && network::offline() {
             Trigger::SaveOffline
         } else {
             trigger
         };
-        let result = service.run(vault, trigger)?;
+        let result = service.run_cancellable(vault, trigger, stop)?;
         Ok(Outcome {
             changed: result.changed,
             // Connectivity may have returned while the offline snapshot was
             // being written, before the event could see the new journal.
-            sync_after: (result.pending_upload && !network::offline()).then_some(Trigger::LocalEdit),
+            sync_after: (result.pending_upload && !network::offline())
+                .then_some(Trigger::LocalEdit),
             ..Outcome::default()
         })
     });
@@ -260,6 +245,21 @@ fn render_connection(cx: &App) -> AnyElement {
     let actions = if mobile { v_flex().w_full() } else { h_flex() }
         .min_w_0()
         .gap_2()
+        .when_some(ui.cancel.clone(), |this, stop| {
+            this.child(
+                Button::new("sync-cancel")
+                    .small()
+                    .label(crate::i18n::tr(cx, "Прервать"))
+                    .disabled(stop.cancelled())
+                    .on_click(move |_, _, cx| {
+                        stop.cancel();
+                        let ui = cx.global_mut::<SyncUi>();
+                        ui.pending = None;
+                        ui.debounce = None;
+                        cx.refresh_windows();
+                    }),
+            )
+        })
         .when(!status.connected, |this| {
             this.child(
                 Button::new("sync-sign-in")
@@ -325,7 +325,7 @@ fn render_connection(cx: &App) -> AnyElement {
             let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs().saturating_sub(time));
             let label = match elapsed {
                 0..=59 if crate::i18n::is_english(cx) => "Last synced just now".to_owned(),
-                0..=59 => "Последняя синхронизация только что".to_owned(),
+                0..=59 => crate::i18n::tr_static("Последняя синхронизация только что").to_owned(),
                 60..=3599 if crate::i18n::is_english(cx) => {
                     format!("Minutes since last sync: {}", elapsed / 60)
                 }
@@ -337,7 +337,7 @@ fn render_connection(cx: &App) -> AnyElement {
             };
             this.child(div().text_color(theme.muted_foreground).child(label))
         })
-        .when_some(status.error, |this, error| this.child(div().text_color(theme.danger).child(error)))
+        .when_some(status.error, |this, error| this.child(div().text_color(theme.danger).child(crate::i18n::error_message(&error))))
         .child(actions)
         .when(!status.configured, |this| this.child(
             div().text_color(theme.muted_foreground).child(crate::i18n::tr(cx, "Выберите JSON-файл OAuth-клиента Google типа Desktop app.")),
@@ -360,17 +360,17 @@ fn path_button(id: &'static str, label: &'static str, action: PathAction, cx: &A
                 PathAction::Configure => if crate::i18n::is_english(cx) {
                     "Choose the Google OAuth client JSON file"
                 } else {
-                    "Выберите JSON-файл OAuth-клиента Google"
+                    crate::i18n::tr_static("Выберите JSON-файл OAuth-клиента Google")
                 },
                 PathAction::Export => if crate::i18n::is_english(cx) {
                     "Choose a folder for the export"
                 } else {
-                    "Выберите папку, в которой создать экспорт"
+                    crate::i18n::tr_static("Выберите папку, в которой создать экспорт")
                 },
                 PathAction::Import => if crate::i18n::is_english(cx) {
                     "Choose an exported BibleOWN folder"
                 } else {
-                    "Выберите экспортированную папку BibleOWN"
+                    crate::i18n::tr_static("Выберите экспортированную папку BibleOWN")
                 },
             };
             let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -387,17 +387,17 @@ fn path_button(id: &'static str, label: &'static str, action: PathAction, cx: &A
                             }
                             PathAction::Export => {
                                 let path = service.export(&path, vault)?;
-                                Ok(Outcome { message: Some(format!("Данные экспортированы в {}", path.display())), ..Outcome::default() })
+                                Ok(Outcome { message: Some(crate::i18n::message("Данные экспортированы в {}", path.display())), ..Outcome::default() })
                             }
                             PathAction::Import => {
                                 service.import(&path, vault)?;
-                                Ok(Outcome { message: Some("Импорт завершён. Разные версии одной записи доступны в разделе «Конфликты».".into()), changed: true, sync_after: Some(Trigger::LocalEdit) })
+                                Ok(Outcome { message: Some(crate::i18n::tr_static("Импорт завершён. Разные версии одной записи доступны в разделе «Конфликты».").into()), changed: true, sync_after: Some(Trigger::LocalEdit) })
                             }
                         }));
                     }
                     Ok(Ok(None)) => {}
                     _ => cx.update(|cx| {
-                        cx.global_mut::<SyncUi>().message = Some("Не удалось открыть выбор файла или папки.".into());
+                        cx.global_mut::<SyncUi>().message = Some(crate::i18n::tr_static("Не удалось открыть выбор файла или папки.").into());
                         cx.refresh_windows();
                     }),
                 }
@@ -416,7 +416,7 @@ fn run(
     cx: &mut App,
     action: impl FnOnce(Arc<SyncService>, Option<PathBuf>) -> anyhow::Result<Outcome> + Send + 'static,
 ) {
-    let vault = app_services(cx).settings.read().notes_dir.clone();
+    let vault = app_services(cx).settings().notes_dir.clone();
     let ui = cx.global_mut::<SyncUi>();
     if ui.running {
         return;
@@ -434,6 +434,7 @@ fn run(
         cx.update(|cx| {
             let ui = cx.global_mut::<SyncUi>();
             ui.running = false;
+            ui.cancel = None;
             match result {
                 Ok(outcome) => {
                     if let Some(message) = outcome.message {
@@ -471,6 +472,9 @@ fn sign_in(cx: &mut App) {
         Ok(login) => {
             #[cfg(target_os = "android")]
             let login = login.with_foreground_check(foreground);
+            let stop = shell::sync::Cancellation::default();
+            cx.global_mut::<SyncUi>().cancel = Some(stop.clone());
+            let login = login.with_cancel(stop);
             cx.open_url(login.url());
             run(cx, |service, _| {
                 service.complete_login(login)?;

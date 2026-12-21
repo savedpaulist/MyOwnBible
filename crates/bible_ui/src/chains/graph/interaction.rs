@@ -25,15 +25,18 @@ impl Port {
 }
 
 pub(super) struct Target {
+    pub group: String,
+    pub origin: (f32, f32),
     pub id: String,
     pub x: f32,
     pub y: f32,
     pub w: f32,
+    pub h: f32,
 }
 impl Target {
     pub fn contains(&self, p: Point<Pixels>) -> bool {
         (self.x..=self.x + self.w).contains(&f32::from(p.x))
-            && (self.y..=self.y + 54.).contains(&f32::from(p.y))
+            && (self.y..=self.y + self.h).contains(&f32::from(p.y))
     }
 }
 
@@ -57,7 +60,13 @@ pub(super) enum Gesture {
         moved: bool,
     },
 }
-fn dragged(delta: Point<Pixels>) -> bool {
+pub(super) fn translated(origin: (f32, f32), delta: Point<Pixels>) -> (f32, f32) {
+    (
+        (origin.0 + f32::from(delta.x)).max(12. - PAD),
+        (origin.1 + f32::from(delta.y)).max(12. - PAD),
+    )
+}
+pub(super) fn dragged(delta: Point<Pixels>) -> bool {
     delta.x.abs().max(delta.y.abs()) > px(6.)
 }
 
@@ -88,9 +97,8 @@ impl GraphState {
                     return false;
                 }
                 *moved = true;
-                let x = (origin.0 + f32::from(delta.x)).max(12. - PAD);
-                let y = (origin.1 + f32::from(delta.y)).max(12. - PAD);
-                self.positions.insert(group.clone(), (x, y));
+                self.positions
+                    .insert(group.clone(), translated(*origin, delta));
             }
             Some(Gesture::Wire {
                 start, at, moved, ..
@@ -171,7 +179,12 @@ impl ChainsPanel {
         match shell::chains::save_graph_positions(app_services(cx), &o.view.id, &o.graph.positions)
         {
             Ok(()) => navigation::notify_chains_changed(cx),
-            Err(e) => self.error = Some(format!("Не удалось сохранить расположение графа — {e:#}")),
+            Err(e) => {
+                self.error = Some(crate::i18n::message(
+                    "Не удалось сохранить расположение графа — {}",
+                    format_args!("{e:#}"),
+                ))
+            }
         }
     }
 
@@ -214,20 +227,20 @@ impl ChainsPanel {
                 Port::Cause,
                 IconName::ArrowUp,
                 if has_input {
-                    "Добавить недостающую часть"
+                    crate::i18n::tr_static("Добавить недостающую часть")
                 } else {
-                    "Добавить основание"
+                    crate::i18n::tr_static("Добавить основание")
                 },
             ),
             (
                 Port::Parallel,
                 IconName::Equal,
-                "Добавить параллельный стих",
+                crate::i18n::tr_static("Добавить параллельный стих"),
             ),
             (
                 Port::Effect,
                 IconName::ArrowDown,
-                "Добавить следствие или протянуть стрелку",
+                crate::i18n::tr_static("Добавить следствие или протянуть стрелку"),
             ),
         ] {
             let key = id.to_owned();
@@ -369,9 +382,12 @@ mod tests {
         assert!(
             Target {
                 id: "b".into(),
+                group: "b".into(),
+                origin: (150., 210.),
                 x: 150.,
                 y: 210.,
-                w: 128.
+                w: 128.,
+                h: 54.
             }
             .contains(at)
         );

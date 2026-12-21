@@ -386,28 +386,12 @@ mod tests {
     // --- Палитра «Перейти к стиху» --------------------------------------
 
     use std::path::Path;
-    use std::sync::Arc;
-
-    use mybible::{ModuleRegistry, SharedRegistry};
-    use parking_lot::Mutex;
 
     /// Перевод-фикстура: одна книга (500) с главами 1..=3.
     fn write_bible(dir: &Path, name: &str, short: &str, long: &str) {
-        let path = dir.join(format!("{name}.sqlite3"));
-        let connection = sqlez::connection::Connection::open_file(path.to_str().unwrap());
-        connection
-            .exec("CREATE TABLE info(name TEXT, value TEXT)")
-            .unwrap()()
-        .unwrap();
+        let connection = crate::fixtures::bible(dir, name);
         connection
             .exec("INSERT INTO info VALUES('language', 'ru')")
-            .unwrap()()
-        .unwrap();
-        connection
-            .exec(
-                "CREATE TABLE verses(\
-                   book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT)",
-            )
             .unwrap()()
         .unwrap();
         connection
@@ -418,35 +402,17 @@ mod tests {
             .unwrap()()
         .unwrap();
         connection
-            .exec(
-                "CREATE TABLE books(\
-                   book_number INTEGER, short_name TEXT, long_name TEXT)",
-            )
-            .unwrap()()
-        .unwrap();
-        connection
             .exec(&format!(
                 "INSERT INTO books VALUES(500, '{short}', '{long}')"
             ))
             .unwrap()()
         .unwrap();
-        drop(connection);
     }
 
     fn services(dir: &Path) -> crate::services::AppServices {
-        crate::services::AppServices {
-            settings: parking_lot::RwLock::new(app_state::settings::Settings::default()),
-            registry: SharedRegistry::new(ModuleRegistry::scan(dir)),
-            current_location: Arc::new(Mutex::new(None)),
-            state_db: None,
-            user_cross_refs: None,
-            annotations: None,
-            chains: None,
-            tags: None,
-            search_index: Default::default(),
-            index_building: Default::default(),
-            notes: parking_lot::RwLock::new(None),
-            _notes_watcher: Mutex::new(None),
+        crate::AppServices {
+            settings: Default::default(),
+            ..crate::fixtures::services(dir)
         }
     }
 

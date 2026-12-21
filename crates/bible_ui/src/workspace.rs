@@ -548,7 +548,7 @@ impl WorkspaceView {
         )
         .detach();
 
-        let progress = crate::services::app_services(cx).index_building.clone();
+        let progress = crate::services::app_services(cx).indexing().clone();
         let indexing_task = cx.spawn_in(window, async move |this, window| {
             loop {
                 let changed = progress.listen();
@@ -604,18 +604,15 @@ impl WorkspaceView {
     /// Текст индикатора индексации по набору строящихся модулей:
     /// «Индексируется RST…», «Индексируется RST, KJV +2…».
     fn indexing_label(cx: &App) -> Option<String> {
-        let building = crate::services::app_services(cx).index_building.clone();
-        let building = building.lock();
-        if building.is_empty() {
+        let names = crate::services::app_services(cx).indexing().pending_names();
+        if names.is_empty() {
             return None;
         }
-        let mut names: Vec<&str> = building.iter().map(String::as_str).collect();
-        names.sort_unstable();
         let shown = names.len().min(2);
         let mut label = if crate::i18n::is_english(cx) {
             format!("Indexing {}", names[..shown].join(", "))
         } else {
-            format!("Индексируется {}", names[..shown].join(", "))
+            crate::i18n::message("Индексируется {}", names[..shown].join(", "))
         };
         if names.len() > shown {
             label.push_str(&format!(" +{}", names.len() - shown));
@@ -634,7 +631,7 @@ impl WorkspaceView {
             return;
         }
         let keystroke = event.keystroke.unparse(cx.platform_info().os);
-        let settings = app_services(cx).settings.read();
+        let settings = app_services(cx).settings();
         let command = if settings.scroll_up_hotkey.as_deref() == Some(keystroke.as_str()) {
             Some((false, settings.scroll_up_mode))
         } else if settings.scroll_down_hotkey.as_deref() == Some(keystroke.as_str()) {
@@ -919,10 +916,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mode = crate::services::app_services(cx)
-            .settings
-            .read()
-            .link_open_mode;
+        let mode = crate::services::app_services(cx).settings().link_open_mode;
         let target = match mode {
             shell::settings::LinkOpenMode::ReuseCurrent => self
                 .active_reader
@@ -976,7 +970,10 @@ impl WorkspaceView {
                     crate::settings::open_settings_window(cx);
                     return;
                 };
-                match shell::notes::create_untitled_note(&index) {
+                match shell::notes::create_untitled_note(
+                    &index,
+                    crate::i18n::tr_static("Новая заметка"),
+                ) {
                     Ok(doc) => {
                         let tab = cx.new(|cx| NoteTab::open(window, cx, doc.relpath.clone()));
                         self.open_notes.insert(doc.relpath, tab.downgrade());
@@ -1022,7 +1019,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let services = crate::services::app_services(cx);
-        let Some(meta) = services.registry.module(&request.module) else {
+        let Some(meta) = services.module(&request.module) else {
             return;
         };
         match meta.kind {
@@ -1045,7 +1042,7 @@ impl WorkspaceView {
                 }
             }
             ModuleKind::Commentary => {
-                let location = services.current_location.lock().clone();
+                let location = services.location();
                 let reference = location.map_or_else(
                     || bible_domain::ids::VerseRef::single(bible_domain::ids::BookNumber(0), 0, 0),
                     |location| {
@@ -1344,7 +1341,7 @@ impl Render for WorkspaceView {
         // GPUI rem size is the common UI zoom: it scales rem-based spacing,
         // controls and default typography in the entire window.
         let (interface_scale, ui_font_size, ui_font_family) = {
-            let settings = crate::services::app_services(cx).settings.read();
+            let settings = crate::services::app_services(cx).settings();
             let interface_scale = if settings.interface_scale.is_finite() {
                 settings.interface_scale.clamp(0.8, 1.6)
             } else {
@@ -1372,8 +1369,7 @@ impl Render for WorkspaceView {
         // тогда берём снимок из общего состояния напрямую.
         let location_label = self.location_label.clone().or_else(|| {
             crate::services::app_services(cx)
-                .current_location
-                .lock()
+                .location()
                 .as_ref()
                 .map(|location| {
                     let book = if location.book_short.is_empty() {
@@ -1443,10 +1439,7 @@ impl Render for WorkspaceView {
                 }),
             )
             .on_action(|_: &crate::navigation::IncreaseInterfaceScale, _, cx| {
-                let current = crate::services::app_services(cx)
-                    .settings
-                    .read()
-                    .interface_scale;
+                let current = crate::services::app_services(cx).settings().interface_scale;
                 if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
                     settings.interface_scale = (current + 0.1).clamp(0.8, 1.6);
                 }) {
@@ -1454,10 +1447,7 @@ impl Render for WorkspaceView {
                 }
             })
             .on_action(|_: &crate::navigation::DecreaseInterfaceScale, _, cx| {
-                let current = crate::services::app_services(cx)
-                    .settings
-                    .read()
-                    .interface_scale;
+                let current = crate::services::app_services(cx).settings().interface_scale;
                 if crate::settings::SettingsPanel::persist_settings(cx, |settings| {
                     settings.interface_scale = (current - 0.1).clamp(0.8, 1.6);
                 }) {
