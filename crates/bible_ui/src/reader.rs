@@ -160,17 +160,32 @@ struct ReadingCursor {
     chapter: u16,
     verse: u16,
     word_index: u32,
+    token_start: Option<usize>,
+    offset: usize,
+    line: usize,
 }
 
 impl ReadingCursor {
-    fn from_description(description: &shell::WordDescription) -> Self {
+    fn from_event(event: &navigation::WordSelected) -> Self {
+        let description = &event.description;
         Self {
             module: description.module.clone(),
             book: description.book,
             chapter: description.chapter,
             verse: description.verse,
             word_index: description.token.word_index_in_verse,
+            token_start: Some(description.token.range.start),
+            offset: event.offset,
+            line: event.line,
         }
+    }
+
+    // A word interrupted by markup can consist of multiple displayed tokens.
+    fn matches_token(&self, token: &bible_domain::verse::VerseToken) -> bool {
+        self.word_index == token.word_index_in_verse
+            && self
+                .token_start
+                .is_none_or(|start| start == token.range.start)
     }
 
     fn matches(
@@ -519,7 +534,7 @@ impl ReaderPanel {
                     && this.book == Some(event.description.book)
                 {
                     this.reset_blink();
-                    this.reading_cursor = Some(ReadingCursor::from_description(&event.description));
+                    this.reading_cursor = Some(ReadingCursor::from_event(event));
                     cx.notify();
                 }
             },
@@ -995,6 +1010,9 @@ impl ReaderPanel {
             chapter,
             verse,
             word_index: 0,
+            token_start: None,
+            offset: 0,
+            line: 0,
         });
         self.list_state.scroll_to(ListOffset {
             item_ix,
@@ -1137,6 +1155,9 @@ impl ReaderPanel {
             chapter,
             verse,
             word_index: 0,
+            token_start: None,
+            offset: 0,
+            line: 0,
         });
         self.install_rows(&module, rows, cx);
 
@@ -2351,9 +2372,7 @@ impl ReaderPanel {
                         word_preview_enabled,
                         number_size,
                         number_top,
-                        reading_cursor
-                            .filter(|_| cursor_here)
-                            .map(|cursor| cursor.word_index),
+                        reading_cursor.filter(|_| cursor_here),
                         marks,
                         cx,
                     )
@@ -2765,6 +2784,7 @@ impl ReaderPanel {
 
     fn activate_word(
         event: &ClickEvent,
+        (offset, line): (usize, usize),
         token: &bible_domain::verse::VerseToken,
         module: &Option<ModuleId>,
         book: Option<BookNumber>,
@@ -2842,7 +2862,7 @@ impl ReaderPanel {
         // поэтому событие строки может не дойти — шлём
         // явно, чтобы секции панели «Verse» перечитали стих.
         activate_verse(cx, &module, book, &book_title, &book_short, chapter, verse);
-        navigation::request_select_word(cx, description);
+        navigation::select_word_at(cx, description, offset, line);
         cx.stop_propagation();
     }
 
@@ -2856,7 +2876,7 @@ impl ReaderPanel {
         word_preview_enabled: bool,
         number_size: Pixels,
         number_top: Pixels,
-        cursor_word: Option<u32>,
+        cursor_word: Option<&ReadingCursor>,
         marks: Option<&shell::VerseMarks>,
         cx: &App,
     ) -> AnyElement {
@@ -2906,29 +2926,10 @@ impl ReaderPanel {
         let text = StyledText::new(paragraph.text.clone()).with_highlights(highlights);
         let layout = text.layout().clone();
         let lines = layout.clone();
-        let caret = cursor_word.and_then(|word| {
-            let token = paragraph
-                .tokens
-                .iter()
-                .find(|t| t.word_index_in_verse == word)?;
-            let index = paragraph.prefix + token.range.start;
-            let caret_layout = layout.clone();
-            let (width, color) = caret::style(cx);
-            Some(
-                canvas(
-                    |_, _, _| (),
-                    move |_, _, window, _| {
-                        if let Some(origin) = caret_layout.position_for_index(index) {
-                            window.paint_quad(fill(
-                                Bounds::new(origin, size(width, caret_layout.line_height())),
-                                color,
-                            ));
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
+        let caret = cursor_word.and_then(|cursor| {
+            let token = paragraph.tokens.iter().find(|t| cursor.matches_token(t))?;
+            let index = paragraph.prefix + token.range.start + cursor.offset.min(token.range.len());
+            Some(caret::overlay(cx, layout.clone(), index))
         });
         let paragraph = paragraph.clone();
         let target = reader_target.cloned();
@@ -2974,6 +2975,7 @@ impl ReaderPanel {
                 {
                     Self::activate_word(
                         event,
+                        (index - paragraph.prefix - token.range.start, 0),
                         token,
                         &module,
                         location.book,
@@ -3065,6 +3067,7 @@ impl ReaderPanel {
                 .into_any_element(),
         );
         let copy_group = bible_copy_group(book.unwrap_or(BookNumber(0)), chapter, verse);
+        let group = linked::selection_group(tab_id, cx);
         let mut cursor = 0usize;
         // Обход через peekable даёт следующий диапазон за O(1), без
         // повторного поиска по оставшейся части токенов для каждого слова.
@@ -3079,7 +3082,7 @@ impl ReaderPanel {
             if token.range.start > cursor {
                 let id = row_ix * CHUNK_BUDGET + spans.len();
                 let text = clean.body()[cursor..token.range.start].to_string();
-                spans.push(verse_chunk(id, text, copy_group));
+                spans.push(verse_chunk(id, text, copy_group, tab_id, group));
             }
             // Слово и хвостовые разделители — разные участки, чтобы
             // border-bottom подчёркивал только буквы, а не следующий пробел.
@@ -3092,15 +3095,17 @@ impl ReaderPanel {
             cursor = span_end;
 
             let id = row_ix * CHUNK_BUDGET + spans.len();
-            let word_text = if crate::mobile::is_mobile_layout() {
-                div().child(span_text).into_any_element()
-            } else {
-                SelectableText::new(("verse-chunk", id), span_text)
-                    .flow_selection()
-                    .copy_group(copy_group)
-                    .document_order(id as u64)
-                    .into_any_element()
-            };
+            let part = token.word_index_in_verse * 2 + 1;
+            let (word_text, layout) = caret::word_text(
+                ("verse-chunk", id),
+                span_text,
+                tab_id,
+                group,
+                copy_group,
+                part,
+                id,
+            );
+            let hit_layout = layout.clone();
 
             let tap_target = reader_target.cloned();
             let word_span = div()
@@ -3117,6 +3122,7 @@ impl ReaderPanel {
                     move |event: &ClickEvent, _window, cx| {
                         Self::activate_word(
                             event,
+                            (caret::hit(&hit_layout, event.position()), 0),
                             &token,
                             &module,
                             book,
@@ -3297,10 +3303,11 @@ impl ReaderPanel {
             {
                 word_span = word_span.text_color(color);
             }
-            let has_cursor = show_reading_cursor
-                && reading_cursor.is_some_and(|cursor| {
-                    cursor.matches(module, book, chapter, verse, token.word_index_in_verse)
-                });
+            let active_cursor = reading_cursor.filter(|cursor| {
+                show_reading_cursor
+                    && cursor.matches_token(token)
+                    && cursor.matches(module, book, chapter, verse, token.word_index_in_verse)
+            });
             if let Some(marks) = marks {
                 for (word_ix, kind, color) in &marks.words {
                     if *word_ix != token.word_index_in_verse {
@@ -3317,10 +3324,12 @@ impl ReaderPanel {
                     };
                 }
             }
-            if has_cursor {
+            if let Some(cursor) = active_cursor {
                 // The caret is an overlay, so it has no effect on the word's
                 // dimensions, wrapping, highlighting, or bottom underline.
-                word_span = word_span.relative().child(caret::overlay(cx, is_hebrew));
+                word_span = word_span
+                    .relative()
+                    .child(caret::overlay(cx, layout, cursor.offset));
             }
 
             spans.push(
@@ -3342,6 +3351,7 @@ impl ReaderPanel {
                     div().child(trailing_text).into_any_element()
                 } else {
                     SelectableText::new(("verse-chunk", trailing_id), trailing_text)
+                        .document_location(tab_id, group, copy_group, part + 1)
                         .flow_selection()
                         .copy_group(copy_group)
                         .document_order(trailing_id as u64)
@@ -3354,7 +3364,7 @@ impl ReaderPanel {
             let chunk_ix = spans.len();
             let text = clean.body()[cursor..].to_string();
             let id = row_ix * CHUNK_BUDGET + chunk_ix;
-            spans.push(verse_chunk(id, text, copy_group));
+            spans.push(verse_chunk(id, text, copy_group, tab_id, group));
         }
 
         if has_critical && let (Some(module), Some(book)) = (module.clone(), book) {
@@ -4877,6 +4887,42 @@ impl BasePanel for ReaderPanel {
 }
 
 impl Panel for ReaderPanel {
+    fn dropdown_menu(
+        &mut self,
+        menu: gpui_kit::component::menu::PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let settings = app_services(cx).settings();
+        let cursor = settings.show_reading_cursor;
+        let sync = settings.sync_tab_selection;
+        menu.item(
+            PopupMenuItem::new(crate::i18n::tr(cx, "Курсор"))
+                .checked(cursor)
+                .on_click(move |_, _, cx| {
+                    if crate::settings::SettingsPanel::persist_settings(cx, |s| {
+                        s.show_reading_cursor = !cursor
+                    }) {
+                        navigation::notify_settings_changed(cx);
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new(crate::i18n::tr(
+                cx,
+                "Синхронизировать выделение во вкладках",
+            ))
+            .checked(sync)
+            .on_click(move |_, _, cx| {
+                if crate::settings::SettingsPanel::persist_settings(cx, |s| {
+                    s.sync_tab_selection = !sync
+                }) {
+                    navigation::notify_settings_changed(cx);
+                }
+            }),
+        )
+    }
+
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if let Some(date) = self.plan_date {
             format!(
@@ -5374,11 +5420,18 @@ impl Render for ReaderPanel {
     }
 }
 
-fn verse_chunk(id: usize, text: String, copy_group: u64) -> AnyElement {
+fn verse_chunk(
+    id: usize,
+    text: String,
+    copy_group: u64,
+    tab: u64,
+    group: Option<u32>,
+) -> AnyElement {
     if crate::mobile::is_mobile_layout() {
         div().child(text).into_any_element()
     } else {
         SelectableText::new(("verse-chunk", id), text)
+            .document_location(tab, group, copy_group, 0)
             .flow_selection()
             .copy_group(copy_group)
             .document_order(id as u64)

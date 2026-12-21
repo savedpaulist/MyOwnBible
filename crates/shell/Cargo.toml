@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ai_search = { path = "../ai_search" }
 fuzzy_search.workspace = true
 event-listener = "5"
 bible_domain.workspace = true
@@ -17,7 +18,7 @@ serde_json.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 chrono.workspace = true
 tempfile = "3"
 walkdir = "2"

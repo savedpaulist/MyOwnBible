@@ -548,12 +548,13 @@ pub(crate) fn note_header<T: 'static>(
     };
     h_flex()
         .w_full()
+        .flex_wrap()
         .gap_2()
         .items_center()
         .p_2()
         .border_b_1()
         .border_color(theme.border)
-        .child(title)
+        .child(title.flex_auto())
         .child(
             Button::new("note-mode")
                 .xsmall()
@@ -574,13 +575,15 @@ pub(crate) fn conflict_banner<T: NoteHost>(
     let theme = cx.theme();
     h_flex()
         .w_full()
+        .flex_wrap()
         .gap_2()
         .items_center()
         .p_2()
         .bg(theme.danger.opacity(0.15))
         .child(
             div()
-                .flex_1()
+                .flex_auto()
+                .min_w_0()
                 .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
                 .child(crate::i18n::tr_static(
                     "Файл изменён на диске (внешняя правка).",

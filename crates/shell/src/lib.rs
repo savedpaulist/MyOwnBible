@@ -20,6 +20,7 @@ pub mod questions;
 pub mod reading_plan;
 pub mod reading_rows;
 pub mod search;
+pub mod semantic;
 pub mod services;
 pub mod settings;
 pub mod sync;

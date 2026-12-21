@@ -66,6 +66,7 @@ impl Interlinear {
             return None;
         };
         let mobile = crate::mobile::is_mobile_layout();
+        let sync_group = linked::selection_group(tab, cx);
         let same =
             |row: &Row| matches!(row,Row::Verse{book:b,chapter:c,..} if b==book && c==chapter);
         // Keep list indices stable for the navigator and chapter cache. A
@@ -214,9 +215,9 @@ impl Interlinear {
                         .border_1()
                         .border_color(cx.theme().accent);
                 }
-                if cursor.is_some_and(|c| c.matches(module, Some(book), chapter, verse, i as u32)) {
-                    column = column.relative().child(super::caret::overlay(cx, rtl));
-                }
+                let active_cursor =
+                    cursor.filter(|c| c.matches(module, Some(book), chapter, verse, i as u32));
+                let mut layouts = Vec::with_capacity(s.order.len());
                 let empty = word
                     .lines
                     .iter()
@@ -257,7 +258,20 @@ impl Interlinear {
                         "muted" => cx.theme().muted_foreground,
                         c => palette::word_fg(c, cx),
                     });
-                    let label = div()
+                    let (content, layout) = caret::word_text(
+                        ("interlinear-line", id + pos),
+                        if mobile {
+                            text.clone()
+                        } else {
+                            format!("{text} ")
+                        },
+                        tab,
+                        sync_group,
+                        group,
+                        i as u32 * 2 + 1,
+                        id + pos,
+                    );
+                    let mut label = div()
                         .min_w_0()
                         .text_size(px(size))
                         .line_height(height)
@@ -267,18 +281,15 @@ impl Interlinear {
                         .when(style.italic, |d| d.italic())
                         .when(s.column_align == 1, |d| d.text_center())
                         .when(s.column_align == 2, |d| d.text_right())
-                        .when(mobile, |d| d.child(text.clone()))
-                        .when(!mobile, |d| {
-                            d.child(
-                                SelectableText::new(
-                                    ("interlinear-line", id + pos),
-                                    format!("{text} "),
-                                )
-                                .flow_selection()
-                                .copy_group(group)
-                                .document_order((id + pos) as u64),
-                            )
-                        });
+                        .child(content);
+                    if let Some(cursor) = active_cursor.filter(|c| c.line == line) {
+                        label = label.relative().child(caret::overlay(
+                            cx,
+                            layout.clone(),
+                            cursor.offset,
+                        ));
+                    }
+                    layouts.push((line, layout));
                     column = column.child(label);
                 }
                 let target = panel.clone();
@@ -289,6 +300,11 @@ impl Interlinear {
                 let column = column.on_click(move |event, _, cx| {
                     ReaderPanel::activate_word(
                         event,
+                        layouts
+                            .iter()
+                            .find(|(_, layout)| layout.bounds().contains(&event.position()))
+                            .map(|(line, layout)| (caret::hit(layout, event.position()), *line))
+                            .unwrap_or_default(),
                         &clicked,
                         &m,
                         Some(book),

@@ -26,6 +26,7 @@ pub struct SelectableText {
     selection_color: Option<Hsla>,
     flow_selection: bool,
     copy_group: Option<u64>,
+    location: Option<crate::text_selection::DocumentLocation>,
 }
 
 impl SelectableText {
@@ -54,7 +55,29 @@ impl SelectableText {
             selection_color: None,
             flow_selection: false,
             copy_group: None,
+            location: None,
         }
+    }
+
+    /// The shaped layout used for hit testing after prepaint.
+    pub fn layout(&self) -> gpui::TextLayout {
+        self.styled_text.layout().clone()
+    }
+
+    /// Isolate selection by document and optionally mirror matching runs in peers.
+    pub fn document_location(
+        mut self,
+        document: u64,
+        group: Option<u32>,
+        section: u64,
+        part: u32,
+    ) -> Self {
+        self.location = Some(crate::text_selection::DocumentLocation {
+            document,
+            group,
+            key: (section, part),
+        });
+        self
     }
 
     /// Places this run in reading order among the others sharing its handle.
@@ -239,12 +262,13 @@ impl Element for SelectableText {
         self.styled_text
             .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
+        let mut registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
             .with_document_order(self.document_order)
             .with_copy_group(self.copy_group)
             .with_flow_selection(self.flow_selection)
             .with_text_bounds(vec![bounds])
             .with_rendered_element(handle, window, cx);
+        registration.location = self.location;
         handle.register(registration, window, cx);
         hitbox
     }

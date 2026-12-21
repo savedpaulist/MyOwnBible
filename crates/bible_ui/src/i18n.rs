@@ -103,6 +103,19 @@ pub fn error_message(error: &str) -> String {
 
 fn english(russian: &str) -> &str {
     match russian {
+        "Включить AI-поиск" => "Enable AI search",
+        "Опишите стих своими словами…" => "Describe the verse in your own words…",
+        "AI-поиск" => "AI search",
+        "Включить AI-поиск, скачать модель и векторы" => "Enable AI search and download model and vectors",
+        "Скачивание…" => "Downloading…",
+        "Скачать заново" => "Download again",
+        "Ошибка загрузки" => "Download failed",
+        "Установлено. Переключатель AI находится в панели поиска." => "Installed. Toggle AI in the search panel.",
+        "331,5 МБ с GitHub. Поиск работает без интернета." => "331.5 MB from GitHub. Search works offline.",
+        "Опишите стих своими словами. Поиск по смыслу охватывает переводы Библии." => "Describe the verse in your own words. Semantic search covers Bible translations.",
+        "Скачайте модель в настройках → Общие → AI-поиск." => "Download the model in Settings → General → AI search.",
+        "По смыслу · до 50 стихов" => "By meaning · up to 50 verses",
+        "Загрузка модели AI…" => "Loading AI model…",
         "Подстрочник" => "Interlinear",
         "Авто" => "Auto",
         "Обычный текст" => "Plain text",
@@ -459,6 +472,8 @@ fn english(russian: &str) -> &str {
         "Размер текста окна графика. Значение «По умолчанию» использует размер интерфейса." => {
             "Usage-chart text size. Default uses the interface size."
         }
+        "Курсор" => "Cursor",
+        "Синхронизировать выделение во вкладках" => "Sync selection in linked tabs",
         "Отображать курсор" => "Show cursor",
         "Показывать блочный курсор в стиле VIM на выбранном слове." => {
             "Show a VIM-style block cursor on the selected word."

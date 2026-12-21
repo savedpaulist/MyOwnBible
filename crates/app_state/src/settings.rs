@@ -70,6 +70,7 @@ pub struct Settings {
     pub interface_language: InterfaceLanguage,
     /// Каталог модулей MyBible (*.sqlite3).
     pub modules_dir: PathBuf,
+    pub ai_search: bool,
     /// Каталог заметок (Markdown-хранилище). None — заметки отключены.
     pub notes_dir: Option<PathBuf>,
     /// Перевод по умолчанию (ModuleId, напр. "RST").
@@ -132,6 +133,7 @@ pub struct Settings {
     pub verse_number_font_size: f32,
     /// Показывать блочный курсор на последнем выбранном слове в чтении.
     pub show_reading_cursor: bool,
+    pub sync_tab_selection: bool,
     pub reading_cursor_shape: ReadingCursorShape,
     pub reading_cursor_blink: bool,
     /// Дополнительный положительный масштаб текста в еврейских модулях.
@@ -245,6 +247,7 @@ impl Default for Settings {
             initial_setup_completed: false,
             interface_language: system_interface_language(),
             modules_dir: default_modules_dir(),
+            ai_search: false,
             notes_dir: None,
             default_translation: None,
             new_tabs_use_current_module: true,
@@ -276,6 +279,7 @@ impl Default for Settings {
             reading_line_scale: 1.0,
             verse_number_font_size: 0.0,
             show_reading_cursor: false,
+            sync_tab_selection: true,
             reading_cursor_shape: ReadingCursorShape::Block,
             reading_cursor_blink: true,
             hebrew_font_scale: 1.15,
@@ -689,6 +693,7 @@ mod tests {
         assert_eq!(settings.reading_font_family, "");
         assert_eq!(settings.reading_font_size, 0.0);
         assert!(!settings.show_reading_cursor);
+        assert!(settings.sync_tab_selection);
         assert!(settings.new_tabs_use_current_module);
         assert_eq!(settings.hebrew_font_scale, 1.15);
         assert_eq!(settings.notes_font_family, "");
@@ -853,6 +858,7 @@ mod tests {
         ] {
             let settings = Settings {
                 show_reading_cursor: true,
+                sync_tab_selection: false,
                 reading_cursor_shape: shape,
                 reading_cursor_blink: false,
                 new_tabs_use_current_module: false,
@@ -861,6 +867,7 @@ mod tests {
             let restored: Settings =
                 serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
             assert!(restored.show_reading_cursor);
+            assert!(!restored.sync_tab_selection);
             assert_eq!(restored.reading_cursor_shape, shape);
             assert!(!restored.reading_cursor_blink);
             assert!(!restored.new_tabs_use_current_module);

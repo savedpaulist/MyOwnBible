@@ -78,6 +78,8 @@ pub struct OpenCommentary {
 /// панель «Слово» (architecture.md §6.4).
 #[derive(Debug, Clone)]
 pub struct WordSelected {
+    pub offset: usize,
+    pub line: usize,
     pub description: shell::WordDescription,
 }
 
@@ -625,7 +627,22 @@ pub fn request_open_topic(cx: &mut App, module: ModuleId, topic: String) {
 
 /// Опубликовать выбор слова (клик в панели чтения).
 pub fn request_select_word(cx: &mut App, description: shell::WordDescription) {
-    bus(cx).update(cx, |_, cx| cx.emit(WordSelected { description }));
+    select_word_at(cx, description, 0, 0);
+}
+
+pub(crate) fn select_word_at(
+    cx: &mut App,
+    description: shell::WordDescription,
+    offset: usize,
+    line: usize,
+) {
+    bus(cx).update(cx, |_, cx| {
+        cx.emit(WordSelected {
+            description,
+            offset,
+            line,
+        })
+    });
 }
 
 pub fn clear_selected_word(cx: &mut App) {

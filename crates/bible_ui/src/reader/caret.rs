@@ -17,17 +17,51 @@ pub(super) fn style(cx: &App) -> (Pixels, Hsla) {
     }
 }
 
-pub(super) fn overlay(cx: &App, rtl: bool) -> Div {
+pub(super) fn word_text(
+    id: (&'static str, usize),
+    text: String,
+    tab: u64,
+    group: Option<u32>,
+    verse: u64,
+    part: u32,
+    order: usize,
+) -> (AnyElement, TextLayout) {
+    if crate::mobile::is_mobile_layout() {
+        let text = StyledText::new(text);
+        let layout = text.layout().clone();
+        (text.into_any_element(), layout)
+    } else {
+        let text = SelectableText::new(id, text)
+            .document_location(tab, group, verse, part)
+            .flow_selection()
+            .copy_group(verse)
+            .document_order(order as u64);
+        let layout = text.layout();
+        (text.into_any_element(), layout)
+    }
+}
+
+pub(super) fn hit(layout: &TextLayout, position: Point<Pixels>) -> usize {
+    layout
+        .index_for_position(position)
+        .unwrap_or_else(|edge| edge)
+}
+
+pub(super) fn overlay(cx: &App, layout: TextLayout, offset: usize) -> impl IntoElement {
     let (width, color) = style(cx);
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .when(rtl, |d| d.right_0())
-        .when(!rtl, |d| d.left_0())
-        .w(width)
-        .max_w_full()
-        .bg(color)
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            if let Some(origin) = layout.position_for_index(offset.min(layout.len())) {
+                window.paint_quad(fill(
+                    Bounds::new(origin, size(width, layout.line_height())),
+                    color,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 impl ReaderPanel {

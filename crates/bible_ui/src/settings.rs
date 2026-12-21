@@ -1658,6 +1658,73 @@ impl SettingsPanel {
         ])
     }
 
+    fn ai_item() -> SettingItem {
+        SettingItem::render(|_, _, cx| {
+            use shell::semantic::{self, Download};
+            let dir = app_services(cx).settings().modules_dir.clone();
+            let (state, bytes) = semantic::progress(&dir);
+            let busy = matches!(state, Download::Running);
+            let installed = semantic::installed(&dir);
+            let activate = installed && !app_services(cx).settings().ai_search;
+            let text = match state {
+                Download::Running => format!("{:.1} / {:.1} MB", bytes as f64 / 1e6, semantic::SIZE as f64 / 1e6),
+                Download::Failed(e) => format!("{} · {e}", crate::i18n::tr(cx, "Ошибка загрузки")),
+                _ if installed => crate::i18n::tr(cx, "Установлено. Переключатель AI находится в панели поиска.").to_string(),
+                _ => crate::i18n::tr(cx, "331,5 МБ с GitHub. Поиск работает без интернета.").to_string(),
+            };
+            let label = if busy {
+                "Скачивание…"
+            } else if activate {
+                "Включить AI-поиск"
+            } else if installed {
+                "Скачать заново"
+            } else {
+                "Включить AI-поиск, скачать модель и векторы"
+            };
+            let button = Button::new("download-ai-search")
+                .small()
+                .disabled(busy)
+                .label(crate::i18n::tr(cx, label))
+                .on_click(move |_, _, cx| {
+                    let dir = app_services(cx).settings().modules_dir.clone();
+                    if activate && semantic::installed(&dir) {
+                        if Self::persist_settings(cx, |s| s.ai_search = true) {
+                            navigation::notify_settings_changed(cx);
+                            cx.refresh_windows();
+                        }
+                        return;
+                    }
+                    semantic::start(dir.clone());
+                    cx.refresh_windows();
+                    cx.spawn(async move |cx| {
+                        loop {
+                            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                            let (state, _) = semantic::progress(&dir);
+                            cx.update(|cx| {
+                                if matches!(state, Download::Done) && app_services(cx).settings().modules_dir == dir {
+                                    if Self::persist_settings(cx, |s| s.ai_search = true) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                }
+                                cx.refresh_windows();
+                            });
+                            if !matches!(state, Download::Running) { break; }
+                        }
+                    }).detach();
+                });
+            v_flex().w_full().min_w_0().gap_2()
+                .child(button)
+                .when(busy, |row| row.child(
+                    div().w_full().h(px(6.)).rounded_full().overflow_hidden().bg(cx.theme().muted)
+                        .child(div().h_full().w(relative(bytes as f32 / semantic::SIZE as f32)).bg(cx.theme().primary))
+                ))
+                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(text))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                    .child(dir.join("AI-search").display().to_string()))
+                .into_any_element()
+        })
+    }
+
     fn build_pages(&mut self, cx: &mut Context<Self>) -> Vec<SettingPage> {
         let translations: Vec<(SharedString, SharedString)> = std::iter::once((
             SharedString::from(""),
@@ -1771,6 +1838,9 @@ Directory::Notes,"apply-notes-dir",
                                 crate::i18n::tr(cx, "Папка Markdown-хранилища (например, Obsidian). Пустое значение отключает заметки."),
                             ),
                         ]),
+                    SettingGroup::new()
+                        .title(crate::i18n::tr(cx, "AI-поиск"))
+                        .items([Self::ai_item()]),
                     SettingGroup::new()
                         .title(crate::i18n::tr(cx, "Поисковый индекс"))
                         .items([SettingItem::render(|_options, _window, cx| {
@@ -2265,6 +2335,17 @@ let actions=action_row(mobile,description,button);
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Чтение")).groups([
                     SettingGroup::new().title(crate::i18n::tr(cx, "Содержание текста")).items([
+                        SettingItem::new(
+                            crate::i18n::tr(cx, "Синхронизировать выделение во вкладках"),
+                            SettingField::checkbox(
+                                |cx: &App| app_services(cx).settings().sync_tab_selection,
+                                |value, cx| {
+                                    if Self::persist_settings(cx, |s| s.sync_tab_selection = value) {
+                                        navigation::notify_settings_changed(cx);
+                                    }
+                                },
+                            ),
+                        ),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Отображать курсор"),
                             SettingField::checkbox(

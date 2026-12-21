@@ -129,6 +129,7 @@ pub struct TextSelectionSnapshot {
     is_selecting: bool,
     window_points: Option<TextSelectionWindowPoints>,
     coverage: TextSelectionCoverage,
+    mirror: Option<(usize, usize)>,
 }
 
 /// How much of one participant participates in a window selection.
@@ -154,6 +155,7 @@ impl TextSelectionSnapshot {
             is_selecting: false,
             window_points: None,
             coverage: TextSelectionCoverage::Bounded,
+            mirror: None,
         }
     }
 
@@ -214,8 +216,13 @@ impl TextSelectionSnapshot {
 /// element for good.
 struct RenderedMarker;
 
+mod document;
+pub(crate) use document::DocumentLocation;
+use document::{Mirror, boundary_range};
+
 /// Per-frame geometry reported by a [`TextSelectionHandle`] participant.
 pub struct TextSelectionRegistration {
+    pub(crate) location: Option<DocumentLocation>,
     hitbox: Hitbox,
     bounds: Bounds<Pixels>,
     scroll_offset: Point<Pixels>,
@@ -238,6 +245,7 @@ impl TextSelectionRegistration {
             bounds,
             scroll_offset: Point::default(),
             scope: TextSelectionScopeId::default(),
+            location: None,
             document_order: 0,
             copy_group: None,
             paint_order: false,
@@ -486,6 +494,21 @@ fn project_ranges(
             is_active: false,
         };
     };
+    if let Some((start, end)) = snapshot.mirror {
+        return TextSelectionProjection {
+            ranges: runs
+                .iter()
+                .map(|run| {
+                    let end = end.min(run.text.len());
+                    (start < end
+                        && run.text.is_char_boundary(start)
+                        && run.text.is_char_boundary(end))
+                    .then_some(start..end)
+                })
+                .collect(),
+            is_active: true,
+        };
+    }
     let Some(window_points) = snapshot.window_points() else {
         return TextSelectionProjection {
             ranges: vec![None; runs.len()],
@@ -823,6 +846,10 @@ impl SelectableTextState {
     fn update_runs(&self, runs: &[TextSelectionRun]) -> TextSelectionProjection {
         *self.runs.borrow_mut() = runs.to_vec();
         let states = project_ranges(self.snapshot, runs);
+        if self.snapshot.is_some_and(|s| s.mirror.is_some()) {
+            // Peers only paint the projection. Skip building copy strings.
+            return states;
+        }
         let mut selected_runs = runs
             .iter()
             .zip(states.ranges())
@@ -908,6 +935,9 @@ impl SelectableTextState {
     }
 
     fn copy_item(&self, document_order: u64, copy_group: Option<u64>) -> Option<CopyItem> {
+        if self.snapshot.is_some_and(|s| s.mirror.is_some()) {
+            return None;
+        }
         (self.snapshot.is_some() || self.local_selection).then(|| CopyItem {
             document_order,
             copy_group,
@@ -1036,7 +1066,7 @@ impl TextSelectionHandle {
         };
         *self.0.read(cx).window_selection.borrow_mut() = Some(state.downgrade());
         state.read(cx).register_quietly(self, registration);
-        let snapshot = state.read(cx).participant_snapshot(self.entity_id());
+        let snapshot = state.read(cx).participant_snapshot(self.entity_id(), cx);
         if self.snapshot(cx) != snapshot {
             // Plain text projects its runs immediately after registering.
             // Rich text may already have painted, so notify after the frame
@@ -2644,12 +2674,45 @@ impl WindowSelectionState {
         }
     }
 
-    fn participant_snapshot(&self, id: EntityId) -> Option<TextSelectionSnapshot> {
+    fn participant_snapshot(&self, id: EntityId, cx: &App) -> Option<TextSelectionSnapshot> {
         #[cfg(test)]
         self.snapshot_visits.set(self.snapshot_visits.get() + 1);
 
         let participants = self.participants.borrow();
         let registration = participants.get(&id)?;
+        let anchor = participants.get(&self.anchor.as_ref()?.entity_id()?)?;
+        let source = anchor.registration.location;
+        let target = registration.registration.location;
+        if source.map(|l| l.document) != target.map(|l| l.document) {
+            let (source, target) = (source?, target?);
+            let cursor = participants.get(&self.cursor.as_ref()?.entity_id()?)?;
+            let last = cursor.registration.location?;
+            if registration.registration.scope != self.active_scope {
+                return None;
+            }
+            // Only boundary words need glyph hit testing. Interior runs are
+            // whole, regardless of wrapping, font size or scroll position.
+            let boundary = match target.mirror(source, last)? {
+                Mirror::Anchor => Some(anchor),
+                Mirror::Cursor => Some(cursor),
+                Mirror::Interior => None,
+            };
+            let mut snapshot = self.snapshot()?;
+            let mut range = (0, usize::MAX);
+            if let Some(boundary) = boundary {
+                let owner = boundary.participant.upgrade()?;
+                let runs = owner.read(cx).runs.borrow();
+                let run = runs.first()?;
+                let points = snapshot.window_points()?;
+                let selected = selection_range_for_run(run, points.anchor, points.cursor)?;
+                let peer = registration.participant.upgrade()?;
+                if let Some(other) = peer.read(cx).runs.borrow().first() {
+                    range = boundary_range(&run.text, &other.text, selected);
+                }
+            }
+            snapshot.mirror = Some(range);
+            return Some(snapshot);
+        }
         (registration.registration.scope == self.active_scope
             && self.participates(id, registration)
             && self.single_participant().is_none_or(|single| single == id))
@@ -2670,7 +2733,7 @@ impl WindowSelectionState {
             .iter()
             .filter_map(|(id, registration)| {
                 let participant = registration.participant.upgrade()?;
-                let snapshot = self.participant_snapshot(*id);
+                let snapshot = self.participant_snapshot(*id, cx);
                 (participant.read(cx).snapshot != snapshot).then_some((participant, snapshot))
             })
             .collect()

@@ -7,6 +7,14 @@ struct Links {
 }
 impl Global for Links {}
 
+pub(super) fn selection_group(tab: u64, cx: &App) -> Option<u32> {
+    if app_services(cx).settings().sync_tab_selection {
+        cx.global::<Links>().groups.group(tab)
+    } else {
+        None
+    }
+}
+
 impl ReaderPanel {
     pub(super) fn register_reader(&self, cx: &mut Context<Self>) {
         if !cx.has_global::<Links>() {

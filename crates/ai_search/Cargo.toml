@@ -1,0 +1,17 @@
+[package]
+name = "ai_search"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+half = "2"
+libm = "0.2"
+tempfile = "3"
+matrixmultiply = "0.3"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt", "time"] }

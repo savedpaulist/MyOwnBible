@@ -50,6 +50,7 @@ impl SearchMode {
 /// Одна находка для панели поиска.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
+    pub relevance: Option<f32>,
     pub module: ModuleId,
     pub book: BookNumber,
     pub chapter: u16,
@@ -274,6 +275,7 @@ pub fn search_sources(
     let verse_hit = |row: mybible::SearchRow| {
         let book_name = name(row.book);
         SearchHit {
+            relevance: None,
             label: format!("{book_name} {}:{}", row.chapter, row.verse),
             text: strip_strong_tail(&row.text),
             module: row.module,
@@ -461,7 +463,7 @@ fn fuzzy_expr(
     Ok(Some((clauses.join(" AND "), corrections)))
 }
 
-fn group_hits_by_module<T: Clone>(
+pub(crate) fn group_hits_by_module<T: Clone>(
     hits: Vec<T>,
     descriptions: &HashMap<String, Option<String>>,
     module_of: impl Fn(&T) -> ModuleId,
@@ -706,7 +708,11 @@ mod tests {
 
     fn services_unindexed(dir: &Path) -> AppServices {
         AppServices {
-            settings: Default::default(),
+            // The test assertions below use Russian book abbreviations on every OS.
+            settings: parking_lot::RwLock::new(crate::settings::Settings {
+                interface_language: crate::settings::InterfaceLanguage::Russian,
+                ..Default::default()
+            }),
             search_index: parking_lot::RwLock::new(Some(
                 SearchIndex::open(&dir.join("index.db")).unwrap(),
             )),
@@ -1124,6 +1130,7 @@ pub fn reference_hits(
                     }
                 }
                 hits.push(crate::search::SearchHit {
+                    relevance: None,
                     module: module.clone(),
                     book: BookNumber(reference.book_number),
                     chapter,
