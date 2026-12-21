@@ -39,6 +39,7 @@ enum Section {
     Tags,
     Chains,
     Questions,
+    Changes,
 }
 
 #[derive(Clone)]
@@ -200,6 +201,7 @@ impl Section {
             "tags" => Self::Tags,
             "chains" => Self::Chains,
             "questions" => Self::Questions,
+            "changes" => Self::Changes,
             _ => Self::Dictionaries,
         }
     }
@@ -214,6 +216,7 @@ impl Section {
             Self::Tags => "tags",
             Self::Chains => "chains",
             Self::Questions => "questions",
+            Self::Changes => "changes",
         }
     }
 
@@ -229,6 +232,7 @@ impl Section {
                 Self::Tags => "Теги",
                 Self::Chains => "Цепочки",
                 Self::Questions => "Вопросы",
+                Self::Changes => "Последние изменения",
             },
         )
     }
@@ -243,12 +247,14 @@ impl Section {
             Self::Tags => gpui_kit::assets::IconName::Tags,
             Self::Chains => gpui_kit::assets::IconName::Link,
             Self::Questions => gpui_kit::assets::IconName::CircleQuestionMark,
+            Self::Changes => gpui_kit::assets::IconName::Clock,
         }
     }
 }
 
 pub struct SidebarView {
     section: Section,
+    change_pages: Vec<i64>,
     collapsed: bool,
     /// Контент выбранного раздела; при скрытии остаётся только полоса иконок.
     content_visible: bool,
@@ -317,6 +323,7 @@ impl SidebarView {
         let tag_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr_static("Поиск по тегам…"))
         });
+        crate::search::track_live(&tag_search_input, cx);
         let subscriptions = vec![
             cx.subscribe(&notes_tree, |this, _, event: &TreeEvent, cx| {
                 let (id, expanded) = match event {
@@ -473,6 +480,7 @@ impl SidebarView {
         let settings = shell::settings::current(app_services(cx));
         let mut this = Self {
             section: Section::from_settings(&settings.sidebar_section),
+            change_pages: Vec::new(),
             collapsed: settings.sidebar_collapsed,
             content_visible: settings.sidebar_visible,
             content_width: px(settings.sidebar_content_width.max(120.)),
@@ -544,6 +552,7 @@ impl SidebarView {
     }
 
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.change_pages.clear();
         if self.section == section {
             // Повторный клик по той же иконке прячет только контент.
             self.content_visible = !self.content_visible;
@@ -571,6 +580,7 @@ impl SidebarView {
     /// Показать выбранный раздел независимо от того, какая иконка нажата.
     /// Используется программной навигацией из других панелей.
     fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.change_pages.clear();
         self.section = section;
         self.content_visible = true;
         if section == Section::Tags && !self.tags_loaded {
@@ -980,7 +990,12 @@ impl SidebarView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .child(Input::new(&self.tag_search_input).small()),
+                            .child(Input::new(&self.tag_search_input).small())
+                            .children(crate::search::history_rows(
+                                &self.tag_search_input,
+                                cx,
+                                |_, _, cx| cx.notify(),
+                            )),
                     )
                     .child(
                         Button::new("sidebar-tag-create")
@@ -1556,6 +1571,107 @@ section_actions(cx)
             .into_any_element()
     }
 
+    fn render_changes(&self, cx: &Context<Self>) -> AnyElement {
+        let before = self.change_pages.last().copied().unwrap_or(i64::MAX);
+        let english = crate::i18n::is_english(cx);
+        let Some(mut rows) = app_services(cx)
+            .history()
+            .and_then(|db| db.changes_before(before).ok())
+        else {
+            return div()
+                .p_3()
+                .child(if english {
+                    "History unavailable"
+                } else {
+                    "История недоступна"
+                })
+                .into_any_element();
+        };
+        let more = rows.len() > 50;
+        rows.truncate(50);
+        let last = rows.last().map(|r| r.id).unwrap_or_default();
+        let mut controls = h_flex().gap_2().p_1();
+        if !self.change_pages.is_empty() {
+            controls = controls.child(
+                Button::new("newer")
+                    .small()
+                    .label(crate::i18n::tr(cx, "Новее"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.change_pages.pop();
+                        cx.notify();
+                    })),
+            );
+        }
+        if more {
+            controls = controls.child(
+                Button::new("older")
+                    .small()
+                    .label(crate::i18n::tr(cx, "Ранее"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change_pages.push(last);
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut list = v_flex()
+            .id(("activity", self.change_pages.len()))
+            .flex_1()
+            .min_h_0()
+            .p_2()
+            .gap_2();
+        if rows.is_empty() {
+            list = list.child(crate::i18n::tr(cx, "Изменений пока нет"));
+        }
+        for row in rows {
+            let (ru, en) = match row.entity.as_str() {
+                "tags" => ("Тег", "Tag"),
+                "verse_tags" => ("Тег стиха", "Verse tag"),
+                "verse_comments" => ("Комментарий", "Comment"),
+                "annotations" => ("Выделение", "Highlight"),
+                "study_questions" => ("Вопрос", "Question"),
+                "chains" => ("Цепочка", "Chain"),
+                "notes" => ("Заметка", "Note"),
+                _ => ("Звено цепочки", "Chain node"),
+            };
+            let action = match row.action.as_str() {
+                "insert" => ("Добавление", "Added"),
+                "delete" => ("Удаление", "Deleted"),
+                _ => ("Изменение", "Edited"),
+            };
+            let title = if english {
+                format!("{en} · {}", action.1)
+            } else {
+                format!("{ru} · {}", action.0)
+            };
+            let address = row
+                .address
+                .map(|(b, c, v)| format!("{} {c}:{v} · ", self.book_label(BookNumber(b), cx)))
+                .unwrap_or_default();
+            list = list.child(
+                v_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(row.time),
+                    )
+                    .child(div().text_sm().child(title))
+                    .child(div().text_sm().child(format!("{address}{}", row.detail))),
+            );
+        }
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(controls)
+            .child(list.overflow_y_scrollbar())
+            .into_any_element()
+    }
+
     fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.section {
             Section::Search => self.search.clone().into_any_element(),
@@ -1565,6 +1681,7 @@ section_actions(cx)
             Section::Comments => self.render_comments(cx),
             Section::Chains => self.chains.clone().into_any_element(),
             Section::Questions => self.questions.clone().into_any_element(),
+            Section::Changes => self.render_changes(cx),
             Section::Tags => match &self.open_tag {
                 Some(_) => self.render_tag_verses(cx),
                 None => self.render_tags(cx),
@@ -1589,13 +1706,18 @@ impl Render for SidebarView {
             Section::Tags,
             Section::Chains,
             Section::Questions,
+            Section::Changes,
         ];
         if mobile {
             let selected = self.section;
             let weak = cx.weak_entity();
             let labels = menu.map(|item| (item, item.label(cx).to_string()));
             let selector = Button::new("mobile-sidebar-section-menu")
-                .w(px(148.))
+                .w(px(if selected == Section::Changes {
+                    222.
+                } else {
+                    148.
+                }))
                 .small()
                 .h(px(crate::design::TOUCH_TARGET))
                 .px_2()

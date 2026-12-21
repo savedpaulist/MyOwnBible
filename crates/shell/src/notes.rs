@@ -25,13 +25,21 @@ pub use notes_core::wikilink;
 /// Opaque application handle used by presentation code. The concrete index
 /// and its database remain private to the application/infrastructure layers.
 #[derive(Clone)]
-pub struct NotesHandle(Arc<NotesIndex>);
+pub struct NotesHandle(Arc<NotesIndex>, Option<Arc<app_state::db::StateDb>>);
 
 pub struct NotesSubscription {
     _token: notes_core::index::SubscriptionToken,
 }
 
 impl NotesHandle {
+    fn record(&self, action: &str, path: &str) {
+        if let Some(db) = &self.1 {
+            if let Err(error) = db.record_note(action, path) {
+                log::warn!("record note activity: {error:#}");
+            }
+        }
+    }
+
     pub fn same_storage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -48,7 +56,11 @@ impl NotesHandle {
 
 /// Current notes storage for UI use cases.
 pub fn current(services: &crate::services::AppServices) -> Option<NotesHandle> {
-    services.notes.read().clone().map(NotesHandle)
+    services
+        .notes
+        .read()
+        .clone()
+        .map(|index| NotesHandle(index, services.state_db.clone()))
 }
 
 /// Открыть индекс заметок и запустить watcher. Вызывается из bootstrap,
@@ -257,7 +269,9 @@ pub fn move_note(handle: &NotesHandle, relpath: &str, folder: &str) -> Result<No
             from: source,
             to: target,
         }])?;
-    open_note(handle, &slash_path(&target_relative))
+    let target = slash_path(&target_relative);
+    handle.record("update", &format!("{relpath} → {target}"));
+    open_note(handle, &target)
 }
 
 /// Permanently delete one note from the vault and immediately update the
@@ -273,6 +287,7 @@ pub fn delete_note(handle: &NotesHandle, relpath: &str) -> Result<()> {
     handle
         .0
         .apply_watch_events(vec![watcher::WatchEvent::Remove(absolute)])?;
+    handle.record("delete", relpath);
     Ok(())
 }
 
@@ -381,10 +396,13 @@ pub fn open_note(handle: &NotesHandle, relpath: &str) -> Result<NoteDocument> {
 pub fn save_note(handle: &NotesHandle, relpath: &str, body: &str) -> Result<()> {
     let index = &handle.0;
     let absolute = index.notes_dir().join(relpath);
-    {
+    let existed = {
         let _guard = crate::sync::NOTE_WRITE.lock();
+        let existed = absolute.exists();
         crate::sync::write_note(&absolute, body)?;
-    }
+        existed
+    };
+    handle.record(if existed { "update" } else { "insert" }, relpath);
     index.apply_watch_events(vec![watcher::WatchEvent::Upsert(absolute)])?;
     Ok(())
 }
@@ -407,6 +425,9 @@ pub fn save_note_if_current(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
         }
+    }
+    if expected != body {
+        handle.record("update", relpath);
     }
     // The source file is saved even if refreshing the rebuildable index fails.
     if let Err(error) = index.apply_watch_events(vec![watcher::WatchEvent::Upsert(absolute)]) {
@@ -528,6 +549,7 @@ mod tests {
         let base = crate::fixtures::services(modules_dir);
         let (notes, watcher) = init(&settings, &base.registry);
         crate::services::AppServices {
+            state_db: Some(app_state::db::StateDb::in_memory().unwrap()),
             settings: parking_lot::RwLock::new(settings),
             notes: parking_lot::RwLock::new(notes),
             _notes_watcher: parking_lot::Mutex::new(watcher),
@@ -541,7 +563,7 @@ mod tests {
         let vault_dir = tempfile::TempDir::new().unwrap();
         write_bible_module(modules.path());
         let services = services(modules.path(), vault_dir.path());
-        let index = NotesHandle(services.notes.read().clone().unwrap());
+        let index = current(&services).unwrap();
 
         // Создание → файл на диске, запись в индексе.
         let doc = create_note(&index, "Theology/Faith").unwrap();
@@ -555,6 +577,14 @@ mod tests {
             "# Вера\n\nТекст про веру и [[bible:Ин 3:16]].\n",
         )
         .unwrap();
+        let history = services
+            .history()
+            .unwrap()
+            .changes_before(i64::MAX)
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].action, "update");
+        assert_eq!(history[1].action, "insert");
         let hits = search_notes(&index, "веру").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].relpath, "Theology/Faith.md");
@@ -595,7 +625,7 @@ mod tests {
         let modules = tempfile::TempDir::new().unwrap();
         let vault_dir = tempfile::TempDir::new().unwrap();
         let services = services(modules.path(), vault_dir.path());
-        let index = NotesHandle(services.notes.read().clone().unwrap());
+        let index = current(&services).unwrap();
 
         create_folder(&index, "Богословие/Черновики").unwrap();
         let folders = list_folders(&index).unwrap();
@@ -661,7 +691,7 @@ mod tests {
         let modules = tempfile::TempDir::new().unwrap();
         let vault_dir = tempfile::TempDir::new().unwrap();
         let services = services(modules.path(), vault_dir.path());
-        let index = NotesHandle(services.notes.read().clone().unwrap());
+        let index = current(&services).unwrap();
         assert!(create_note(&index, "../outside").is_err());
         assert!(create_folder(&index, "/outside").is_err());
     }

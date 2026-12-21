@@ -1236,7 +1236,7 @@ impl SettingsPanel {
         let input = input.clone();
         let panel_for_apply = panel.clone();
         let panel_for_browse = panel.clone();
-        SettingItem::render(move |_options, _window, _cx| {
+        let field = SettingField::render(move |_options, _window, _cx| {
             let mobile = crate::mobile::is_mobile_layout();
             let panel = panel_for_apply.clone();
             let picker_panel = panel_for_browse.clone();
@@ -1344,7 +1344,9 @@ impl SettingsPanel {
                     .child(apply_button)
                     .into_any_element()
             }
-        })
+        });
+        let title = if is_notes { "Папка заметок" } else { "Папка модулей" };
+        SettingItem::new(crate::i18n::tr_static(title), field).layout(Axis::Vertical)
     }
 
     fn font_options(fonts: &[String], selected: &str) -> Vec<(SharedString, SharedString)> {
@@ -1959,7 +1961,7 @@ impl SettingsPanel {
                         .description(crate::i18n::tr(cx, "Изменение языка применяется сразу во всех окнах приложения.")),
                     ]),
                     SettingGroup::new()
-                        .title(crate::i18n::tr(cx, "Папки приложения"))
+                        .title(crate::i18n::tr(cx, "Загрузка модулей"))
                         .items([
                             SettingItem::render(|_options, _window, cx| {
                                 let mobile = crate::mobile::is_mobile_layout();
@@ -1992,10 +1994,14 @@ impl SettingsPanel {
                                         .into_any_element()
                                 }
                             }),
+                        ]),
+                    SettingGroup::new()
+                        .title(crate::i18n::tr(cx, "Пути хранения"))
+                        .items([
                             Self::path_item(
                                 &panel,
                                 &self.modules_dir_input,
-Directory::Modules,"apply-modules-dir",
+                                Directory::Modules, "apply-modules-dir",
                             )
                             .description(
                                 crate::i18n::tr(cx, "Папка с базами модулей MyBible (*.sqlite3). Выберите её через проводник или вставьте путь вручную."),
@@ -2003,7 +2009,7 @@ Directory::Modules,"apply-modules-dir",
                             Self::path_item(
                                 &panel,
                                 &self.notes_dir_input,
-Directory::Notes,"apply-notes-dir",
+                                Directory::Notes, "apply-notes-dir",
                             )
                             .description(
                                 crate::i18n::tr(cx, "Папка Markdown-хранилища (например, Obsidian). Пустое значение отключает заметки."),

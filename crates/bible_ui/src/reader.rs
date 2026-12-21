@@ -1834,6 +1834,8 @@ impl ReaderPanel {
             |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.navigator_search_text(cx);
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         ));
@@ -4612,7 +4614,12 @@ impl ReaderPanel {
                 div()
                     .px_3()
                     .pt_2()
-                    .child(Input::new(&navigator.text_search_input)),
+                    .child(Input::new(&navigator.text_search_input))
+                    .children(crate::search::history_rows(
+                        &navigator.text_search_input,
+                        cx,
+                        |this, _, cx| this.navigator_search_text(cx),
+                    )),
             )
             .child(
                 div()

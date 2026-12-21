@@ -408,7 +408,14 @@ impl StateDb {
             .find(|(kind, _)| kind == &key.kind)
             .map(|(_, table)| *table)
             .context("Неизвестный тип записи")?;
-        self.with(|db| compare_and_replace(db, table, key, expected, target))
+        self.with(|db| {
+            db.with_savepoint("apply_remote", || {
+                db.exec("INSERT INTO meta(key,value) VALUES ('sync_applying','1')")?()?;
+                let applied = compare_and_replace(db, table, key, expected, target)?;
+                db.exec("DELETE FROM meta WHERE key='sync_applying'")?()?;
+                Ok(applied)
+            })
+        })
     }
 }
 

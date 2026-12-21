@@ -1182,7 +1182,7 @@ impl AndroidWindow {
             state.ime_inset = ime;
             (Self::window_insets(&state), state.insets_callback.take())
         };
-        log::info!("insets set by host: {safe_area:?}, ime {ime} (physical px)");
+        log::debug!("insets set by host: {safe_area:?}, ime {ime} (physical px)");
         if let Some(mut cb) = cb {
             cb(insets);
             let mut state = self.state.lock();

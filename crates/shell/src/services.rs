@@ -111,6 +111,10 @@ pub struct AppServices {
 }
 
 impl AppServices {
+    pub fn history(&self) -> Option<&app_state::db::StateDb> {
+        self.state_db.as_deref()
+    }
+
     pub fn settings(&self) -> parking_lot::RwLockReadGuard<'_, Settings> {
         self.settings.read()
     }

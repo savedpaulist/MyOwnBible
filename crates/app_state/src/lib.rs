@@ -4,6 +4,7 @@
 pub mod annotations;
 pub mod chains;
 pub mod db;
+pub mod history;
 pub mod paths;
 pub mod questions;
 pub mod reading_plan;

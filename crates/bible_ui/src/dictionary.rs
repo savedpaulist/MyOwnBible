@@ -52,6 +52,7 @@ impl DictionaryBrowser {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr(cx, "Поиск по словарям"))
         });
+        crate::search::track_live(&input, cx);
         let query = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search(window, cx);
@@ -197,6 +198,7 @@ impl Render for DictionaryBrowser {
             .gap_2()
             .p_2()
             .child(Input::new(&self.input).small())
+            .children(crate::search::history_rows(&self.input, cx, Self::search))
             .child(
                 h_flex()
                     .items_center()

@@ -81,6 +81,19 @@ pub static NATIVE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Instead, the handlers set these flags and the main loop body
 /// processes them AFTER `poll_events` returns.
 static PAUSE_PENDING: AtomicBool = AtomicBool::new(false);
+// Java callbacks run on the UI thread. Only touch GPUI on the native loop.
+static IME_SAMPLE: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
+static IME_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeKeyboard(
+    _env: *mut c_void, _class: *mut c_void, height: i32, window_height: i32,
+) {
+    *IME_SAMPLE.lock().unwrap() = (height, window_height);
+    IME_PENDING.store(true, Ordering::Release);
+    super::frame_source::wake();
+}
+
 // Focus can change for a dialog without pausing the Activity.
 static BACK_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -1269,7 +1282,8 @@ pub fn run_event_loop(app: &AndroidApp) {
         let pending = [ &INIT_WINDOW_PENDING, &TERM_WINDOW_PENDING, &WINDOW_RESIZED_PENDING,
                         &CONFIG_CHANGED_PENDING, &PAUSE_PENDING, &RESUME_PENDING, &BACK_PENDING ]
             .iter().any(|flag| flag.load(Ordering::Relaxed));
-        let timeout = if pending {
+        let timeout = if pending || (IME_PENDING.load(Ordering::Acquire)
+            && PLATFORM.get().and_then(|p| p.primary_window()).is_some()) {
             Some(Duration::ZERO)
         } else if suspended {
             None
@@ -1320,6 +1334,7 @@ pub fn run_event_loop(app: &AndroidApp) {
 
         // 2. InitWindow — replace surface on existing renderer, or create new
         if INIT_WINDOW_PENDING.swap(false, Ordering::Relaxed) {
+            IME_PENDING.store(true, Ordering::Release);
             log::info!("deferred: InitWindow (iter={})", iteration);
             if let Some(platform) = PLATFORM.get() {
                 if let Some(native_window) = app.native_window() {
@@ -1380,6 +1395,8 @@ pub fn run_event_loop(app: &AndroidApp) {
 
         // 3. WindowResized
         if WINDOW_RESIZED_PENDING.swap(false, Ordering::Relaxed) {
+            // Recompute overlap even if the latest raw sample has not changed.
+            IME_PENDING.store(true, Ordering::Release);
             log::debug!("deferred: WindowResized");
             if let Some(platform) = PLATFORM.get() {
                 if let Some(win) = platform.primary_window() {
@@ -1428,6 +1445,13 @@ pub fn run_event_loop(app: &AndroidApp) {
         // Track active/focused state.
         if let Some(platform) = PLATFORM.get() {
             if let Some(win) = platform.primary_window() {
+                if IME_PENDING.swap(false, Ordering::AcqRel) {
+                    let (height, decor) = *IME_SAMPLE.lock().unwrap();
+                    // A legacy adjustResize surface may already end above the keyboard.
+                    let resized = (decor - win.bounds().size.height.0).max(0);
+                    crate::set_keyboard_height(height as f32 / win.scale_factor());
+                    win.set_insets(win.safe_area_insets(), (height - resized).max(0) as f32);
+                }
                 let is_active = win.is_active();
                 if BACK_PENDING.swap(false, Ordering::AcqRel) && is_active {
                     for action in [0, 1] {

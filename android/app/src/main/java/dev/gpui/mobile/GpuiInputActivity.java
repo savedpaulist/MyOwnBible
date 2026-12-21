@@ -54,11 +54,76 @@ public class GpuiInputActivity extends NativeActivity {
         }
         super.onCreate(state);
         watchInternet();
+        watchKeyboard();
         // Default priority lets the IME handle Back before the application.
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                     GpuiInputActivity::nativeBack);
+        }
+    }
+
+    private static native void nativeKeyboard(int height, int windowHeight);
+    private int lastIme = -1, lastHeight = -1;
+    private int imeAnimations;
+
+    private void reportKeyboard(int ime, int height) {
+        if (height <= 0 || (ime == lastIme && height == lastHeight)) return;
+        lastIme = ime;
+        lastHeight = height;
+        nativeKeyboard(ime, height);
+    }
+
+    private void watchKeyboard() {
+        android.view.View decor = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+            decor.setOnApplyWindowInsetsListener((view, insets) -> {
+                // Android dispatches the end state before the first animation frame.
+                if (imeAnimations == 0) {
+                    reportKeyboard(insets.getInsets(android.view.WindowInsets.Type.ime()).bottom,
+                            view.getHeight());
+                }
+                return view.onApplyWindowInsets(insets);
+            });
+            decor.setWindowInsetsAnimationCallback(new android.view.WindowInsetsAnimation.Callback(
+                    android.view.WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                @Override public void onPrepare(android.view.WindowInsetsAnimation animation) {
+                    if ((animation.getTypeMask() & android.view.WindowInsets.Type.ime()) != 0) {
+                        imeAnimations++;
+                    }
+                }
+
+                @Override public void onEnd(android.view.WindowInsetsAnimation animation) {
+                    if ((animation.getTypeMask() & android.view.WindowInsets.Type.ime()) != 0) {
+                        imeAnimations = Math.max(0, imeAnimations - 1);
+                        if (imeAnimations == 0) decor.requestApplyInsets();
+                    }
+                }
+
+                @Override public android.view.WindowInsets onProgress(android.view.WindowInsets insets,
+                        java.util.List<android.view.WindowInsetsAnimation> running) {
+                    reportKeyboard(insets.getInsets(android.view.WindowInsets.Type.ime()).bottom,
+                            decor.getHeight());
+                    return insets;
+                }
+            });
+            decor.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                if (b - t != oldB - oldT) v.requestApplyInsets();
+            });
+            decor.requestApplyInsets();
+        } else {
+            // Before API 30 adjustResize reports the unobscured display frame.
+            android.graphics.Rect visible = new android.graphics.Rect();
+            int[] location = new int[2];
+            decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                decor.getWindowVisibleDisplayFrame(visible);
+                decor.getLocationOnScreen(location);
+                int height = decor.getRootView().getHeight();
+                int covered = location[1] + height - visible.bottom;
+                reportKeyboard(covered > 80 * getResources().getDisplayMetrics().density
+                        ? covered : 0, height);
+            });
         }
     }
 
@@ -101,6 +166,7 @@ public class GpuiInputActivity extends NativeActivity {
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
             networkCallback = null;
         }
+        nativeKeyboard(0, 0);
         super.onDestroy();
     }
 

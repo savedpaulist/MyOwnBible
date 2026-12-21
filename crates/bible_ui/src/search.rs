@@ -227,6 +227,8 @@ impl SearchPanel {
             |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.run_search(window, cx);
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         ));
@@ -301,6 +303,7 @@ impl SearchPanel {
             self.search_mode.query(&raw_input)
         };
         let services = app_services_arc(cx);
+        remember(&services, &raw_input);
         let excluded = self.excluded_sources.clone();
         let excluded_books = self.excluded_books.clone();
         let corpus = self.corpus;
@@ -1177,6 +1180,7 @@ impl Render for SearchPanel {
                                     })),
                             ),
                     )
+                    .children(history_rows(&self.query_input, cx, Self::run_search))
                     // Row 2: source selection and reset.
                     .child(
                         h_flex()
@@ -1359,4 +1363,80 @@ fn expander_icon(open: bool) -> impl IntoElement {
         IconName::ChevronRight
     })
     .xsmall()
+}
+
+fn remember(services: &shell::services::AppServices, query: &str) {
+    if let Some(db) = services.history() {
+        if let Err(error) = db.remember_search(query) {
+            log::warn!("save search history: {error:#}");
+        }
+    }
+}
+
+/// Live filters run on every edit. Wait for a pause so intermediate letters
+/// don't become separate history rows. Enter or leaving the field commits now.
+pub(crate) fn track_live<T: 'static>(input: &Entity<InputState>, cx: &mut Context<T>) {
+    let mut pending = None;
+    cx.subscribe(input, move |_, input, event: &InputEvent, cx| {
+        let query = input.read(cx).value().trim().to_owned();
+        match event {
+            InputEvent::Change => {
+                let services = app_services_arc(cx);
+                let executor = cx.background_executor().clone();
+                pending = (!query.is_empty()).then(|| {
+                    executor.clone().spawn(async move {
+                        executor.timer(std::time::Duration::from_secs(1)).await;
+                        remember(&services, &query);
+                    })
+                });
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur if pending.take().is_some() => {
+                remember(&app_services_arc(cx), &query);
+            }
+            _ => {}
+        }
+    })
+    .detach();
+}
+
+/// Show the same unfiltered list everywhere. Only an explicit tap reruns a query.
+pub(crate) fn history_rows<T: 'static>(
+    input: &Entity<InputState>,
+    cx: &Context<T>,
+    run: fn(&mut T, &mut Window, &mut Context<T>),
+) -> Option<AnyElement> {
+    if !input.read(cx).value().trim().is_empty() {
+        return None;
+    }
+    let rows = app_services_arc(cx).history()?.recent_searches().ok()?;
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        v_flex()
+            .id("recent-searches")
+            .w_full()
+            .max_h(px(108.))
+            .children(rows.into_iter().enumerate().map(|(index, query)| {
+                let input = input.clone();
+                div()
+                    .id(("recent-query", index))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_2()
+                    .text_sm()
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().muted))
+                    .child(query.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        remember(&app_services_arc(cx), &query);
+                        input.update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+                        run(this, window, cx);
+                    }))
+            }))
+            .overflow_y_scrollbar()
+            .into_any_element(),
+    )
 }

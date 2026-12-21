@@ -70,6 +70,9 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod prompts;
 
+#[cfg(any(target_os = "android", test))]
+mod ime_pan;
+
 pub use a11y::A11ySubtreeBuilder;
 
 use self::a11y::A11y;
@@ -1235,6 +1238,8 @@ pub struct Window {
     /// This is used by `with_rem_size` to allow rendering an element tree with
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
+    #[cfg(target_os = "android")]
+    ime_pan: Pixels,
     pub(crate) viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
@@ -2362,6 +2367,8 @@ impl Window {
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
+            #[cfg(target_os = "android")]
+            ime_pan: px(0.),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
@@ -3723,6 +3730,8 @@ impl Window {
         // paint_range indices remain valid for reuse_paint on the next frame.
         // Search backwards to find the last Some entry, since reuse_paint may
         // have copied None slots from the previous frame. (Fixes #50456)
+        #[cfg(target_os = "android")]
+        let mut next_pan = px(0.);
         let focused_text_input = if let Some(mut input_handler) = self
             .next_frame
             .input_handlers
@@ -3731,11 +3740,34 @@ impl Window {
             .find_map(|h| h.take())
         {
             let accepts_text_input = input_handler.accepts_text_input(self, cx);
+            // Use the focused editor's painted caret, including its own scroll.
+            // Moving the root during prepaint keeps drawing and hit tests aligned.
+            #[cfg(target_os = "android")]
+            if accepts_text_input && self.insets().ime.bottom > px(0.) {
+                next_pan = self.ime_pan;
+                if let Some(caret) = input_handler.selected_bounds(self, cx) {
+                    let insets = self.insets();
+                    next_pan = px(ime_pan::offset(
+                        f32::from(caret.top())..f32::from(caret.bottom()),
+                        self.ime_pan.into(),
+                        self.viewport_size.height.into(),
+                        insets.ime.bottom.into(),
+                        insets.safe_area.top.into(),
+                    ));
+                }
+            }
             self.platform_window.set_input_handler(input_handler);
             self.focus.filter(|_| accepts_text_input)
         } else {
             None
         };
+        #[cfg(target_os = "android")]
+        if (next_pan - self.ime_pan).abs() >= px(0.5)
+            || (next_pan == px(0.) && self.ime_pan != px(0.))
+        {
+            self.ime_pan = next_pan;
+            self.on_next_frame(|window, _| window.refresh());
+        }
         self.apply_text_input_configuration(cx);
         let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
         if previous.is_some() != focused_text_input.is_some() {
@@ -3949,7 +3981,11 @@ impl Window {
             .as_mut()
             .unwrap()
             .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
-        root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+        #[cfg(not(target_os = "android"))]
+        let origin = Point::default();
+        #[cfg(target_os = "android")]
+        let origin = point(px(0.), -self.ime_pan);
+        root_element.prepaint_as_root(origin, root_size.into(), self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);

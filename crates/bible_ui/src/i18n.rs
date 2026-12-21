@@ -163,7 +163,14 @@ fn english(russian: &str) -> &str {
         "Русский" => "Russian",
         "Английский" => "English",
         "Язык" => "Language",
-        "Папки приложения" => "Application folders",
+        "Загрузка модулей" => "Download modules",
+        "Пути хранения" => "Storage paths",
+        "Папка модулей" => "Modules folder",
+        "Папка заметок" => "Notes folder",
+        "Последние изменения" => "Recent changes",
+        "Изменений пока нет" => "No changes yet",
+        "Ранее" => "Older",
+        "Новее" => "Newer",
         "Где скачать модули" => "Where to download modules",
         "Скачать модули MyBible, распаковать архивы и сложить файлы в одну папку." => {
             "Download MyBible modules, unpack the archives, and put the files in one folder."

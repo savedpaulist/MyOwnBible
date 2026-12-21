@@ -278,6 +278,7 @@ impl VersePicker {
         });
         let reference_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr_static("Рим 6:14")));
+        crate::search::track_live(&input, cx);
         let search_subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search(window, cx);
@@ -1122,6 +1123,11 @@ impl Render for VersePicker {
                     .is_none()
                     .then(|| Input::new(&self.input).small()),
             )
+            .children(if self.pending.is_none() {
+                crate::search::history_rows(&self.input, cx, Self::search)
+            } else {
+                None
+            })
             .children(
                 self.save_error
                     .clone()

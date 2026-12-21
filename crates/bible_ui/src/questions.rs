@@ -42,6 +42,7 @@ impl QuestionsPanel {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::tr_static("Поиск по вопросам и ответам…"))
         });
+        crate::search::track_live(&filter, cx);
         let filter_subscription = cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify());
         let services = app_services(cx);
         let available = shell::questions::available(services);
@@ -264,6 +265,9 @@ impl QuestionsPanel {
         v_flex()
             .gap_2()
             .child(Input::new(&self.filter))
+            .children(crate::search::history_rows(&self.filter, cx, |_, _, cx| {
+                cx.notify()
+            }))
             .child(
                 Button::new("new-question")
                     .small()
