@@ -524,6 +524,11 @@ impl SidebarView {
             return false;
         }
         match self.section {
+            Section::Search => {
+                return self
+                    .search
+                    .update(cx, |search, cx| search.close_mobile_sources(cx));
+            }
             Section::Comments if self.commentary_module.is_some() => {
                 self.close_commentary_module(cx)
             }

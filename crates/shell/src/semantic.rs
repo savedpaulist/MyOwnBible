@@ -3,7 +3,7 @@ use crate::{
     search::{SearchHit, SearchResultsViewModel},
     services::AppServices,
 };
-pub use ai_search::{Download, SIZE, installed, loaded, progress, start};
+pub use ai_search::{Download, SIZE, URL, installed, loaded, progress, start};
 use anyhow::Result;
 use bible_domain::{
     ids::{BookNumber, ModuleId, VerseRef},

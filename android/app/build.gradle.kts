@@ -2,6 +2,14 @@ plugins {
     id("com.android.application")
 }
 
+// Include only the SAF bridge used by gpui-mobile's prompt_for_paths.
+val pickerSources = tasks.register<Sync>("prepareGpuiPathPicker") {
+    from("../../vendor/gpui-mobile/example/android/gradle/app/src/main/java") {
+        include("dev/gpui/mobile/GpuiPathPicker.java")
+    }
+    into(layout.buildDirectory.dir("generated/gpuiPicker"))
+}
+
 android {
     namespace = "com.bibleown.mobile"
     compileSdk = 35
@@ -45,6 +53,7 @@ android {
     }
 
     sourceSets.getByName("main") {
+        java.srcDir(layout.buildDirectory.dir("generated/gpuiPicker").get().asFile)
         jniLibs.srcDirs("src/main/jniLibs")
     }
 
@@ -63,3 +72,5 @@ android {
     }
 }
 
+
+tasks.named("preBuild") { dependsOn(pickerSources) }

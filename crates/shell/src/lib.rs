@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod chains;
 pub mod interlinear;
 pub mod layout;
+pub mod module_import;
 pub mod navigation;
 pub mod note_buffer;
 pub mod note_markup;

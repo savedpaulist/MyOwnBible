@@ -28,3 +28,20 @@ pub fn safe_area_top() -> f32 {
         0.0
     }
 }
+
+pub(crate) fn quit(cx: &gpui_kit::App) {
+    #[cfg(target_os = "android")]
+    {
+        // GPUI's shutdown callback needs an exclusive App borrow. Queue it
+        // outside the click handler so Android can finish the native loop.
+        cx.foreground_executor()
+            .spawn(async {
+                if let Some(platform) = gpui_mobile::android::jni::platform() {
+                    platform.quit();
+                }
+            })
+            .detach();
+    }
+    #[cfg(not(target_os = "android"))]
+    cx.quit();
+}

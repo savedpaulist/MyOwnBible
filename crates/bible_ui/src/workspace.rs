@@ -169,7 +169,7 @@ impl WorkspaceView {
                                     Button::new("exit")
                                         .primary()
                                         .label(crate::i18n::tr_static("Выйти"))
-                                        .on_click(|_, _, cx| cx.quit()),
+                                        .on_click(|_, _, cx| crate::mobile::quit(cx)),
                                 ),
                         )
                 });

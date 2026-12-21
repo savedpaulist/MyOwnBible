@@ -975,7 +975,7 @@ fn scan_modules_tree(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// Классификация модуля по набору таблиц и info (перенесено из форка).
-fn classify_module(path: &Path) -> Result<ModuleMeta> {
+pub fn classify_module(path: &Path) -> Result<ModuleMeta> {
     let id = path
         .file_stem()
         .and_then(OsStr::to_str)

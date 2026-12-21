@@ -108,6 +108,7 @@ fn group_info<T>(group: &shell::search::SearchModuleGroup<T>) -> (&ModuleId, Opt
 pub struct SearchPanel {
     focus_handle: FocusHandle,
     query_input: Entity<InputState>,
+    mobile_sources_open: bool,
     excluded_sources: BTreeSet<ModuleId>,
     source_categories: BTreeSet<&'static str>,
     excluded_books: BTreeSet<BookNumber>,
@@ -141,7 +142,6 @@ impl Render for SearchSourcesWindow {
         let picker = self
             .panel
             .update(cx, |panel, cx| panel.render_source_picker(cx));
-        let mobile = crate::mobile::is_mobile_layout();
         crate::panel_window::frame(
             "Источники и книги поиска",
             "close-mobile-search-sources",
@@ -151,8 +151,7 @@ impl Render for SearchSourcesWindow {
             div()
                 .flex_1()
                 .min_h_0()
-                .when(mobile, |content| content.p_2())
-                .when(!mobile, |content| content.p_3())
+                .p_3()
                 .child(picker)
                 .overflow_y_scrollbar(),
         )
@@ -238,6 +237,7 @@ impl SearchPanel {
             &navigation::bus(cx),
             window,
             |this, _, event: &navigation::SearchExecute, window, cx| {
+                this.close_mobile_sources(cx);
                 let query = event.query.clone();
                 this.set_ai(false, window, cx); // Explicit word and Strong commands always use text search.
                 this.corpus = Corpus::All;
@@ -266,6 +266,7 @@ impl SearchPanel {
         Self {
             focus_handle: cx.focus_handle(),
             query_input,
+            mobile_sources_open: false,
             excluded_sources: BTreeSet::new(),
             source_categories: BTreeSet::new(),
             excluded_books: BTreeSet::new(),
@@ -536,6 +537,16 @@ impl SearchPanel {
                     .child(div().flex_shrink_0().child(checkbox)),
             )
     }
+
+    pub(crate) fn close_mobile_sources(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.mobile_sources_open {
+            return false;
+        }
+        self.mobile_sources_open = false;
+        cx.notify();
+        true
+    }
+
     fn render_source_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let mobile = crate::mobile::is_mobile_layout();
         let modules = app_services_arc(cx).modules();
@@ -1105,6 +1116,34 @@ impl Panel for SearchPanel {
 
 impl Render for SearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.mobile_sources_open {
+            let title = crate::i18n::tr(cx, "Источники и книги поиска");
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .track_focus(&self.focus_handle)
+                .child(
+                    crate::panel_window::toolbar(title, cx).child(
+                        Button::new("close-mobile-search-sources")
+                            .ghost()
+                            .w(px(crate::design::TOUCH_TARGET))
+                            .h(px(crate::design::TOUCH_TARGET))
+                            .icon(gpui_kit::assets::IconName::X)
+                            .accessibility_label(crate::i18n::tr(cx, "Закрыть"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_mobile_sources(cx);
+                            })),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_2()
+                        .child(self.render_source_picker(cx))
+                        .overflow_y_scrollbar(),
+                );
+        }
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -1148,8 +1187,14 @@ impl Render for SearchPanel {
                                 Button::new("search-sources")
                                     .xsmall()
                                     .label(crate::i18n::tr(cx, "Источники"))
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        open_sources_window(cx.entity(), cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if crate::mobile::is_mobile_layout() {
+                                            this.mobile_sources_open = true;
+                                            this.focus_handle.focus(window, cx);
+                                            cx.notify();
+                                        } else {
+                                            open_sources_window(cx.entity(), cx);
+                                        }
                                     })),
                             )
                             .child(div().flex_1())

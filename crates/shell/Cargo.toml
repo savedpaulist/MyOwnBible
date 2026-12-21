@@ -21,6 +21,7 @@ parking_lot.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 chrono.workspace = true
 tempfile = "3"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
 walkdir = "2"
 base64 = "0.22"
 sha2 = "0.10"

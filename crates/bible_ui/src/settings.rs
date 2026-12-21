@@ -56,6 +56,24 @@ fn last_save_status() -> Option<String> {
         .and_then(|status| status.clone())
 }
 
+// Android's SAF bridge returns a private cache copy. Desktop pickers return
+// the user's original path, which must never be removed.
+struct PickedFile(std::path::PathBuf);
+
+#[cfg(target_os = "android")]
+impl Drop for PickedFile {
+    fn drop(&mut self) {
+        if let Some(parent) = self.0.parent()
+            && parent
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("gpui-import-"))
+        {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
 pub struct SettingsPanel {
     focus_handle: FocusHandle,
     modules_dir_input: Entity<InputState>,
@@ -1658,22 +1676,109 @@ impl SettingsPanel {
         ])
     }
 
-    fn ai_item() -> SettingItem {
-        SettingItem::render(|_, _, cx| {
+    fn pick_import(panel: WeakEntity<Self>, model: bool, cx: &mut App) {
+        let prompt = if model {
+            "Установить модель из файла"
+        } else {
+            "Добавить модуль вручную из файлов"
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(crate::i18n::tr(cx, prompt)),
+        });
+        cx.spawn(async move |cx| {
+            let status = |cx: &mut AsyncApp, text: String| {
+                let _ = panel.update(cx, |this, cx| {
+                    this.status = Some(text);
+                    cx.notify();
+                });
+            };
+            let source = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => PickedFile(path),
+                    None => return,
+                },
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => return status(cx, crate::i18n::message("Не удалось открыть проводник: {}", e)),
+                Err(_) => return status(cx, crate::i18n::tr_static("Диалог выбора папки закрылся без результата.").into()),
+            };
+            if model {
+                cx.update(|cx| Self::start_ai(Some(source), cx));
+                return;
+            }
+            status(cx, crate::i18n::tr_static("Добавление модуля…").into());
+            let dir = cx.update(|cx| app_services(cx).settings().modules_dir.clone());
+            let result = cx.background_executor().spawn(async move {
+                let count = shell::module_import::import(&source.0, &dir)?;
+                Ok::<_, anyhow::Error>((count, dir))
+            }).await;
+            let message = match result {
+                Ok((count, dir)) => {
+                    cx.update(|cx| crate::module_events::wake(cx));
+                    crate::i18n::pair("Скопировано модулей: {}. Папка: {}. Исходный файл можно удалить из «Загрузок».", count, dir.display())
+                }
+                Err(error) => crate::i18n::message("Не удалось добавить модуль: {}", format_args!("{error:#}")),
+            };
+            status(cx, message);
+        }).detach();
+    }
+
+    fn start_ai(source: Option<PickedFile>, cx: &mut App) {
+        use shell::semantic::{self, Download};
+        let dir = app_services(cx).settings().modules_dir.clone();
+        if !semantic::start(dir.clone(), source.as_ref().map(|file| file.0.clone())) {
+            return;
+        }
+        cx.refresh_windows();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let (state, _) = semantic::progress(&dir);
+                cx.update(|cx| {
+                    if matches!(state, Download::Done)
+                        && app_services(cx).settings().modules_dir == dir
+                        && Self::persist_settings(cx, |s| s.ai_search = true)
+                    {
+                        navigation::notify_settings_changed(cx);
+                    }
+                    cx.refresh_windows();
+                });
+                if !matches!(state, Download::Running) {
+                    break;
+                }
+            }
+            drop(source);
+        })
+        .detach();
+    }
+
+    fn ai_item(panel: WeakEntity<Self>) -> SettingItem {
+        SettingItem::render(move |_, _, cx| {
             use shell::semantic::{self, Download};
             let dir = app_services(cx).settings().modules_dir.clone();
             let (state, bytes) = semantic::progress(&dir);
             let busy = matches!(state, Download::Running);
             let installed = semantic::installed(&dir);
-            let activate = installed && !app_services(cx).settings().ai_search;
+            let activate = installed && !app_services(cx).settings().ai_search && bytes == 0;
             let text = match state {
-                Download::Running => format!("{:.1} / {:.1} MB", bytes as f64 / 1e6, semantic::SIZE as f64 / 1e6),
+                Download::Running => crate::i18n::tr(cx, "Загрузка модели AI…").to_string(),
                 Download::Failed(e) => format!("{} · {e}", crate::i18n::tr(cx, "Ошибка загрузки")),
-                _ if installed => crate::i18n::tr(cx, "Установлено. Переключатель AI находится в панели поиска.").to_string(),
-                _ => crate::i18n::tr(cx, "331,5 МБ с GitHub. Поиск работает без интернета.").to_string(),
+                _ if installed => crate::i18n::tr(
+                    cx,
+                    "Установлено. Переключатель AI находится в панели поиска.",
+                )
+                .to_string(),
+                _ => crate::i18n::tr(cx, "331,5 МБ с GitHub. Поиск работает без интернета.")
+                    .to_string(),
             };
             let label = if busy {
                 "Скачивание…"
+            } else if bytes > 0 {
+                "Продолжить загрузку"
             } else if activate {
                 "Включить AI-поиск"
             } else if installed {
@@ -1681,46 +1786,101 @@ impl SettingsPanel {
             } else {
                 "Включить AI-поиск, скачать модель и векторы"
             };
-            let button = Button::new("download-ai-search")
-                .small()
-                .disabled(busy)
-                .label(crate::i18n::tr(cx, label))
-                .on_click(move |_, _, cx| {
-                    let dir = app_services(cx).settings().modules_dir.clone();
-                    if activate && semantic::installed(&dir) {
-                        if Self::persist_settings(cx, |s| s.ai_search = true) {
-                            navigation::notify_settings_changed(cx);
-                            cx.refresh_windows();
-                        }
-                        return;
-                    }
-                    semantic::start(dir.clone());
-                    cx.refresh_windows();
-                    cx.spawn(async move |cx| {
-                        loop {
-                            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-                            let (state, _) = semantic::progress(&dir);
-                            cx.update(|cx| {
-                                if matches!(state, Download::Done) && app_services(cx).settings().modules_dir == dir {
-                                    if Self::persist_settings(cx, |s| s.ai_search = true) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                }
+            let mobile = crate::mobile::is_mobile_layout();
+            let action = |id: &'static str, label: &'static str| {
+                Button::new(id)
+                    .small()
+                    .when(mobile, |b| b.w_full().h(px(44.)))
+                    .label(crate::i18n::tr(cx, label))
+            };
+            let button =
+                action("download-ai-search", label)
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| {
+                        let dir = app_services(cx).settings().modules_dir.clone();
+                        if activate && semantic::installed(&dir) {
+                            if Self::persist_settings(cx, |s| s.ai_search = true) {
+                                navigation::notify_settings_changed(cx);
                                 cx.refresh_windows();
-                            });
-                            if !matches!(state, Download::Running) { break; }
+                            }
+                            return;
                         }
-                    }).detach();
-                });
-            v_flex().w_full().min_w_0().gap_2()
+                        Self::start_ai(None, cx);
+                    });
+            let picker = panel.clone();
+            let copy = panel.clone();
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
                 .child(button)
-                .when(busy, |row| row.child(
-                    div().w_full().h(px(6.)).rounded_full().overflow_hidden().bg(cx.theme().muted)
-                        .child(div().h_full().w(relative(bytes as f32 / semantic::SIZE as f32)).bg(cx.theme().primary))
-                ))
-                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(text))
-                .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                    .child(dir.join("AI-search").display().to_string()))
+                .when(bytes > 0, |row| {
+                    row.child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(bytes as f32 / semantic::SIZE as f32))
+                                    .bg(cx.theme().primary),
+                            ),
+                    )
+                    .child(div().text_sm().child(format!(
+                        "{:.1} / {:.1} MB",
+                        bytes as f64 / 1e6,
+                        semantic::SIZE as f64 / 1e6
+                    )))
+                })
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            action("manual-ai", "Скачать вручную")
+                                .outline()
+                                .on_click(|_, _, cx| cx.open_url(semantic::URL)),
+                        )
+                        .child(
+                            action("copy-ai-link", "Скопировать ссылку")
+                                .outline()
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        semantic::URL.to_owned(),
+                                    ));
+                                    let _ = copy.update(cx, |this, cx| {
+                                        this.status = Some(
+                                            crate::i18n::tr_static("Ссылка скопирована").into(),
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            action("import-ai", "Установить модель из файла")
+                                .outline()
+                                .disabled(busy)
+                                .on_click(move |_, _, cx| {
+                                    Self::pick_import(picker.clone(), true, cx)
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(dir.join("AI-search").display().to_string()),
+                )
                 .into_any_element()
         })
     }
@@ -1810,7 +1970,7 @@ impl SettingsPanel {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(crate::i18n::tr(
                                         cx,
-                                        "Скачать модули MyBible, распаковать архивы и сложить файлы в одну папку.",
+                                        "Скачайте модули MyBible и выберите файл ZIP или SQLite3.",
                                     ));
                                 let button = Button::new("download-modules-link")
                                     .small()
@@ -1819,7 +1979,18 @@ impl SettingsPanel {
                                     .on_click(|_, _, cx| {
                                         cx.open_url("https://www.ph4.ru/b4_1.php")
                                     });
-action_row(mobile,description,button)
+                                action_row(mobile,description,button)
+                            }),
+                            SettingItem::render({
+                                let picker = panel.clone();
+                                move |_, _, cx| {
+                                    let picker = picker.clone();
+                                    Button::new("import-module").small()
+                                        .when(crate::mobile::is_mobile_layout(), |b| b.w_full().h(px(44.)))
+                                        .label(crate::i18n::tr(cx, "Добавить модуль вручную из файлов"))
+                                        .on_click(move |_, _, cx| Self::pick_import(picker.clone(), false, cx))
+                                        .into_any_element()
+                                }
                             }),
                             Self::path_item(
                                 &panel,
@@ -1840,7 +2011,7 @@ Directory::Notes,"apply-notes-dir",
                         ]),
                     SettingGroup::new()
                         .title(crate::i18n::tr(cx, "AI-поиск"))
-                        .items([Self::ai_item()]),
+                        .items([Self::ai_item(panel.clone())]),
                     SettingGroup::new()
                         .title(crate::i18n::tr(cx, "Поисковый индекс"))
                         .items([SettingItem::render(|_options, _window, cx| {

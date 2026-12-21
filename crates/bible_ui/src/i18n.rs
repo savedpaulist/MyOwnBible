@@ -103,6 +103,16 @@ pub fn error_message(error: &str) -> String {
 
 fn english(russian: &str) -> &str {
     match russian {
+        "Продолжить загрузку" => "Resume download",
+        "Скачать вручную" => "Download manually",
+        "Скопировать ссылку" => "Copy link",
+        "Ссылка скопирована" => "Link copied",
+        "Установить модель из файла" => "Install model from file",
+        "Добавить модуль вручную из файлов" => "Add module from files",
+        "Скачайте модули MyBible и выберите файл ZIP или SQLite3." => "Download MyBible modules and select a ZIP or SQLite3 file.",
+        "Добавление модуля…" => "Adding module…",
+        "Скопировано модулей: {}. Папка: {}. Исходный файл можно удалить из «Загрузок»." => "Modules copied: {}. Folder: {}. You can delete the original file from Downloads.",
+        "Не удалось добавить модуль: {}" => "Could not add module: {}",
         "Включить AI-поиск" => "Enable AI search",
         "Опишите стих своими словами…" => "Describe the verse in your own words…",
         "AI-поиск" => "AI search",

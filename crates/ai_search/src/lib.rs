@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 const NAME: &str = "e5-base-int8-v1.bin";
-const URL: &str =
+pub const URL: &str =
     "https://github.com/savedpaulist/MyOwnBible/releases/download/ai-search-v1/e5-base-int8-v1.bin";
 pub const SIZE: u64 = 331504604;
 const HASH: &str = "7ffc0db0cee9f501fbce91713dcfa15c499215c2cc91bc33b21300f3cb8beebd";
@@ -122,24 +122,36 @@ pub enum Download {
 }
 static DOWNLOAD: Mutex<(PathBuf, Download)> = Mutex::new((PathBuf::new(), Download::Idle));
 static PROGRESS: AtomicU64 = AtomicU64::new(0);
+fn partial(dir: &Path) -> PathBuf {
+    path(dir).with_extension("bin.part")
+}
+
 pub fn progress(dir: &Path) -> (Download, u64) {
     let state = DOWNLOAD.lock().unwrap();
-    if state.0 != dir {
-        return (Download::Idle, 0);
-    }
-    (state.1.clone(), PROGRESS.load(Ordering::Relaxed))
+    let status = if state.0 == dir {
+        state.1.clone()
+    } else {
+        Download::Idle
+    };
+    let bytes = if matches!(status, Download::Running) {
+        PROGRESS.load(Ordering::Relaxed)
+    } else {
+        partial(dir).metadata().map_or(0, |m| m.len().min(SIZE))
+    };
+    (status, bytes)
 }
-pub fn start(dir: PathBuf) {
+
+pub fn start(dir: PathBuf, source: Option<PathBuf>) -> bool {
     let mut state = DOWNLOAD.lock().unwrap();
     if matches!(state.1, Download::Running) {
-        return;
+        return false;
     }
     *state = (dir.clone(), Download::Running);
     PROGRESS.store(0, Ordering::Relaxed);
     if let Err(e) = std::thread::Builder::new()
         .name("ai-download".into())
         .spawn(move || {
-            let result = install(&dir);
+            let result = install(&dir, source.as_deref());
             DOWNLOAD.lock().unwrap().1 = match result {
                 Ok(()) => Download::Done,
                 Err(e) => Download::Failed(format!("{e:#}")),
@@ -148,52 +160,195 @@ pub fn start(dir: PathBuf) {
     {
         state.1 = Download::Failed(e.to_string());
     }
+    true
 }
-fn install(dir: &Path) -> Result<()> {
-    ensure!(
-        dir.is_dir() && !dir.as_os_str().is_empty(),
-        "Select a modules folder first"
-    );
+
+fn install(dir: &Path, source: Option<&Path>) -> Result<()> {
+    ensure!(!dir.as_os_str().is_empty(), "Select a modules folder first");
     let dest = path(dir);
     let parent = dest.parent().unwrap();
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let mut response = reqwest::Client::builder()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(3600))
-            .user_agent("MyOwnBible/AI-search-v1")
-            .build()?
-            .get(URL)
-            .send()
-            .await?
-            .error_for_status()?;
-        if let Some(len) = response.content_length() {
-            ensure!(len == SIZE, "Unexpected AI bundle size: {len}")
+    let part = partial(dir);
+    if let Some(source) = source {
+        let mut input = File::open(source)?;
+        ensure!(
+            input.metadata()?.len() == SIZE,
+            "Неверный размер файла модели"
+        );
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::copy(&mut input, &mut tmp)?;
+        verify(tmp.path())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dest).context("AI-search: install")?;
+        let _ = fs::remove_file(part);
+        return Ok(());
+    }
+
+    ensure!(!part.is_symlink(), "Invalid AI download path");
+    let mut file = File::options().create(true).append(true).open(&part)?;
+    let offset = file.metadata()?.len();
+    PROGRESS.store(offset.min(SIZE), Ordering::Relaxed);
+    if offset < SIZE {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let client = reqwest::Client::builder()
+                .https_only(true)
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(60))
+                .user_agent("MyOwnBible/AI-search-v1")
+                .build()?;
+            download(&client, URL, &mut file, offset, SIZE).await
+        })?;
+    }
+    file.sync_all()?;
+    drop(file);
+    if let Err(error) = verify(&part) {
+        // Keep interrupted transfers, but never retry a corrupt complete file.
+        if error.downcast_ref::<std::io::Error>().is_none() {
+            fs::remove_file(&part)?;
         }
-        let mut hash = Sha256::new();
-        let mut n = 0;
-        while let Some(chunk) = response.chunk().await? {
-            n += chunk.len() as u64;
-            ensure!(n <= SIZE, "Unexpected AI bundle size");
-            tmp.write_all(&chunk)?;
-            hash.update(&chunk);
-            PROGRESS.store(n, Ordering::Relaxed);
+        return Err(error);
+    }
+    fs::rename(part, dest).context("AI-search: install")?;
+    Ok(())
+}
+
+fn verify(path: &Path) -> Result<()> {
+    let mut hash = Sha256::new();
+    let n = std::io::copy(&mut File::open(path)?, &mut hash)?;
+    validate(hash, n)
+}
+
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    file: &mut File,
+    offset: u64,
+    size: u64,
+) -> Result<()> {
+    use reqwest::{StatusCode, header};
+    let mut request = client.get(url);
+    if offset > 0 {
+        request = request.header(header::RANGE, format!("bytes={offset}-"));
+    }
+    let mut response = request.send().await?.error_for_status()?;
+    let mut n = match response.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            let expected = format!("bytes {offset}-{}/{}", size - 1, size);
+            ensure!(
+                response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .is_some_and(|v| v == expected.as_str()),
+                "Unexpected AI download range"
+            );
+            offset
         }
-        validate(hash, n)
-    })?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dest).context("AI-search: install")?;
+        StatusCode::OK => 0,
+        other => anyhow::bail!("Unexpected AI download status: {other}"),
+    };
+    if let Some(len) = response.content_length() {
+        ensure!(len == size - n, "Unexpected AI bundle size: {len}");
+    }
+    // A server ignoring Range sends the full body. Never append it to the prefix.
+    if n == 0 && offset > 0 {
+        file.set_len(0)?;
+    }
+    while let Some(chunk) = response.chunk().await? {
+        n += chunk.len() as u64;
+        ensure!(n <= size, "Unexpected AI bundle size");
+        file.write_all(&chunk)?;
+        PROGRESS.store(n, Ordering::Relaxed);
+    }
+    ensure!(n == size, "Incomplete AI download");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn transfer(file: &mut File, response: &'static str) -> Result<()> {
+        use std::{io::Read, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/bundle", listener.local_addr()?);
+        let offset = file.metadata()?.len();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap().to_lowercase();
+            if offset > 0 {
+                assert!(request.contains(&format!("range: bytes={offset}-\r\n")));
+            }
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()?;
+                download(&client, &url, file, offset, 6).await
+            });
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn resumes_after_disconnect_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let part = partial(root.path());
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(&part)
+            .unwrap();
+        assert!(transfer(&mut file, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc").is_err());
+        drop(file);
+        assert_eq!(progress(root.path()).1, 3);
+        let mut file = File::options().append(true).open(&part).unwrap();
+        transfer(&mut file, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef").unwrap();
+        assert_eq!(fs::read(part).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn rejects_wrong_range_and_handles_full_response() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"abc").unwrap();
+        let mut output = File::options().append(true).open(file.path()).unwrap();
+        assert!(transfer(&mut output, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/6\r\nContent-Length: 3\r\n\r\nabc").is_err());
+        assert_eq!(fs::read(file.path()).unwrap(), b"abc");
+        transfer(
+            &mut output,
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nABCDEF",
+        )
+        .unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), b"ABCDEF");
+    }
+
+    #[test]
+    fn invalid_manual_file_preserves_installed_and_partial_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::create_dir_all(path(dir).parent().unwrap()).unwrap();
+        fs::write(path(dir), b"existing").unwrap();
+        fs::write(partial(dir), b"progress").unwrap();
+        let source = dir.join("wrong.bin");
+        fs::write(&source, b"wrong").unwrap();
+        assert!(install(dir, Some(&source)).is_err());
+        assert_eq!(fs::read(path(dir)).unwrap(), b"existing");
+        assert_eq!(fs::read(partial(dir)).unwrap(), b"progress");
+    }
+
     #[test]
     fn invalid_bundle_rejected() {
         let d = tempfile::tempdir().unwrap();
@@ -231,7 +386,7 @@ mod tests {
     #[ignore = "requires a network connection and public release"]
     fn download_release() {
         let dir = PathBuf::from(std::env::var("MOB_AI_MODULES").unwrap());
-        install(&dir).unwrap();
+        install(&dir, None).unwrap();
         assert!(installed(&dir));
         assert_eq!(PROGRESS.load(Ordering::Relaxed), SIZE);
     }
