@@ -185,6 +185,12 @@ fn destination(
     }
 }
 
+pub fn wiki_url(raw: &str, relpath: &str, services: &crate::AppServices) -> Option<String> {
+    let wiki = wikilink::scan(raw).into_iter().next()?;
+    let target = destination(&wiki.target, relpath, &note_targets(services), services)?;
+    article::link_target_to_url(&target)
+}
+
 pub fn preview_source(raw: &str, relpath: &str, services: &crate::AppServices) -> String {
     let links = wikilink::scan(raw);
     let notes = if links

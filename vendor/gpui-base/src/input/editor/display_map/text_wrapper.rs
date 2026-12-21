@@ -354,6 +354,7 @@ pub(crate) struct TextWrapper {
     /// The lines by split \n
     pub(crate) lines: SumTree<LineItem>,
 
+    block_rows: Rc<std::collections::BTreeMap<String, usize>>,
     inline_metrics: Rc<[(Range<usize>, Pixels)]>,
     /// Exact native widths avoid reshaping the same prefix when a drag crosses wrap thresholds.
     width_measurements: Rc<std::cell::RefCell<WidthMeasurements>>,
@@ -371,6 +372,7 @@ impl TextWrapper {
             wrapping_indent: WrappingIndent::default(),
             tab_size: TabSize::default().tab_size,
             lines: SumTree::new(&()),
+            block_rows: Rc::default(),
             inline_metrics: Rc::from([]),
             width_measurements: Rc::default(),
             _initialized: false,
@@ -636,6 +638,19 @@ impl TextWrapper {
             .collect();
     }
 
+    pub(crate) fn set_block_rows(
+        &mut self,
+        rows: Rc<std::collections::BTreeMap<String, usize>>,
+        cx: &mut App,
+    ) -> bool {
+        if self.block_rows == rows {
+            return false;
+        }
+        self.block_rows = rows;
+        self.update_all(&self.text.clone(), cx);
+        true
+    }
+
     pub(crate) fn set_inline_metrics(
         &mut self,
         metrics: Rc<[(Range<usize>, Pixels)]>,
@@ -804,6 +819,12 @@ impl TextWrapper {
                 wrapped_lines.push(prev_boundary_ix..line.len());
             }
 
+            if !self.block_rows.is_empty()
+                && let Some(&count) = self.block_rows.get(&line.to_string())
+            {
+                // A widget consumes vertical space but no source bytes.
+                wrapped_lines.extend((0..count).map(|_| line.len()..line.len()));
+            }
             new_lines.push(LineItem {
                 len: line.len(),
                 indent: indent_chars,

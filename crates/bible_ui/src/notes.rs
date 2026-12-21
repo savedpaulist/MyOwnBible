@@ -464,7 +464,7 @@ pub(crate) fn backlinks<T: 'static>(
     if hits.is_empty() {
         list = list.child(
             div()
-                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .text_size(px(12.))
                 .text_color(theme.muted_foreground)
                 .child(crate::i18n::tr_static("Обратных ссылок нет.")),
         );
@@ -490,13 +490,13 @@ pub(crate) fn backlinks<T: 'static>(
                 .hover(|style| style.bg(theme.list_hover))
                 .child(
                     div()
-                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                        .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                        .text_size(px(12.))
                         .text_color(theme.muted_foreground)
                         .child(snippet),
                 )
@@ -511,7 +511,7 @@ pub(crate) fn backlinks<T: 'static>(
         .child(
             div()
                 .pb_1()
-                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
                 .child(crate::i18n::tr_static("Обратные ссылки")),
@@ -563,7 +563,7 @@ pub(crate) fn note_header<T: 'static>(
         )
         .child(
             div()
-                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .text_size(px(12.))
                 .text_color(theme.muted_foreground)
                 .child(status),
         )
@@ -584,7 +584,7 @@ pub(crate) fn conflict_banner<T: NoteHost>(
             div()
                 .flex_auto()
                 .min_w_0()
-                .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
+                .text_size(px(12.))
                 .child(crate::i18n::tr_static(
                     "Файл изменён на диске (внешняя правка).",
                 )),

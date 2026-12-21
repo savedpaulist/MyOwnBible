@@ -35,6 +35,8 @@ pub struct OpenBook {
     pub chapter: Option<u16>,
     /// None — начало главы.
     pub verse: Option<u16>,
+    /// Zero-based word within this verse. Independent of user annotations.
+    pub highlight_word: Option<u32>,
 }
 impl OpenBook {
     pub fn at(
@@ -48,6 +50,7 @@ impl OpenBook {
             book,
             chapter: Some(chapter),
             verse: verse.into(),
+            highlight_word: None,
         }
     }
 }
@@ -84,6 +87,19 @@ pub struct WordSelected {
 }
 
 pub struct WordCleared;
+
+pub(crate) struct FocusComment {
+    pub verse: VerseActivated,
+    pub word: Option<u32>,
+    pub id: String,
+}
+impl EventEmitter<FocusComment> for Navigation {}
+
+pub(crate) fn focus_comment(cx: &mut App, event: FocusComment) {
+    request_open_verse_section(cx, VerseSection::Notes);
+    // Let the workspace create the context panel before delivering its target.
+    cx.defer(move |cx| bus(cx).update(cx, |_, cx| cx.emit(event)));
+}
 
 /// Клик по строке стиха: стих становится «активным» — панель «Контекст»
 /// перечитывает переводы/ссылки/комментарии для него (как курсор в форке).

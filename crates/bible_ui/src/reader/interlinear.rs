@@ -53,6 +53,7 @@ impl Interlinear {
         selected: &BTreeSet<(BookNumber, u16, u16)>,
         width: f32,
         cursor: Option<&ReadingCursor>,
+        history_highlight: Option<&Rc<HistoryHighlight>>,
         cx: &App,
     ) -> Option<AnyElement> {
         let Row::Verse {
@@ -209,7 +210,13 @@ impl Interlinear {
                         }
                     }
                 }
-                if highlighted {
+                let history_word = history_highlight
+                    .filter(|h| {
+                        h.target
+                            .matches(module, Some(book), chapter, verse, i as u32)
+                    })
+                    .cloned();
+                if highlighted || history_word.is_some() {
                     column = column
                         .bg(cx.theme().list_active)
                         .border_1()
@@ -379,7 +386,10 @@ impl Interlinear {
                             None,
                         )
                     })
-                    .on_prepaint(move |bounds, _, cx| {
+                    .on_prepaint(move |bounds, window, cx| {
+                        if let Some(h) = &history_word {
+                            h.reveal(bounds, window);
+                        }
                         cx.global::<ReaderLineBounds>()
                             .0
                             .borrow_mut()

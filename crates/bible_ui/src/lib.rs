@@ -22,6 +22,8 @@ mod morphology_colors;
 pub mod navigation;
 mod note_events;
 mod note_markup;
+mod note_media;
+mod note_pdf;
 pub mod note_tab;
 mod note_templates;
 pub mod notes;

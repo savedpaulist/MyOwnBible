@@ -168,6 +168,8 @@ fn english(russian: &str) -> &str {
         "Папка модулей" => "Modules folder",
         "Папка заметок" => "Notes folder",
         "Последние изменения" => "Recent changes",
+        "Перейти к элементу" => "Go to item",
+        "Не удалось открыть элемент" => "Could not open item",
         "Изменений пока нет" => "No changes yet",
         "Ранее" => "Older",
         "Новее" => "Newer",
@@ -836,6 +838,7 @@ fn english(russian: &str) -> &str {
         "Закончил чтение" => "Finished reading",
         "Искать по тегам…" => "Search tags…",
         "Цвет слова" => "Word color",
+        "Сбросить фон и цвет слова" => "Reset word background and text color",
         "Цвет стиха" => "Verse color",
         "Тег выделенных стихов…" => "Tag selected verses…",
         "Добавить параллельное место для выделенных стихов" => {
@@ -913,6 +916,19 @@ fn english(russian: &str) -> &str {
         "Заметок пока нет — создайте первую выше." => {
             "No notes yet. Create one above."
         }
+        "История версий" => "Version history",
+        "Нет сохранённых версий" => "No saved versions",
+        "Пустая заметка" => "Empty note",
+        "Восстановить" => "Restore",
+        "Задача" => "Task",
+        "Разделитель" => "Divider",
+        "Дата" => "Date",
+        "Изображение" => "Image",
+        "Рисунок" => "Drawing",
+        "Новая папка" => "New folder",
+        "+ Заметка" => "+ Note",
+        "+ Из шаблона" => "+ Template",
+        "+ Папка" => "+ Folder",
         "Создать по шаблону" => "Create from template",
         "Шаблоны…" => "Templates…",
         "Последняя синхронизация только что" => {

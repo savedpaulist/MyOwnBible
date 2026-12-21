@@ -435,6 +435,10 @@ impl PrepaintCaretGeometry {
 /// would leave `InputState` unable to do anything. Prefer naming the aliases
 /// — write `InputState`, not `InputBaseState<InputMode>`.
 pub struct InputBaseState<M: InputModeKind> {
+    // BibleOWN: presentation only. Never changes the rope, selection or undo stack.
+    pub(super) had_blocks: bool,
+    pub(super) live: Option<Box<LiveMarkup>>,
+    pub(super) live_metrics: Rc<[(Range<usize>, Pixels)]>,
     /// State only this mode needs. See [`InputModeKind::Extras`].
     pub(crate) extras: M::Extras,
     pub(super) focus_handle: FocusHandle,
@@ -746,6 +750,57 @@ impl InputPresentation {
     }
 }
 
+pub(super) struct LiveMarkup {
+    pub revision: u64,
+    pub hidden: Vec<Range<usize>>,
+    pub rows: Rc<std::collections::BTreeMap<String, usize>>,
+    pub render: Rc<dyn Fn(&str, usize, gpui::Size<Pixels>) -> gpui::AnyElement>,
+}
+
+impl InputBaseState<crate::input::EditorMode> {
+    /// Set display-only Markdown delimiters and extra rows for embedded elements.
+    /// Embedded elements are keyed by the exact source line.
+    pub fn set_live_markup(
+        &mut self,
+        mut hidden: Vec<Range<usize>>,
+        rows: std::collections::BTreeMap<String, usize>,
+        render: impl Fn(&str, usize, gpui::Size<Pixels>) -> gpui::AnyElement + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        hidden.sort_by_key(|r| r.start);
+        let mut end = 0;
+        hidden.retain(|r| {
+            if r.start < end
+                || r.start >= r.end
+                || r.end > self.text.len()
+                || self.text.clip_offset(r.start, Bias::Left) != r.start
+                || self.text.clip_offset(r.end, Bias::Left) != r.end
+                || self.text.offset_to_point(r.start).row != self.text.offset_to_point(r.end).row
+            {
+                return false;
+            }
+            end = r.end;
+            true
+        });
+        self.live = Some(Box::new(LiveMarkup {
+            revision: self.document_revision,
+            hidden,
+            rows: Rc::new(rows),
+            render: Rc::new(render),
+        }));
+        cx.notify();
+    }
+    /// Return to an unmodified source view.
+    pub fn clear_live_markup(&mut self, cx: &mut Context<Self>) {
+        self.live = None;
+        cx.notify();
+    }
+    /// True while the platform IME owns marked text.
+    pub fn composing(&self) -> bool {
+        self.ime_marked_range.is_some()
+    }
+}
+
 impl<M: InputModeKind> EventEmitter<InputEvent> for InputBaseState<M> {}
 impl<M: InputModeKind> EventEmitter<InputEditsEvent> for InputBaseState<M> {}
 
@@ -997,6 +1052,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             replaying_history: false,
             validated_token_edit: false,
             document_revision: 0,
+            had_blocks: false,
+            live: None,
+            live_metrics: Rc::from([]),
             token_presentation: Default::default(),
             token_bounds: Default::default(),
             hovered_token: None,

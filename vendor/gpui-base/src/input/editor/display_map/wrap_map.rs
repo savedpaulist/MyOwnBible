@@ -117,6 +117,14 @@ impl WrapMap {
     }
 
     /// Update layout parameters (wrap width or font)
+    pub(crate) fn set_block_rows(
+        &mut self,
+        rows: std::rc::Rc<std::collections::BTreeMap<String, usize>>,
+        cx: &mut App,
+    ) -> bool {
+        self.wrapper.set_block_rows(rows, cx)
+    }
+
     pub(super) fn set_inline_metrics(
         &mut self,
         metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>,

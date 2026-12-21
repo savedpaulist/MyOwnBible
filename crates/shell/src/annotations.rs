@@ -139,6 +139,14 @@ pub fn set_annotation(
     store.put(&Annotation::new(anchor, kind, color))
 }
 
+pub fn clear_word_colors(services: &AppServices, anchor: &AnchoredRef) -> Result<()> {
+    services
+        .annotations
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("annotations store is unavailable"))?
+        .remove_word_colors(anchor)
+}
+
 /// Снять аннотацию данного вида с места.
 pub fn clear_annotation(
     services: &AppServices,

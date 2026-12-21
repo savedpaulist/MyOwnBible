@@ -143,6 +143,17 @@ impl AnnotationStore for SqliteAnnotationStore {
         })
     }
 
+    fn remove_word_colors(&self, anchor: &AnchoredRef) -> Result<()> {
+        anyhow::ensure!(anchor.word_index.is_some(), "expected a word anchor");
+        self.db.with(|connection| {
+            connection.exec_bound(
+                "DELETE FROM annotations
+                 WHERE module_id = ? AND book = ? AND chapter = ? AND verse = ?
+                   AND word_index = ? AND kind IN ('word_color', 'highlight')",
+            )?(anchor_binds(anchor))
+        })
+    }
+
     fn for_book(&self, book: BookNumber) -> Result<Vec<Annotation>> {
         self.db.with(|connection| {
             let rows = connection.select_bound::<i64, AnnotationRow>(
@@ -342,6 +353,57 @@ mod tests {
         let all = store.for_book(BookNumber(540)).unwrap();
         assert_eq!(all[0].anchor.word_index, Some(3));
         assert_eq!(all[0].kind, AnnotationKind::WordColor);
+    }
+
+    #[test]
+    fn clearing_word_color_preserves_other_styles_and_addresses() {
+        let store = store();
+        let verse = anchor("RST", 5);
+        let mut word = verse.clone();
+        word.word_index = Some(0);
+        let mut other = word.clone();
+        other.word_index = Some(1);
+        for (target, kind) in [
+            (&word, AnnotationKind::WordColor),
+            (&word, AnnotationKind::Underline),
+            (&word, AnnotationKind::Highlight),
+            (&other, AnnotationKind::WordColor),
+            (&verse, AnnotationKind::WordColor),
+        ] {
+            store
+                .put(&Annotation::new(target.clone(), kind, "green"))
+                .unwrap();
+        }
+        assert!(store.remove(&word, AnnotationKind::WordColor).unwrap());
+        let marks = store.for_book(BookNumber(540)).unwrap();
+        assert_eq!(marks.len(), 4);
+        assert!(marks.iter().all(
+            |mark| mark.anchor.word_index != Some(0) || mark.kind != AnnotationKind::WordColor
+        ));
+    }
+
+    #[test]
+    fn removing_both_colors_keeps_underline_and_records_deletions() {
+        let db = StateDb::in_memory().unwrap();
+        let store = SqliteAnnotationStore::new(db.clone());
+        let mut word = anchor("RST'47+", 14);
+        assert!(store.remove_word_colors(&word).is_err());
+        word.word_index = Some(19);
+        for (kind, color) in [
+            (AnnotationKind::WordColor, "pink"),
+            (AnnotationKind::Highlight, "yellow"),
+            (AnnotationKind::Underline, "green"),
+        ] {
+            store
+                .put(&Annotation::new(word.clone(), kind, color))
+                .unwrap();
+        }
+        store.remove_word_colors(&word).unwrap();
+        let marks = store.for_book(BookNumber(540)).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].kind, AnnotationKind::Underline);
+        let history = db.changes_before(i64::MAX).unwrap();
+        assert_eq!(history.iter().filter(|e| e.action == "delete").count(), 2);
     }
 
     #[test]

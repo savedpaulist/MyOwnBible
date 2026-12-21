@@ -60,6 +60,8 @@ pub trait AnnotationStore: Send + Sync {
     fn put(&self, annotation: &Annotation) -> Result<()>;
     /// Убрать аннотацию данного вида с данного места. true = была и удалена.
     fn remove(&self, anchor: &AnchoredRef, kind: AnnotationKind) -> Result<bool>;
+    /// Сбросить фон и цвет текста одного слова, сохранив подчёркивание.
+    fn remove_word_colors(&self, anchor: &AnchoredRef) -> Result<()>;
     /// Все аннотации книги по всем модулям (чтение показывает книгу целиком;
     /// деление «свои/чужие» — на слое подготовки модели).
     fn for_book(&self, book: BookNumber) -> Result<Vec<Annotation>>;

@@ -4,6 +4,9 @@
 //! watcher'ом; сценарии возвращают готовые ViewModel. Правило источника
 //! истины: файл на диске главный, notes.db — только индекс.
 
+mod history;
+pub use history::{Version, read_version, versions};
+
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -239,6 +242,26 @@ pub fn move_note(handle: &NotesHandle, relpath: &str, folder: &str) -> Result<No
         .file_name()
         .context("у заметки нет имени файла")?;
     let target_relative = folder.join(file_name);
+    relocate(handle, relpath, source_relative, target_relative)
+}
+
+pub fn rename_note(handle: &NotesHandle, relpath: &str, name: &str) -> Result<NoteDocument> {
+    let source = safe_relative_path(relpath)?;
+    let name = name.trim().trim_end_matches(".md").trim();
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':', '\n', '\r']) {
+        bail!("Укажите имя файла без пути");
+    }
+    let target = source.with_file_name(format!("{name}.md"));
+    relocate(handle, relpath, source, target)
+}
+
+fn relocate(
+    handle: &NotesHandle,
+    relpath: &str,
+    source_relative: PathBuf,
+    target_relative: PathBuf,
+) -> Result<NoteDocument> {
+    let file_name = target_relative.file_name().context("Нет имени файла")?;
     if source_relative == target_relative {
         return open_note(handle, relpath);
     }
@@ -255,7 +278,14 @@ pub fn move_note(handle: &NotesHandle, relpath: &str, folder: &str) -> Result<No
     }
     {
         let _guard = crate::sync::NOTE_WRITE.lock();
+        if source.parent() != target.parent() {
+            copy_attachments(&source, &target)?;
+        }
+        history::relocate(&source, &target)?;
         std::fs::rename(&source, &target).with_context(|| {
+            if let Err(e) = history::relocate(&target, &source) {
+                log::error!("Rollback note history: {e}");
+            }
             format!(
                 "не удалось перенести {} в {}",
                 source.display(),
@@ -270,8 +300,52 @@ pub fn move_note(handle: &NotesHandle, relpath: &str, folder: &str) -> Result<No
             to: target,
         }])?;
     let target = slash_path(&target_relative);
-    handle.record("update", &format!("{relpath} → {target}"));
+    if let Some(db) = &handle.1 {
+        if let Err(error) = db.record_note_move(relpath, &target) {
+            log::warn!("record note move: {error:#}");
+        }
+    }
     open_note(handle, &target)
+}
+
+/// Keep relative media links valid on moves. Other notes may share the old file.
+fn copy_attachments(source: &Path, target: &Path) -> Result<()> {
+    use std::fs;
+    let from = source.with_file_name(".attachments");
+    if !from.is_dir() || from.is_symlink() {
+        return Ok(());
+    }
+    let to = target.with_file_name(".attachments");
+    let body = fs::read_to_string(source)?;
+    for tail in body.split("](.attachments/").skip(1) {
+        let Some((file, _)) = tail.split_once("#width=") else {
+            continue;
+        };
+        let Some((id, ext)) = file.rsplit_once('.') else {
+            continue;
+        };
+        if !matches!(ext, "png" | "jpg" | "webp") || uuid::Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let src = from.join(file);
+        if !src.is_file() || src.is_symlink() {
+            continue;
+        }
+        if to.is_symlink() {
+            bail!("Недопустимая папка вложений");
+        }
+        fs::create_dir_all(&to)?;
+        let dest = to.join(file);
+        if dest.exists() {
+            if dest.is_symlink() || fs::read(&src)? != fs::read(&dest)? {
+                bail!("Конфликт вложений: {file}");
+            }
+            continue;
+        }
+        let mut output = fs::File::create_new(&dest)?;
+        std::io::copy(&mut fs::File::open(src)?, &mut output)?;
+    }
+    Ok(())
 }
 
 /// Permanently delete one note from the vault and immediately update the
@@ -283,6 +357,9 @@ pub fn delete_note(handle: &NotesHandle, relpath: &str) -> Result<()> {
         let _guard = crate::sync::NOTE_WRITE.lock();
         std::fs::remove_file(&absolute)
             .with_context(|| format!("не удалось удалить заметку {}", absolute.display()))?;
+        if let Err(e) = history::delete(&absolute) {
+            log::warn!("Remove history: {e}");
+        }
     }
     handle
         .0
@@ -334,11 +411,18 @@ pub fn create_note_from_template(
     let title_path = safe_relative_path(title.trim())?;
     let mut relative = folder.join(title_path);
     relative.set_extension("md");
-    let relpath = slash_path(&relative);
-    let absolute = handle.0.notes_dir().join(&relative);
-    if absolute.exists() {
-        bail!("заметка {relpath} уже существует");
+    let base = relative
+        .file_stem()
+        .context("Укажите название")?
+        .to_string_lossy()
+        .into_owned();
+    for number in 2.. {
+        if !handle.0.notes_dir().join(&relative).exists() {
+            break;
+        }
+        relative.set_file_name(format!("{base} {number}.md"));
     }
+    let relpath = slash_path(&relative);
     let body = expand_template(&template.body_pattern, entered_title, &now);
     save_note(handle, &relpath, &body)?;
     open_note(handle, &relpath)
@@ -399,6 +483,12 @@ pub fn save_note(handle: &NotesHandle, relpath: &str, body: &str) -> Result<()> 
     let existed = {
         let _guard = crate::sync::NOTE_WRITE.lock();
         let existed = absolute.exists();
+        if existed {
+            let previous = std::fs::read_to_string(&absolute)?;
+            if previous != body {
+                history::snapshot(&absolute, &previous)?;
+            }
+        }
         crate::sync::write_note(&absolute, body)?;
         existed
     };
@@ -419,8 +509,11 @@ pub fn save_note_if_current(
     {
         let _guard = crate::sync::NOTE_WRITE.lock();
         match std::fs::read_to_string(&absolute) {
-            Ok(current) if current == expected => crate::sync::write_note(&absolute, body)?,
             Ok(current) if current == body => return Ok(true),
+            Ok(current) if current == expected => {
+                history::snapshot(&absolute, &current)?;
+                crate::sync::write_note(&absolute, body)?;
+            }
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -477,7 +570,24 @@ pub fn create_untitled_note(handle: &NotesHandle, title: &str) -> Result<NoteDoc
         })
         .find(|name| !handle.0.notes_dir().join(name).exists())
         .expect("unbounded note-name sequence");
-    create_note(handle, &name)
+    save_note(handle, &name, "")?;
+    open_note(handle, &name)
+}
+
+pub fn create_untitled_folder(handle: &NotesHandle, base: &str) -> Result<()> {
+    for number in 1.. {
+        let name = if number == 1 {
+            base.to_owned()
+        } else {
+            format!("{base} {number}")
+        };
+        match std::fs::create_dir(handle.0.notes_dir().join(safe_relative_path(&name)?)) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
 }
 
 /// Сценарий «поиск по заметкам»: тот же DSL, что и поиск по Библии
@@ -621,6 +731,54 @@ mod tests {
     }
 
     #[test]
+    fn history_survives_moves_and_ignores_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let data = services(root.path(), root.path());
+        let index = current(&data).unwrap();
+        save_note(&index, "A.md", "начало").unwrap();
+        assert!(!save_note_if_current(&index, "A.md", "устарело", "мимо").unwrap());
+        assert!(versions(&index, "A.md").unwrap().is_empty());
+        assert!(save_note_if_current(&index, "A.md", "начало", "конец").unwrap());
+        rename_note(&index, "A.md", "B").unwrap();
+        move_note(&index, "B.md", "папка").unwrap();
+        let name = "папка/B.md";
+        let entries = versions(&index, name).unwrap();
+        assert_eq!(entries.len(), 1);
+        let body = read_version(&index, name, &entries[0]).unwrap();
+        assert_eq!(body, "начало");
+        assert!(save_note_if_current(&index, name, "конец", &body).unwrap());
+        assert_eq!(versions(&index, name).unwrap().len(), 2);
+        delete_note(&index, name).unwrap();
+        assert!(versions(&index, name).unwrap().is_empty());
+    }
+
+    #[test]
+    fn blank_documents_and_safe_renames() {
+        let modules = tempfile::TempDir::new().unwrap();
+        let vault_dir = tempfile::TempDir::new().unwrap();
+        let services = services(modules.path(), vault_dir.path());
+        let index = current(&services).unwrap();
+        let first = create_untitled_note(&index, "Мысль").unwrap();
+        assert_eq!(first.body, "");
+        assert_eq!(
+            create_untitled_note(&index, "Мысль").unwrap().relpath,
+            "Мысль 2.md"
+        );
+        assert!(rename_note(&index, &first.relpath, "Мысль 2").is_err());
+        assert!(rename_note(&index, &first.relpath, "../outside").is_err());
+        assert_eq!(
+            rename_note(&index, &first.relpath, "Пример 1.2")
+                .unwrap()
+                .relpath,
+            "Пример 1.2.md"
+        );
+        for _ in 0..2 {
+            create_untitled_folder(&index, "Папка").unwrap();
+        }
+        assert!(vault_dir.path().join("Папка 2").is_dir());
+    }
+
+    #[test]
     fn folders_move_notes_and_templates_are_real_files() {
         let modules = tempfile::TempDir::new().unwrap();
         let vault_dir = tempfile::TempDir::new().unwrap();
@@ -637,7 +795,18 @@ mod tests {
         );
 
         let note = create_note(&index, "Мысль").unwrap();
+        let image = format!(".attachments/{}.png", uuid::Uuid::now_v7());
+        std::fs::create_dir(vault_dir.path().join(".attachments")).unwrap();
+        std::fs::write(vault_dir.path().join(&image), b"sample").unwrap();
+        save_note(&index, &note.relpath, &format!("![]({image}#width=480)")).unwrap();
         let moved = move_note(&index, &note.relpath, "Богословие/Черновики").unwrap();
+        assert!(
+            vault_dir
+                .path()
+                .join("Богословие/Черновики")
+                .join(&image)
+                .is_file()
+        );
         assert_eq!(moved.relpath, "Богословие/Черновики/Мысль.md");
         assert!(!absolute_path(&index, "Мысль.md").exists());
 

@@ -218,6 +218,37 @@ impl ChainsPanel {
         }
     }
 
+    pub(crate) fn open_from_history(
+        &mut self,
+        id: &str,
+        node: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open.as_ref().is_some_and(|open| open.view.id == id) {
+            if self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.form.is_some() || open.renaming)
+            {
+                return false;
+            }
+            self.open_chain(id, cx);
+        }
+        let Some(open) = self.open.as_mut().filter(|open| open.view.id == id) else {
+            return false;
+        };
+        if let Some(node) = node {
+            if let Some(group) = open.view.reasoning.group.get(&node) {
+                open.graph.expanded.insert(group.clone());
+            }
+            open.graph.selected = Some(node);
+            open.graph.reveal.set(true);
+            open.graph.show_selected();
+        }
+        cx.notify();
+        true
+    }
+
     fn open_chain(&mut self, id: &str, cx: &mut Context<Self>) {
         match shell::chains::load_chain(app_services(cx), id) {
             Ok(Some(view)) => {

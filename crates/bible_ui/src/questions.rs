@@ -141,6 +141,20 @@ impl QuestionsPanel {
         }));
     }
 
+    pub(crate) fn open_from_history(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        if self.draft.as_ref().is_some_and(|draft| draft.data.id == id) {
+            return Ok(());
+        }
+        self.autosave = None;
+        self.back_to_list(cx)?;
+        self.open(Some(id), window, cx)
+    }
+
     fn open(
         &mut self,
         id: Option<&str>,

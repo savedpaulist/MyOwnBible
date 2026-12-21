@@ -204,6 +204,46 @@ impl ReadingCursor {
     }
 }
 
+/// The chapter loads asynchronously. Reveal the matching word once, using
+/// actual line geometry, without pulling the reader back on manual scroll.
+struct HistoryHighlight {
+    target: ReadingCursor,
+    reader: WeakEntity<ReaderPanel>,
+    pending: Cell<bool>,
+}
+
+impl HistoryHighlight {
+    fn reveal(self: &Rc<Self>, bounds: Bounds<Pixels>, window: &mut Window) {
+        if !self.pending.replace(false) {
+            return;
+        }
+        let highlight = self.clone();
+        window.on_next_frame(move |_, cx| {
+            let _ = highlight.reader.update(cx, |reader, cx| {
+                if !reader
+                    .history_highlight
+                    .as_ref()
+                    .is_some_and(|active| Rc::ptr_eq(active, &highlight))
+                {
+                    return;
+                }
+                let viewport = reader.list_state.viewport_bounds();
+                if viewport.size.height <= px(0.) {
+                    highlight.pending.set(true);
+                    return;
+                }
+                if bounds.bottom() > viewport.bottom() || bounds.top() < viewport.top() {
+                    let inset = ((viewport.size.height - bounds.size.height) * 0.4).max(px(0.));
+                    reader
+                        .list_state
+                        .scroll_by(bounds.top() - viewport.top() - inset);
+                    cx.notify();
+                }
+            });
+        });
+    }
+}
+
 /// Место вставки задаётся явно, включая добавление независимого корня.
 struct ChainPicker {
     chosen: Option<shell::chains::ChainView>,
@@ -301,6 +341,7 @@ pub struct ReaderPanel {
     usage_zoom_generation: u64,
     /// Last clicked word, rendered as an optional block cursor.
     reading_cursor: Option<ReadingCursor>,
+    history_highlight: Option<Rc<HistoryHighlight>>,
     blink_timer: Option<Task<()>>,
     cursor_hidden: bool,
     /// Android long-press enters verse-selection mode. Further taps toggle
@@ -534,6 +575,7 @@ impl ReaderPanel {
                     && this.book == Some(event.description.book)
                 {
                     this.reset_blink();
+                    this.history_highlight = None;
                     this.reading_cursor = Some(ReadingCursor::from_event(event));
                     cx.notify();
                 }
@@ -556,6 +598,15 @@ impl ReaderPanel {
                 if this.active {
                     TextSelection::clear(window, cx);
                     this.clear_mobile_verse_selection(cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &navigation::bus(cx),
+            |this, _, _: &navigation::VerseActivated, cx| {
+                if this.active && this.history_highlight.take().is_some() {
+                    cx.notify();
                 }
             },
         ));
@@ -741,6 +792,7 @@ impl ReaderPanel {
             usage_owns_zoom: false,
             usage_zoom_generation: 0,
             reading_cursor: None,
+            history_highlight: None,
             blink_timer: None,
             cursor_hidden: false,
             mobile_selected_verses: BTreeSet::new(),
@@ -1004,16 +1056,30 @@ impl ReaderPanel {
         self.position = (chapter, verse);
         self.word_preview = None;
         self.reset_blink();
+        let highlight = request
+            .highlight_word
+            .filter(|_| request.chapter == Some(chapter) && request.verse == Some(verse));
         self.reading_cursor = target.map(|_| ReadingCursor {
             module: request.module.clone(),
             book: request.book,
             chapter,
             verse,
-            word_index: 0,
+            word_index: highlight.unwrap_or(0),
             token_start: None,
             offset: 0,
             line: 0,
         });
+        self.history_highlight = self
+            .reading_cursor
+            .clone()
+            .filter(|_| highlight.is_some())
+            .map(|target| {
+                Rc::new(HistoryHighlight {
+                    target,
+                    reader: cx.weak_entity(),
+                    pending: Cell::new(true),
+                })
+            });
         self.list_state.scroll_to(ListOffset {
             item_ix,
             offset_in_item: px(0.),
@@ -1170,6 +1236,7 @@ impl ReaderPanel {
             .map_or((1, 1), |reading| (reading.chapter, 1));
         self.error = None;
         self.word_preview = None;
+        self.history_highlight = None;
         self.reading_cursor = first_cursor;
         self.chapter_rows = chapter_rows;
         self.plan_annotations = Rc::new(annotations);
@@ -2147,6 +2214,7 @@ impl ReaderPanel {
         mobile_selected_verses: &BTreeSet<(BookNumber, u16, u16)>,
         reading_cursor: Option<&ReadingCursor>,
         show_reading_cursor: bool,
+        history_highlight: Option<&Rc<HistoryHighlight>>,
         annotations: &shell::BookAnnotations,
         chain_marks: &HashMap<u16, HashSet<u16>>,
         tag_marks: &BTreeMap<(u16, u16), Vec<Tag>>,
@@ -2358,12 +2426,17 @@ impl ReaderPanel {
                     book_title,
                     book_short,
                 };
+                let target_word = history_highlight.filter(|h| {
+                    h.target
+                        .matches(module, book, chapter, verse, h.target.word_index)
+                });
                 let content = if let Some((number_size, number_top)) = number_layout
                     && !module_is_hebrew
                     && !has_chain
                     && !has_parallel
                     && !has_critical
                     && tags.is_empty()
+                    && target_word.is_none()
                     && marks.is_none_or(|m| m.words.is_empty())
                     && !clean.rtl
                 {
@@ -2386,6 +2459,7 @@ impl ReaderPanel {
                         word_preview_enabled,
                         reading_cursor,
                         show_reading_cursor,
+                        target_word,
                         has_critical,
                         has_chain,
                         has_parallel,
@@ -2485,6 +2559,37 @@ impl ReaderPanel {
             .into_any_element()
     }
 
+    fn finish_style_change(result: anyhow::Result<()>, cx: &mut App) {
+        if let Err(error) = result {
+            log::error!("change local annotation: {error:#}");
+            return;
+        }
+        navigation::notify_annotations_changed(cx);
+        navigation::verse_action_done(cx);
+    }
+
+    fn word_style_menu(
+        menu: gpui_kit::component::menu::PopupMenu,
+        anchor: AnchoredRef,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let reference = &anchor.reference;
+        let id = format!(
+            "word-{}-{}-{}-{}-{:?}",
+            anchor.module, reference.book.0, reference.chapter, reference.verse, anchor.word_index,
+        );
+        menu.item(Self::local_style_item("Цвет слова", id, anchor.clone()))
+            .item(
+                PopupMenuItem::new(crate::i18n::tr_static("Сбросить фон и цвет слова")).on_click(
+                    move |_, _, cx| {
+                        Self::finish_style_change(
+                            shell::clear_word_colors(app_services(cx), &anchor),
+                            cx,
+                        );
+                    },
+                ),
+            )
+    }
+
     /// Вложенная палитра контекстного меню. Popover привязан к строке меню,
     /// поэтому раскрывается сбоку от места клика и не перекрывает выбранное
     /// слово/стих. В правую панель этот сценарий больше не маршрутизируется.
@@ -2503,24 +2608,50 @@ impl ReaderPanel {
                         // click without a nested-menu chevron.
                         .label(crate::i18n::tr(cx, label)),
                 )
-                .content(move |_, _, cx| {
-                    let mut panel = v_flex().w(px(292.)).gap_2().p_2();
+                .content(move |_, window, cx| {
+                    let width = (window.viewport_size().width - px(56.)).clamp(px(160.), px(264.));
+                    let mobile = crate::mobile::is_mobile_layout();
+                    let mut panel = v_flex().w(width).gap_2();
                     for (row_label, kind) in [
                         ("Фон", AnnotationKind::Highlight),
                         ("Цвет шрифта", AnnotationKind::WordColor),
                         ("Подчёркивание", AnnotationKind::Underline),
                     ] {
-                        let mut swatches = h_flex().gap_1().items_center();
+                        // Use the same pointer handling for a swatch and its reset.
+                        // A nested Button handles mouse-down separately in the popup.
+                        let action = |color: Option<&'static str>| {
+                            let anchor = anchor_for_content.clone();
+                            let popover = cx.weak_entity();
+                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                cx.stop_propagation();
+                                let result = match color {
+                                    Some(name) => shell::set_annotation(
+                                        app_services(cx),
+                                        anchor.clone(),
+                                        kind,
+                                        name,
+                                    ),
+                                    None => {
+                                        shell::clear_annotation(app_services(cx), &anchor, kind)
+                                    }
+                                };
+                                if result.is_ok() {
+                                    let _ =
+                                        popover.update(cx, |state, cx| state.dismiss(window, cx));
+                                }
+                                Self::finish_style_change(result, cx);
+                            }
+                        };
+                        let mut swatches = h_flex().w_full().gap_1().items_center();
                         for name in ["yellow", "green", "blue", "pink", "orange", "purple"] {
                             let color = palette::base(name, cx);
-                            let palette_name = name.to_string();
-                            let anchor = anchor_for_content.clone();
                             swatches = swatches.child(
                                 div()
                                     .id(ElementId::Name(
                                         format!("local-style-{content_id}-{kind:?}-{name}").into(),
                                     ))
-                                    .size(px(22.))
+                                    .flex_1()
+                                    .h(px(if mobile { 36. } else { 24. }))
                                     .rounded_md()
                                     .border_1()
                                     .border_color(cx.theme().border)
@@ -2538,63 +2669,42 @@ impl ReaderPanel {
                                             }
                                         })
                                     })
-                                    .on_click(move |_, _, cx| {
-                                        if let Err(error) = shell::set_annotation(
-                                            app_services(cx),
-                                            anchor.clone(),
-                                            kind,
-                                            palette_name.clone(),
-                                        ) {
-                                            log::error!("set local annotation: {error:#}");
-                                        } else {
-                                            navigation::verse_action_done(cx);
-                                        }
-                                        navigation::notify_annotations_changed(cx);
-                                        cx.stop_propagation();
-                                    }),
+                                    .on_click(action(Some(name))),
                             );
                         }
-                        let clear_anchor = anchor_for_content.clone();
+                        let reset = h_flex()
+                            .id(SharedString::from(format!(
+                                "local-style-clear-{content_id}-{kind:?}"
+                            )))
+                            .h(px(if mobile { 40. } else { 28. }))
+                            .px_2()
+                            .gap_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(cx.theme().muted))
+                            .child(Icon::new(gpui_kit::assets::IconName::X).xsmall())
+                            .child(div().text_sm().child(crate::i18n::tr(cx, "Сбросить")))
+                            .on_click(action(None));
                         panel = panel.child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .items_center()
-                                .gap_2()
                                 .child(
-                                    div()
-                                        .w(px(94.))
-                                        .flex_shrink_0()
-                                        .text_size(px(crate::ui_scale::panel_font_size(cx, 12.0)))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(crate::i18n::tr(cx, row_label)),
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(crate::ui_scale::panel_font_size(
+                                                    cx, 12.0,
+                                                )))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(crate::i18n::tr(cx, row_label)),
+                                        )
+                                        .child(reset),
                                 )
-                                .child(swatches)
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "local-style-clear-{content_id}-{kind:?}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(gpui_kit::assets::IconName::X)
-                                    .when(!crate::mobile::is_mobile_layout(), |item| {
-                                        item.tooltip(crate::i18n::tr(cx, "Снять"))
-                                    })
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            if let Err(error) = shell::clear_annotation(
-                                                app_services(cx),
-                                                &clear_anchor,
-                                                kind,
-                                            ) {
-                                                log::error!("clear local annotation: {error:#}");
-                                            } else {
-                                                navigation::verse_action_done(cx);
-                                            }
-                                            navigation::notify_annotations_changed(cx);
-                                            cx.stop_propagation();
-                                        },
-                                    ),
-                                ),
+                                .child(swatches),
                         );
                     }
                     panel
@@ -2658,15 +2768,14 @@ impl ReaderPanel {
             ),
         );
         if let Some(token) = &word {
-            menu = menu.item(Self::local_style_item(
-                crate::i18n::tr_static("Цвет слова"),
-                format!("word-{}-{}-{}", book.0, chapter, verse),
+            menu = Self::word_style_menu(
+                menu,
                 AnchoredRef {
                     module: module.clone(),
                     reference: VerseRef::single(book, chapter, verse),
                     word_index: Some(token.word_index_in_verse),
                 },
-            ));
+            );
         }
         menu = menu.item(Self::local_style_item(
             crate::i18n::tr_static("Цвет стиха"),
@@ -3009,6 +3118,7 @@ impl ReaderPanel {
         word_preview_enabled: bool,
         reading_cursor: Option<&ReadingCursor>,
         show_reading_cursor: bool,
+        target_word: Option<&Rc<HistoryHighlight>>,
         has_critical: bool,
         has_chain: bool,
         has_personal_cross_ref: bool,
@@ -3326,6 +3436,17 @@ impl ReaderPanel {
                     };
                 }
             }
+            let highlight = target_word
+                .filter(|h| h.target.matches_token(token))
+                .cloned();
+            if highlight.is_some() {
+                word_span = word_span
+                    .bg(cx.theme().primary)
+                    .text_color(cx.theme().primary_foreground)
+                    .border_1()
+                    .border_color(cx.theme().accent)
+                    .rounded_sm();
+            }
             if let Some(cursor) = active_cursor {
                 // The caret is an overlay, so it has no effect on the word's
                 // dimensions, wrapping, highlighting, or bottom underline.
@@ -3336,7 +3457,10 @@ impl ReaderPanel {
 
             spans.push(
                 word_span
-                    .on_prepaint(move |bounds, _, cx| {
+                    .on_prepaint(move |bounds, window, cx| {
+                        if let Some(h) = &highlight {
+                            h.reveal(bounds, window);
+                        }
                         cx.global::<ReaderLineBounds>()
                             .0
                             .borrow_mut()
@@ -3489,15 +3613,8 @@ impl ReaderPanel {
         mut menu: gpui_kit::component::menu::PopupMenu,
         description: shell::services::WordDescription,
     ) -> gpui_kit::component::menu::PopupMenu {
-        menu = menu.item(Self::local_style_item(
-            crate::i18n::tr_static("Цвет слова"),
-            format!(
-                "mobile-word-{}-{}-{}-{}",
-                description.book.0,
-                description.chapter,
-                description.verse,
-                description.token.word_index_in_verse
-            ),
+        menu = Self::word_style_menu(
+            menu,
             AnchoredRef {
                 module: description.module.clone(),
                 reference: VerseRef::single(
@@ -3507,7 +3624,7 @@ impl ReaderPanel {
                 ),
                 word_index: Some(description.token.word_index_in_verse),
             },
-        ));
+        );
         let copied_word = description.word.clone();
         let module = description.module.clone();
         let book = description.book;
@@ -5012,6 +5129,7 @@ impl Render for ReaderPanel {
             let plan_completed = self.plan_completed;
             let completion_reader = cx.weak_entity();
             self.update_blink(cx);
+            let history_highlight = self.history_highlight.clone();
             let reading_cursor = self.reading_cursor.clone().filter(|_| !self.cursor_hidden);
             let word_preview_enabled = !self.word_panel_visible;
             let mobile_selected_verses = self.mobile_selected_verses.clone();
@@ -5165,6 +5283,7 @@ impl Render for ReaderPanel {
                         &mobile_selected_verses,
                         reading_column_width,
                         reading_cursor.as_ref().filter(|_| show_reading_cursor),
+                        history_highlight.as_ref(),
                         cx,
                     )
                 {
@@ -5192,6 +5311,7 @@ impl Render for ReaderPanel {
                     &mobile_selected_verses,
                     reading_cursor.as_ref(),
                     show_reading_cursor,
+                    history_highlight.as_ref(),
                     row_annotations,
                     row_chain_marks,
                     row_tag_marks,

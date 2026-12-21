@@ -1509,7 +1509,16 @@ impl<M: InputModeKind> TextElement<M> {
         let total_lines = text.lines_len();
         // Reserve three digits for small documents, then follow the actual
         // line count up to seven digits.
-        let line_number_len = line_number_len(total_lines);
+        let line_number_len = if state.live.is_some() {
+            total_lines.to_string().len().max(2)
+        } else {
+            line_number_len(total_lines)
+        };
+        let font_size = if state.live.is_some() {
+            font_size.min(px(11.))
+        } else {
+            font_size
+        };
 
         let mut line_number_width = if state.mode.line_number() {
             let empty_line_number = window.text_system().shape_line(
@@ -2418,11 +2427,15 @@ impl<M: InputModeKind> TextElement<M> {
         window: &mut Window,
     ) -> Vec<LineLayout> {
         use crate::input::display_map::{InlineFragment, InputLine};
-        let spans = state.token_spans();
-        let cache = state
-            .token_layout_cache
-            .as_ref()
-            .expect("tokens measured before shaping");
+        let spans = if state.tokens_visible() {
+            &state
+                .token_layout_cache
+                .as_ref()
+                .expect("tokens measured before shaping")
+                .metrics
+        } else {
+            &state.live_metrics
+        };
         let mut run_offset = 0;
         last_layout
             .visible_buffer_lines
@@ -2445,13 +2458,17 @@ impl<M: InputModeKind> TextElement<M> {
                     let mut fragments = Vec::new();
                     let mut offset = range.start;
                     let mut x = px(0.);
-                    let first =
-                        spans.partition_point(|s| s.range().end <= line_start + range.start);
-                    for span in spans[first..]
+                    let first = spans.partition_point(|s| s.0.end <= line_start + range.start);
+                    for (span, width) in spans[first..]
                         .iter()
-                        .take_while(|s| s.range().start < line_start + range.end)
+                        .take_while(|s| s.0.start < line_start + range.end)
                     {
-                        let local = span.range().start - line_start..span.range().end - line_start;
+                        if span.start < line_start + range.start
+                            || span.end > line_start + range.end
+                        {
+                            continue;
+                        }
+                        let local = span.start - line_start..span.end - line_start;
                         if offset < local.start {
                             let part = offset..local.start;
                             let shaped = window.text_system().shape_line(
@@ -2469,7 +2486,7 @@ impl<M: InputModeKind> TextElement<M> {
                             });
                             x += width;
                         }
-                        let width = cache.widths.get(span.token()).copied().unwrap_or_default();
+                        let width = *width;
                         fragments.push(InlineFragment {
                             range: local.start - range.start..local.end - range.start,
                             x,
@@ -2510,6 +2527,7 @@ impl<M: InputModeKind> TextElement<M> {
                 run_offset += text.len() + 1;
                 LineLayout::new()
                     .inline_lines(lines)
+                    .with_background(true)
                     .wrap_indent(wrap_indent)
             })
             .collect()
@@ -2663,7 +2681,7 @@ impl<M: InputModeKind> TextElement<M> {
         window: &mut Window,
     ) -> Vec<LineLayout> {
         let is_single_line = state.is_single_line();
-        if state.tokens_visible() {
+        if state.tokens_visible() || !state.live_metrics.is_empty() {
             return Self::layout_token_lines(state, last_layout, font_size, runs, window);
         }
 
@@ -3220,6 +3238,27 @@ impl<M: InputModeKind> Element for TextElement<M> {
             let tab_size = state.mode.tab_size().tab_size;
             state.display_map.set_tab_size(tab_size, cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
+            if state.live.is_some() || !state.live_metrics.is_empty() || state.had_blocks {
+                let live = state
+                    .live
+                    .as_ref()
+                    .filter(|live| live.revision == state.document_revision);
+                let rows = live.map(|l| l.rows.clone()).unwrap_or_default();
+                state.had_blocks = !rows.is_empty();
+                state.display_map.set_block_rows(rows, cx);
+                let caret = state.cursor();
+                let focused = state.focus_handle.is_focused(window);
+                let metrics: Rc<[(Range<usize>, Pixels)]> = live
+                    .into_iter()
+                    .flat_map(|l| l.hidden.iter())
+                    .filter(|r| !focused || caret < r.start || caret >= r.end)
+                    .map(|r| (r.clone(), px(0.)))
+                    .collect();
+                if state.live_metrics != metrics || live.is_some() {
+                    state.display_map.set_inline_metrics(metrics.clone(), cx);
+                    state.live_metrics = metrics;
+                }
+            }
             if cx.reduce_motion() {
                 state.overscroll.reset();
             } else if state.overscroll.step(cx.background_executor().now()) {
@@ -3637,10 +3676,18 @@ impl<M: InputModeKind> Element for TextElement<M> {
         let state = self.state.read(cx);
         let line_numbers = if state.mode.line_number() {
             let mut line_numbers = Vec::with_capacity(last_layout.visible_buffer_lines.len());
+            let text_size = if state.live.is_some() {
+                text_size.min(px(11.))
+            } else {
+                text_size
+            };
             let other_line_runs = vec![TextRun {
                 len: line_number_len,
                 font: style.font(),
-                color: state.editor_style.muted_foreground,
+                color: state
+                    .editor_style
+                    .muted_foreground
+                    .opacity(if state.live.is_some() { 0.65 } else { 1. }),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -3742,7 +3789,36 @@ impl<M: InputModeKind> Element for TextElement<M> {
             cx,
         );
 
-        let token_elements = self.prepaint_tokens(&last_layout, bounds, token_elements, window, cx);
+        let mut token_elements =
+            self.prepaint_tokens(&last_layout, bounds, token_elements, window, cx);
+        let state = self.state.read(cx);
+        if let Some(live) = state
+            .live
+            .as_ref()
+            .filter(|l| l.revision == state.document_revision && !l.rows.is_empty())
+        {
+            let mut bottom = bounds.origin.y + last_layout.visible_top;
+            let mut items = Vec::new();
+            for (ix, &row) in last_layout.visible_buffer_lines.iter().enumerate() {
+                bottom += last_layout.lines[ix].size(line_height).height;
+                let text = state.text.slice_line(row).to_string();
+                if let Some(&rows) = live.rows.get(&text) {
+                    let h = line_height * rows as f32;
+                    let origin = point(bounds.left() + last_layout.line_number_width, bottom - h);
+                    let dimensions = size(last_layout.content_width, h);
+                    items.push((
+                        origin,
+                        dimensions,
+                        (live.render)(&text, state.text.line_start_offset(row), dimensions),
+                    ));
+                }
+            }
+            for (origin, dimensions, mut element) in items {
+                element.layout_as_root(dimensions.map(gpui::AvailableSpace::Definite), window, cx);
+                element.prepaint_at(origin, window, cx);
+                token_elements.push(element);
+            }
+        }
 
         // The layout is published here, at the end of prepaint, not in paint.
         // Under GPUI Fast a view drawn again from the last frame around a view
@@ -4098,7 +4174,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 );
                 let line_bounds = Bounds::new(
                     p,
-                    size(prepaint.last_layout.content_width, line.size(line_height).height),
+                    size(
+                        prepaint.last_layout.content_width,
+                        line.size(line_height).height,
+                    ),
                 );
                 for &mask in selection_text_masks
                     .iter()

@@ -17,6 +17,7 @@ use crate::services::app_services;
 pub struct NoteTemplatesWindow {
     templates: Vec<NoteTemplate>,
     selected: Option<usize>,
+    entered: Entity<InputState>,
     name: Entity<InputState>,
     title: Entity<InputState>,
     body: Entity<TextareaState>,
@@ -45,6 +46,9 @@ impl NoteTemplatesWindow {
                 .placeholder(crate::i18n::tr_static("Папка, например Дневник/2026"))
         });
         let mut this = Self {
+            entered: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(crate::i18n::tr_static("Новая заметка"))
+            }),
             templates,
             selected: None,
             name,
@@ -266,6 +270,23 @@ impl Render for NoteTemplatesWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(crate::i18n::tr_static("Дата: ГГГГ-ММ-ДД; время в имени использует ЧЧ-ММ, чтобы путь оставался допустимым.")),
             )
+            .child(Input::new(&self.entered))
+            .child(Button::new("use-template").primary().label(crate::i18n::tr_static("Создать по шаблону"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let mut template = NoteTemplate::blank("");
+                    template.title_pattern = this.title.read(cx).value().to_string();
+                    template.folder = this.folder.read(cx).value().to_string();
+                    template.body_pattern = this.body.read(cx).value().to_string();
+                    let entered = this.entered.read(cx).value();
+                    let title = if entered.trim().is_empty() {crate::i18n::tr_static("Новая заметка")} else {entered.trim()};
+                    match shell::notes::create_note_from_template(&this.notes, &template, title) {
+                        Ok(note) => {
+                            crate::navigation::request_open_note(cx, note.relpath);
+                            window.remove_window();
+                        }
+                        Err(e) => {this.status = Some(e.to_string()); cx.notify();}
+                    }
+                })))
             .children(self.status.clone().map(|status| div().child(status)))
             .child(
                 h_flex()

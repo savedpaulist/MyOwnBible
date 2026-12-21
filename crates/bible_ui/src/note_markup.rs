@@ -10,10 +10,11 @@ use shell::note_markup::{Format, LinkError, format_edit, wiki_alias};
 use std::{cell::Cell, ops::Range};
 
 pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> impl IntoElement {
+    let mobile = crate::mobile::is_mobile_layout();
     let mut bar = h_flex()
         .w_full()
         .items_center()
-        .flex_wrap()
+        .when(!mobile, |bar| bar.flex_wrap())
         .gap_1()
         .px_2()
         .py_1()
@@ -80,6 +81,9 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
             Button::new(id)
                 .ghost()
                 .xsmall()
+                .when(mobile, |b| {
+                    b.small().min_w(px(36.)).h(px(36.)).flex_shrink_0()
+                })
                 .icon(label)
                 .accessibility_label(hint)
                 .when(!crate::mobile::is_mobile_layout(), |item| {
@@ -100,7 +104,7 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
     }
     let editor = editor.clone();
     let relpath = relpath.to_owned();
-    bar.child(
+    let bar = bar.child(
         Button::new("insert-wikilink")
             .ghost()
             .xsmall()
@@ -113,6 +117,7 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
                     LinkKind::Dictionary,
                     LinkKind::Commentary,
                     LinkKind::Note,
+                    LinkKind::Web,
                 ] {
                     let editor = editor.downgrade();
                     let relpath = relpath.clone();
@@ -124,16 +129,22 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
                 }
                 menu
             }),
-    )
+    );
+    div()
+        .id("formatting")
+        .w_full()
+        .when(mobile, |d| d.overflow_x_scroll())
+        .child(bar.when(mobile, |b| b.w(px(465.))))
 }
 
 #[derive(Clone, Copy)]
-enum LinkKind {
+pub(crate) enum LinkKind {
     Bible,
     BibleText,
     Dictionary,
     Commentary,
     Note,
+    Web,
 }
 
 impl LinkKind {
@@ -143,6 +154,7 @@ impl LinkKind {
             Self::BibleText => crate::i18n::tr_static("Вставить стих с текстом"),
             Self::Dictionary => crate::i18n::tr_static("Статья словаря"),
             Self::Commentary => crate::i18n::tr_static("Комментарий"),
+            Self::Web => "https://",
             Self::Note => crate::i18n::tr_static("Другая заметка"),
         }
     }
@@ -154,6 +166,7 @@ impl LinkKind {
             Self::Commentary => {
                 crate::i18n::tr_static("Модуль/Ссылка, например Комментарий/Ин 3:16")
             }
+            Self::Web => "https://example.org",
             Self::Note => crate::i18n::tr_static("Название или путь заметки внутри хранилища"),
         }
     }
@@ -163,12 +176,12 @@ impl LinkKind {
             Self::Bible | Self::BibleText => "bible:",
             Self::Dictionary => "dict:",
             Self::Commentary => "commentary:",
-            Self::Note => "",
+            Self::Note | Self::Web => "",
         }
     }
 }
 
-fn open_link_dialog(
+pub(crate) fn open_link_dialog(
     editor: WeakEntity<EditorState>,
     relpath: String,
     kind: LinkKind,
@@ -306,13 +319,34 @@ impl LinkDialog {
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value();
-        let replacement = match shell::note_markup::link(
-            app_services(cx),
-            &self.relpath,
-            self.kind.prefix(),
-            &self.selected,
-            &value,
-        ) {
+        let link = if matches!(self.kind, LinkKind::Web) {
+            let url = value.trim();
+            if (url.starts_with("https://") || url.starts_with("http://"))
+                && !url.contains(char::is_whitespace)
+                && !url.contains(['<', '>'])
+            {
+                let label = if self.selected.is_empty() {
+                    url
+                } else {
+                    &self.selected
+                };
+                Ok(format!(
+                    "[{}](<{url}>)",
+                    label.replace('[', "\\[").replace(']', "\\]")
+                ))
+            } else {
+                Err(LinkError::Invalid)
+            }
+        } else {
+            shell::note_markup::link(
+                app_services(cx),
+                &self.relpath,
+                self.kind.prefix(),
+                &self.selected,
+                &value,
+            )
+        };
+        let replacement = match link {
             Ok(value) => value,
             Err(error) => {
                 self.error = Some(match error {

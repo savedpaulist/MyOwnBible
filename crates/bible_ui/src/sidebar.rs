@@ -28,6 +28,30 @@ use crate::navigation;
 use crate::panels::SearchPanel;
 use crate::services::app_services;
 
+fn change_summary(row: &shell::services::Change, english: bool) -> String {
+    let action = match row.action.as_str() {
+        "insert" => ("Добавление", "Added"),
+        "delete" => ("Удаление", "Deleted"),
+        "move" => ("Перемещение", "Moved"),
+        _ => ("Изменение", "Edited"),
+    };
+    let action = if english { action.1 } else { action.0 };
+    if row.entity != "annotations" {
+        return action.to_owned();
+    }
+    let style = match row.style.as_deref() {
+        Some("word_color") => crate::i18n::tr_static("Цвет шрифта"),
+        Some("highlight") => crate::i18n::tr_static("Фон"),
+        Some("underline") => crate::i18n::tr_static("Подчёркивание"),
+        _ => "",
+    };
+    [action, style, palette::label(&row.detail)]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Пункт менюшки.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Section {
@@ -255,6 +279,9 @@ impl Section {
 pub struct SidebarView {
     section: Section,
     change_pages: Vec<i64>,
+    change_words: HashMap<String, Option<String>>,
+    expanded_change: Option<(String, Vec<i64>)>,
+    change_error: Option<i64>,
     collapsed: bool,
     /// Контент выбранного раздела; при скрытии остаётся только полоса иконок.
     content_visible: bool,
@@ -270,8 +297,6 @@ pub struct SidebarView {
     note_folders: Vec<shell::notes::NoteFolder>,
     notes_tree: Entity<TreeState>,
     expanded_note_folders: HashSet<String>,
-    new_note_input: Entity<InputState>,
-    new_folder_input: Entity<InputState>,
     new_tag_input: Entity<InputState>,
     tag_search_input: Entity<InputState>,
     commentary_module: Option<ModuleId>,
@@ -310,13 +335,6 @@ impl SidebarView {
             });
         let tag_rename_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr_static("Имя тега…")));
-        let new_note_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(crate::i18n::tr_static("Папка/Название новой заметки"))
-        });
-        let new_folder_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::i18n::tr_static("Название новой папки"))
-        });
         let new_tag_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr_static("Имя нового тега…"))
         });
@@ -364,26 +382,6 @@ impl SidebarView {
                     }
                 },
             ),
-            // Enter в поле новой заметки — создать и открыть вкладкой.
-            cx.subscribe_in(
-                &new_note_input,
-                window,
-                |this, input, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        let name = input.read(cx).value().to_string();
-                        this.create_note(name, window, cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &new_folder_input,
-                window,
-                |this, input, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.create_note_folder(input.read(cx).value().to_string(), window, cx);
-                    }
-                },
-            ),
             cx.subscribe_in(
                 &new_tag_input,
                 window,
@@ -418,6 +416,30 @@ impl SidebarView {
                         input.focus_handle(cx).focus(window, cx);
                     });
                     cx.notify();
+                },
+            ),
+            cx.subscribe(
+                &navigation::bus(cx),
+                |this, _, _: &navigation::AnnotationsChanged, cx| {
+                    if this.section == Section::Changes {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe(
+                &navigation::bus(cx),
+                |this, _, _: &navigation::ChainsChanged, cx| {
+                    if this.section == Section::Changes {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe(
+                &navigation::bus(cx),
+                |this, _, _: &navigation::QuestionsChanged, cx| {
+                    if this.section == Section::Changes {
+                        cx.notify();
+                    }
                 },
             ),
             // Теги изменились (пикер в чтении, действия здесь) —
@@ -481,6 +503,9 @@ impl SidebarView {
         let mut this = Self {
             section: Section::from_settings(&settings.sidebar_section),
             change_pages: Vec::new(),
+            change_words: HashMap::new(),
+            expanded_change: None,
+            change_error: None,
             collapsed: settings.sidebar_collapsed,
             content_visible: settings.sidebar_visible,
             content_width: px(settings.sidebar_content_width.max(120.)),
@@ -493,8 +518,6 @@ impl SidebarView {
             note_folders: Vec::new(),
             notes_tree,
             expanded_note_folders: HashSet::new(),
-            new_note_input,
-            new_folder_input,
             new_tag_input,
             tag_search_input,
             commentary_module: None,
@@ -540,6 +563,10 @@ impl SidebarView {
             Section::Comments if self.commentary_module.is_some() => {
                 self.close_commentary_module(cx)
             }
+            Section::Changes if self.expanded_change.is_some() => {
+                self.expanded_change = None;
+                cx.notify();
+            }
             Section::Tags if self.open_tag.is_some() => self.close_tag(cx),
             Section::Dictionaries => {
                 return self
@@ -553,6 +580,8 @@ impl SidebarView {
 
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.change_pages.clear();
+        self.change_words.clear();
+        self.expanded_change = None;
         if self.section == section {
             // Повторный клик по той же иконке прячет только контент.
             self.content_visible = !self.content_visible;
@@ -581,6 +610,8 @@ impl SidebarView {
     /// Используется программной навигацией из других панелей.
     fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.change_pages.clear();
+        self.change_words.clear();
+        self.expanded_change = None;
         self.section = section;
         self.content_visible = true;
         if section == Section::Tags && !self.tags_loaded {
@@ -637,6 +668,7 @@ impl SidebarView {
     // --- Заметки (этап 15.2: список, открытие — вкладкой в центре) -------
 
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.change_words.clear();
         if self.vault.refresh(cx) {
             self.reload_notes(cx);
         }
@@ -717,48 +749,6 @@ impl SidebarView {
     }
 
     /// Создать заметку и открыть её вкладкой в центре.
-    fn create_note(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let name = name.trim().to_string();
-        let Some(index) = notes_index(cx) else {
-            return;
-        };
-        let result = if name.is_empty() {
-            shell::notes::create_untitled_note(&index, crate::i18n::tr_static("Новая заметка"))
-        } else {
-            shell::notes::create_note(&index, &name)
-        };
-        match result {
-            Ok(doc) => {
-                self.new_note_input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                });
-                self.reload_notes(cx);
-                navigation::request_open_note(cx, doc.relpath);
-            }
-            Err(error) => log::error!("create note {name}: {error:#}"),
-        }
-        cx.notify();
-    }
-
-    fn create_note_folder(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let name = name.trim();
-        if name.is_empty() {
-            return;
-        }
-        let Some(index) = notes_index(cx) else {
-            return;
-        };
-        match shell::notes::create_folder(&index, name) {
-            Ok(_) => {
-                self.new_folder_input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                });
-                self.reload_notes(cx);
-            }
-            Err(error) => log::error!("create note folder {name}: {error:#}"),
-        }
-    }
-
     // --- Теги (этап 21) ---------------------------------------------------
 
     fn create_tag(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1466,10 +1456,6 @@ impl SidebarView {
             );
             menu
         });
-        let templates = notes_index(cx)
-            .and_then(|index| shell::notes::load_templates(&index).ok())
-            .unwrap_or_default();
-        let template_title = self.new_note_input.read(cx).value().to_string();
         let explorer: AnyElement = if self.notes_list.is_empty() && self.note_folders.is_empty() {
             div()
                 .flex_1()
@@ -1494,89 +1480,284 @@ impl SidebarView {
             .h_full()
             .min_h_0()
             .child(
-section_actions(cx)
-                    .child(
-                        Button::new("sidebar-note-create")
-                            .small()
-                            .icon(gpui_kit::assets::IconName::Plus).label(crate::i18n::tr(cx, "+ Новая заметка").trim_start_matches("+ ").to_string())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let name = this.new_note_input.read(cx).value().to_string();
-                                this.create_note(name, window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .child(Input::new(&self.new_note_input).small()),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.new_folder_input).small()),
-                            )
-                            .child(
-                                Button::new("sidebar-folder-create")
-                                    .xsmall()
-                                    .icon(gpui_kit::assets::IconName::Plus).label(crate::i18n::tr(cx, "+ Новая папка").trim_start_matches("+ ").to_string())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let name = this.new_folder_input.read(cx).value().to_string();
-                                        this.create_note_folder(name, window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("sidebar-note-template")
-                                    .xsmall()
-                                    .label(crate::i18n::tr_static("Создать по шаблону"))
-                                    .dropdown_menu(move |mut menu, _, _| {
-                                        for template in &templates {
-                                            let template = template.clone();
-                                            let entered_title = if template_title.trim().is_empty() {
-                                                crate::i18n::tr_static("Новая заметка").to_string()
-                                            } else {
-                                                template_title.clone()
-                                            };
-                                            menu = menu.item(PopupMenuItem::new(template.name.clone()).on_click(
-                                                move |_, _, cx| {
-                                                    let Some(index) = shell::notes::current(app_services(cx)) else { return };
-                                                    match shell::notes::create_note_from_template(&index, &template, &entered_title) {
-                                                        Ok(note) => navigation::request_open_note(cx, note.relpath),
-                                                        Err(error) => log::error!("create from template: {error:#}"),
-                                                    }
-                                                },
-                                            ));
-                                        }
-                                        menu
-                                    }),
-                            )
-                            .child(
-                                Button::new("sidebar-note-template-settings")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(crate::i18n::tr_static("Шаблоны…"))
-                                    .on_click(|_, _, cx| crate::note_templates::open(cx)),
-                            ),
-                    ),
+                h_flex().w_full().gap_1().py_1()
+                    .child(Button::new("sidebar-note-create").xsmall().flex_1()
+                        .label(crate::i18n::tr_static("+ Заметка"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(index) = notes_index(cx) else { return };
+                            match shell::notes::create_untitled_note(&index, crate::i18n::tr_static("Новая заметка")) {
+                                Ok(doc) => {
+                                    this.reload_notes(cx);
+                                    navigation::request_open_note(cx, doc.relpath);
+                                }
+                                Err(error) => log::error!("create note: {error:#}"),
+                            }
+                        })))
+                    .child(Button::new("sidebar-note-template").xsmall().flex_1()
+                        .label(crate::i18n::tr_static("+ Из шаблона"))
+                        .on_click(|_, _, cx| crate::note_templates::open(cx)))
+                    .child(Button::new("sidebar-folder-create").xsmall().flex_1()
+                        .label(crate::i18n::tr_static("+ Папка"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(index) = notes_index(cx) else { return };
+                            match shell::notes::create_untitled_folder(&index, crate::i18n::tr_static("Новая папка")) {
+                                Ok(()) => this.reload_notes(cx),
+                                Err(error) => log::error!("create folder: {error:#}"),
+                            }
+                        }))),
             )
             .child(explorer)
             .into_any_element()
     }
 
-    fn render_changes(&self, cx: &Context<Self>) -> AnyElement {
+    fn open_change(
+        &mut self,
+        row: &shell::services::Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use shell::services::ChangeTarget::*;
+        let services = app_services(cx);
+        let Some(target) = services
+            .history()
+            .ok_or_else(|| anyhow::anyhow!("no history"))?
+            .change_target(row)?
+        else {
+            anyhow::bail!("missing history target");
+        };
+        match target {
+            Passage {
+                module,
+                reference,
+                word,
+                comment,
+            } => {
+                let module = module
+                    .map(ModuleId)
+                    .or_else(|| Self::preferred_bible_module(cx))
+                    .ok_or_else(|| anyhow::anyhow!("no translation"))?;
+                let (book, chapter, verse) = (reference.book, reference.chapter, reference.verse);
+                anyhow::ensure!(
+                    services
+                        .verse_numbers_of(&module, book, chapter)
+                        .contains(&verse),
+                    "verse unavailable"
+                );
+                let focus = comment.map(|id| {
+                    let entry = services
+                        .books_of(&module)
+                        .into_iter()
+                        .find(|b| b.book_number == book.0);
+                    let short = self.book_label(book, cx);
+                    navigation::FocusComment {
+                        verse: navigation::VerseActivated {
+                            module: module.clone(),
+                            book,
+                            chapter,
+                            verse,
+                            book_title: entry.map(|b| b.long_name).unwrap_or_else(|| short.clone()),
+                            book_short: short,
+                        },
+                        word,
+                        id,
+                    }
+                });
+                let mut request = navigation::OpenBook::at(module, book, chapter, verse);
+                request.highlight_word = word;
+                if crate::mobile::is_mobile_layout() {
+                    navigation::sidebar_closed(cx);
+                }
+                navigation::request_open_book(cx, request);
+                if let Some(focus) = focus {
+                    navigation::focus_comment(cx, focus);
+                }
+            }
+            Note(path) => {
+                let vault = notes_index(cx).ok_or_else(|| anyhow::anyhow!("notes unavailable"))?;
+                anyhow::ensure!(
+                    shell::notes::absolute_path(&vault, &path).is_file(),
+                    "missing note"
+                );
+                if crate::mobile::is_mobile_layout() {
+                    navigation::sidebar_closed(cx);
+                }
+                navigation::request_open_note(cx, path);
+            }
+            Tag(id) => {
+                self.reload_tags(cx);
+                let tag = self
+                    .tags
+                    .iter()
+                    .find(|tag| tag.id == id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing tag"))?;
+                self.open_tag_drilldown(tag, window, cx);
+                self.show_section(Section::Tags, cx);
+            }
+            Question(id) => {
+                self.questions.update(cx, |questions, cx| {
+                    questions.open_from_history(&id, window, cx)
+                })?;
+                self.show_section(Section::Questions, cx);
+            }
+            Chain { id, node } => {
+                anyhow::ensure!(
+                    self.chains
+                        .update(cx, |chains, cx| chains.open_from_history(&id, node, cx)),
+                    "chain unavailable"
+                );
+                self.show_section(Section::Chains, cx);
+            }
+        }
+        Ok(())
+    }
+
+    fn change_title(&mut self, row: &shell::services::Change, cx: &App) -> String {
+        let english = crate::i18n::is_english(cx);
+        let address = row
+            .address
+            .map(|(b, c, v)| format!("{} {c}:{v}", self.book_label(BookNumber(b), cx)));
+        let name = match row.entity.as_str() {
+            "tags" => ("Тег", "Tag"),
+            "verse_tags" => ("Тег стиха", "Verse tag"),
+            "verse_comments" => ("Комментарий", "Comment"),
+            "annotations" => ("Оформление", "Formatting"),
+            "study_questions" => ("Вопрос", "Question"),
+            "chains" => ("Цепочка", "Chain"),
+            "notes" => ("Заметка", "Note"),
+            _ => ("Звено цепочки", "Chain node"),
+        };
+        let name = if english { name.1 } else { name.0 };
+        if row.archived {
+            let archive = if english { "Archive" } else { "Архив" };
+            let label = address.unwrap_or_else(|| row.detail.clone());
+            return format!("{archive} · {name} · {label}");
+        }
+        if let Some(module) = &row.module {
+            let address = address.unwrap_or_default();
+            if let Some(index) = row.word_index {
+                let word = self
+                    .change_words
+                    .entry(row.key.clone())
+                    .or_insert_with(|| app_services(cx).history_word(row))
+                    .as_ref()
+                    .map(|w| format!("«{w}»"))
+                    .unwrap_or_else(|| {
+                        if english {
+                            "Word".into()
+                        } else {
+                            "Слово".into()
+                        }
+                    });
+                return format!("{word} · {address} · №{} · {module}", index + 1);
+            }
+            return format!("{name} · {address} · {module}");
+        }
+        let label = address
+            .map(|a| format!("{name} · {a}"))
+            .unwrap_or_else(|| name.to_owned());
+        format!("{label} · {}", row.detail)
+    }
+
+    fn change_pager(
+        &self,
+        inside: bool,
+        has_newer: bool,
+        older: Option<i64>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if !has_newer && older.is_none() {
+            return None;
+        }
+        let mut controls = h_flex().gap_2().p_1();
+        for (label, cursor) in has_newer
+            .then_some(("Новее", None))
+            .into_iter()
+            .chain(older.map(|id| ("Ранее", Some(id))))
+        {
+            let id = SharedString::from(format!("activity-{inside}-{label}"));
+            controls = controls.child(
+                Button::new(id)
+                    .small()
+                    .label(crate::i18n::tr(cx, label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let pages = if inside {
+                            let Some((_, pages)) = &mut this.expanded_change else {
+                                return;
+                            };
+                            pages
+                        } else {
+                            this.expanded_change = None;
+                            &mut this.change_pages
+                        };
+                        if let Some(id) = cursor {
+                            pages.push(id);
+                        } else {
+                            pages.pop();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(controls)
+    }
+
+    fn change_details(&self, key: &str, pages: &[i64], cx: &Context<Self>) -> AnyElement {
+        let before = pages.last().copied().unwrap_or(i64::MAX);
+        let english = crate::i18n::is_english(cx);
+        let Some(mut rows) = app_services(cx)
+            .history()
+            .and_then(|db| db.item_changes_before(key, before).ok())
+        else {
+            return div()
+                .child(if english {
+                    "History unavailable"
+                } else {
+                    "История недоступна"
+                })
+                .into_any_element();
+        };
+        let more = rows.len() > 50;
+        rows.truncate(50);
+        let last = rows.last().map(|r| r.id).unwrap_or_default();
+        let details = v_flex().pl_3().pb_2().gap_1().children(self.change_pager(
+            true,
+            !pages.is_empty(),
+            more.then_some(last),
+            cx,
+        ));
+        let mut events = v_flex()
+            .id(("activity-events", last as usize))
+            .w_full()
+            .max_h(px(280.))
+            .gap_2();
+        for row in rows {
+            let mut item = v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(row.time.clone()),
+                )
+                .child(div().text_sm().child(change_summary(&row, english)));
+            if row.entity != "annotations" {
+                item = item.child(div().text_sm().child(row.detail));
+            }
+            events = events.child(item);
+        }
+        details
+            .child(events.overflow_y_scrollbar())
+            .into_any_element()
+    }
+
+    fn render_changes(&mut self, cx: &Context<Self>) -> AnyElement {
         let before = self.change_pages.last().copied().unwrap_or(i64::MAX);
         let english = crate::i18n::is_english(cx);
         let Some(mut rows) = app_services(cx)
             .history()
-            .and_then(|db| db.changes_before(before).ok())
+            .and_then(|db| db.change_groups_before(before).ok())
         else {
             return div()
                 .p_3()
@@ -1590,29 +1771,12 @@ section_actions(cx)
         let more = rows.len() > 50;
         rows.truncate(50);
         let last = rows.last().map(|r| r.id).unwrap_or_default();
-        let mut controls = h_flex().gap_2().p_1();
-        if !self.change_pages.is_empty() {
-            controls = controls.child(
-                Button::new("newer")
-                    .small()
-                    .label(crate::i18n::tr(cx, "Новее"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.change_pages.pop();
-                        cx.notify();
-                    })),
-            );
-        }
-        if more {
-            controls = controls.child(
-                Button::new("older")
-                    .small()
-                    .label(crate::i18n::tr(cx, "Ранее"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change_pages.push(last);
-                        cx.notify();
-                    })),
-            );
-        }
+        let controls = self.change_pager(
+            false,
+            !self.change_pages.is_empty(),
+            more.then_some(last),
+            cx,
+        );
         let mut list = v_flex()
             .id(("activity", self.change_pages.len()))
             .flex_1()
@@ -1622,52 +1786,118 @@ section_actions(cx)
         if rows.is_empty() {
             list = list.child(crate::i18n::tr(cx, "Изменений пока нет"));
         }
+        // Avoid opening the verse database again on every hover or expansion.
+        let visible: HashSet<_> = rows.iter().map(|r| r.key.as_str()).collect();
+        self.change_words
+            .retain(|key, _| visible.contains(key.as_str()));
         for row in rows {
-            let (ru, en) = match row.entity.as_str() {
-                "tags" => ("Тег", "Tag"),
-                "verse_tags" => ("Тег стиха", "Verse tag"),
-                "verse_comments" => ("Комментарий", "Comment"),
-                "annotations" => ("Выделение", "Highlight"),
-                "study_questions" => ("Вопрос", "Question"),
-                "chains" => ("Цепочка", "Chain"),
-                "notes" => ("Заметка", "Note"),
-                _ => ("Звено цепочки", "Chain node"),
-            };
-            let action = match row.action.as_str() {
-                "insert" => ("Добавление", "Added"),
-                "delete" => ("Удаление", "Deleted"),
-                _ => ("Изменение", "Edited"),
-            };
-            let title = if english {
-                format!("{en} · {}", action.1)
+            let title = self.change_title(&row, cx);
+            let expanded = self
+                .expanded_change
+                .as_ref()
+                .filter(|(key, _)| key == &row.key);
+            let key = row.key.clone();
+            let icon = if expanded.is_some() {
+                gpui_kit::assets::IconName::ChevronDown
             } else {
-                format!("{ru} · {}", action.0)
+                gpui_kit::assets::IconName::ChevronRight
             };
-            let address = row
-                .address
-                .map(|(b, c, v)| format!("{} {c}:{v} · ", self.book_label(BookNumber(b), cx)))
-                .unwrap_or_default();
-            list = list.child(
-                v_flex()
-                    .flex_shrink_0()
-                    .w_full()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(row.time),
-                    )
-                    .child(div().text_sm().child(title))
-                    .child(div().text_sm().child(format!("{address}{}", row.detail))),
-            );
+            let header = h_flex()
+                .id(("activity-group", row.id as usize))
+                .w_full()
+                .gap_1()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|style| style.bg(crate::ui_scale::hover_background(cx)))
+                .child(Icon::new(icon).small())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().child(title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(format!("{} · {}", row.time, change_summary(&row, english))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .bg(cx.theme().muted)
+                        .text_xs()
+                        .px_2()
+                        .py_1()
+                        .child(row.total.to_string()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.expanded_change = if this
+                        .expanded_change
+                        .as_ref()
+                        .is_some_and(|(active, _)| active == &key)
+                    {
+                        None
+                    } else {
+                        Some((key.clone(), Vec::new()))
+                    };
+                    cx.notify();
+                }));
+            let mut line = h_flex()
+                .w_full()
+                .gap_1()
+                .child(div().flex_1().min_w_0().child(header));
+            let failed = self.change_error == Some(row.id);
+            if row.has_destination() {
+                let label = crate::i18n::tr(cx, "Перейти к элементу");
+                line = line.child(
+                    Button::new(("activity-open", row.id as usize))
+                        .ghost()
+                        .small()
+                        .flex_shrink_0()
+                        .when(crate::mobile::is_mobile_layout(), |button| {
+                            button.w(px(44.)).h(px(44.))
+                        })
+                        .icon(gpui_kit::assets::IconName::ArrowRight)
+                        .accessibility_label(label.clone())
+                        .when(!crate::mobile::is_mobile_layout(), |button| {
+                            button.tooltip(label)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.change_error = None;
+                            if let Err(error) = this.open_change(&row, window, cx) {
+                                log::warn!("open history item: {error:#}");
+                                this.change_error = Some(row.id);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            let mut group = v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(line)
+                .children(failed.then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(crate::i18n::tr(cx, "Не удалось открыть элемент"))
+                }));
+            if let Some((key, pages)) = expanded {
+                group = group.child(self.change_details(key, pages, cx));
+            }
+            list = list.child(group);
         }
         v_flex()
             .size_full()
             .min_h_0()
-            .child(controls)
+            .children(controls)
             .child(list.overflow_y_scrollbar())
             .into_any_element()
     }

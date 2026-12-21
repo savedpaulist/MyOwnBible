@@ -878,6 +878,12 @@ impl WorkspaceView {
                             area.add_panel_view(panel_handle(panel), fallback, None, window, cx);
                             id
                         }
+                        ContextPanel::NAME => {
+                            let panel = cx.new(|cx| ContextPanel::new(window, cx));
+                            let id = PanelId::from(panel.entity_id());
+                            area.add_panel_view(panel_handle(panel), fallback, None, window, cx);
+                            id
+                        }
                         ChainsPanel::NAME => {
                             let panel = cx.new(|cx| ChainsPanel::new(window, cx));
                             let id = PanelId::from(panel.entity_id());
@@ -926,6 +932,12 @@ impl WorkspaceView {
         };
         match target {
             Some(reader) => {
+                if !reader.read(cx).is_active_reader() {
+                    let id = PanelId::from(reader.entity_id());
+                    self.dock_area.update(cx, |area, cx| {
+                        area.select_panel(id, window, cx);
+                    });
+                }
                 reader.update(cx, |reader, cx| reader.open_book(request, window, cx));
             }
             None => {
@@ -1127,7 +1139,10 @@ impl WorkspaceView {
     /// Открыть (или активировать существующую) вкладку заметки в центре
     /// (этап 15.2). Дедупликация по relpath, как у статей.
     fn open_note_tab(&mut self, relpath: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_notes.retain(|_, weak| weak.upgrade().is_some());
+        self.open_notes = self.open_notes.drain().filter_map(|(_, weak)| {
+            let tab = weak.upgrade()?;
+            Some((tab.read(cx).relpath().to_owned(), weak))
+        }).collect();
         if let Some(tab) = self.open_notes.get(relpath).and_then(|weak| weak.upgrade()) {
             let id = PanelId::from(tab.entity_id());
             self.dock_area.update(cx, |area, cx| {

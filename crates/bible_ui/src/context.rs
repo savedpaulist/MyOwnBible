@@ -97,6 +97,7 @@ pub struct ContextPanel {
     comment_input: Entity<TextareaState>,
     /// Independent saved notes for the active verse, newest first.
     verse_notes: Vec<VerseComment>,
+    focused_comment: Option<String>,
     /// Цепочки, использующие активный стих (полоса над секциями, §6.8).
     chain_hits: Vec<shell::chains::ChainHit>,
     /// Пикер Strong's-словаря секции «Слово» (закрепление в настройках).
@@ -243,6 +244,19 @@ impl ContextPanel {
                     cx.notify();
                 },
             ),
+            cx.subscribe_in(
+                &navigation::bus(cx),
+                window,
+                |this, _, event: &navigation::FocusComment, window, cx| {
+                    this.activate_verse(&event.verse, window, cx);
+                    let mut anchor = Self::comment_anchor(&event.verse.location());
+                    anchor.word_index = event.word;
+                    this.verse_notes = shell::verse_comments(app_services(cx), &anchor);
+                    this.focused_comment = Some(event.id.clone());
+                    this.open_section = Some(SECTION_NOTES);
+                    cx.notify();
+                },
+            ),
             // Кнопки Status bar: раскрыть запрошенную секцию (этап 18).
             cx.subscribe_in(
                 &navigation::bus(cx),
@@ -275,6 +289,7 @@ impl ContextPanel {
             location,
             comment_input,
             verse_notes: Vec::new(),
+            focused_comment: None,
             chain_hits: Vec::new(),
             cross_ref_error: None,
             dict_select,
@@ -352,6 +367,7 @@ impl ContextPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focused_comment = None;
         self.verse_notes = shell::verse_comments(app_services(cx), &Self::comment_anchor(location));
         self.comment_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
@@ -1007,8 +1023,57 @@ impl ContextPanel {
         }
         let weak = cx.entity().downgrade();
         let weak_save = weak.clone();
-        let notes = self.verse_notes.clone();
+        let mut notes = self.verse_notes.clone();
+        let focused = self
+            .focused_comment
+            .as_ref()
+            .and_then(|id| notes.iter().position(|note| &note.id == id))
+            .map(|index| notes.remove(index));
+        let render_note = |note: VerseComment, selected: bool| {
+            let id = note.id;
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if selected {
+                    cx.theme().primary
+                } else {
+                    cx.theme().border
+                })
+                .bg(if selected {
+                    cx.theme().list_active
+                } else {
+                    cx.theme().sidebar
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(note.body),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("remove-verse-note-{id}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::X)
+                        .when(!crate::mobile::is_mobile_layout(), |item| {
+                            item.tooltip(crate::i18n::tr_static("Удалить заметку"))
+                        })
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, window, cx| {
+                                _ = weak
+                                    .update(cx, |this, cx| this.remove_comment(&id, window, cx));
+                            }
+                        }),
+                )
+        };
         v_flex()
+            .children(focused.map(|note| render_note(note, true)))
             .w_full()
             .min_w_0()
             .p_2()
@@ -1047,42 +1112,7 @@ impl ContextPanel {
                             )),
                     ),
             )
-            .children(notes.into_iter().map(|note| {
-                let id = note.id.clone();
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().sidebar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(note.body),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("remove-verse-note-{id}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(gpui_kit::assets::IconName::X)
-                            .when(!crate::mobile::is_mobile_layout(), |item| {
-                                item.tooltip(crate::i18n::tr_static("Удалить заметку"))
-                            })
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, window, cx| {
-                                    _ = weak.update(cx, |this, cx| {
-                                        this.remove_comment(&id, window, cx)
-                                    });
-                                }
-                            }),
-                    )
-            }))
+            .children(notes.into_iter().map(|note| render_note(note, false)))
             .into_any_element()
     }
 

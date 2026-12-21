@@ -20,7 +20,7 @@ use crate::paths;
 
 /// Актуальная версия схемы. Поднимаем при изменении DDL; миграции —
 /// пронумерованные блоки в `SCHEMA`.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Миграция v1: аннотации и комментарии к стихам (§4.2.2).
 const MIGRATION_V1: &str = "
@@ -236,7 +236,10 @@ impl StateDb {
                 }
             }
             if version < 8 {
-                crate::history::migrate(connection)?;
+                crate::history::create_tables(connection)?;
+            }
+            if version < 9 {
+                crate::history::group_activity(connection)?;
             }
             connection.exec_bound(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?) \

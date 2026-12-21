@@ -10,6 +10,10 @@ mobile-layout-preview = []
 eink = []
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ttf-parser = "0.25"
+flate2 = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 async-channel = "2.5"
 notify = "8"
 gpui-kit = "0.10.0"

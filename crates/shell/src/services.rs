@@ -110,7 +110,37 @@ pub struct AppServices {
     pub(crate) _notes_watcher: Mutex<Option<notes_core::watcher::VaultWatcher>>,
 }
 
+pub use app_state::history::{Change, ChangeTarget};
+
 impl AppServices {
+    pub fn history_word(&self, change: &Change) -> Option<String> {
+        use bible_domain::ports::VerseSource as _;
+        let (book, chapter, verse) = change.address?;
+        let index = change.word_index?;
+        let module = ModuleId::from(change.module.as_deref()?);
+        let reference = bible_domain::ids::VerseRef::single(
+            BookNumber(book),
+            chapter.try_into().ok()?,
+            verse.try_into().ok()?,
+        );
+        let raw = self.registry.verse_range(&module, &reference).ok()?;
+        let parsed = RawVerseItem::new(
+            reference.chapter,
+            reference.verse,
+            raw,
+            self.parse_options(),
+        )
+        .parse();
+        let word: String = parsed
+            .clean
+            .tokens
+            .iter()
+            .filter(|t| t.word_index_in_verse == index)
+            .map(|t| t.text.as_str())
+            .collect();
+        (!word.is_empty()).then_some(word)
+    }
+
     pub fn history(&self) -> Option<&app_state::db::StateDb> {
         self.state_db.as_deref()
     }
@@ -929,6 +959,35 @@ mod tests {
     }
 
     use crate::fixtures::services;
+
+    #[test]
+    fn history_uses_the_selected_occurrence_and_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        for (module, text) in [("A", "мир и мир"), ("B", "свет и тьма")] {
+            let db = crate::fixtures::john(dir.path(), module);
+            db.exec_bound("INSERT INTO verses VALUES(500, 3, 16, ?)")
+                .unwrap()(text)
+            .unwrap();
+        }
+        let services = services(dir.path());
+        let db = app_state::db::StateDb::in_memory().unwrap();
+        db.with(|c| {
+            c.exec("INSERT INTO annotations VALUES ('A',500,3,16,2,'highlight','yellow',1)")?()
+        })
+        .unwrap();
+        let change = db.change_groups_before(i64::MAX).unwrap().remove(0);
+        assert_eq!(services.history_word(&change).as_deref(), Some("мир"));
+        let target = db.change_target(&change).unwrap().unwrap();
+        assert_eq!(
+            target,
+            ChangeTarget::Passage {
+                module: Some("A".into()),
+                reference: bible_domain::ids::VerseRef::single(BookNumber(500), 3, 16),
+                word: Some(2),
+                comment: None,
+            }
+        );
+    }
 
     #[test]
     fn raw_book_keeps_order_and_parse_settings_for_late_rows() {
