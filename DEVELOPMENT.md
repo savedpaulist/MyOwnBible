@@ -111,63 +111,52 @@ cargo run --release
 
 ### Release для macOS
 
-Минимальная поддерживаемая версия — **macOS 10.15 Catalina**. Проект содержит
-собственный упаковщик `.app`, поэтому установка `cargo-bundle` не требуется.
-Сценарий проверяет версию macOS и выставляет deployment target 10.15.
+На Mac с Apple Silicon можно собрать два отдельных образа. Понадобятся
+инструменты командной строки Xcode и стабильный Rust через rustup.
+Откройте Terminal в корне проекта, где находится `Cargo.toml`.
+
+**Для Apple Silicon (M1 и новее), macOS 11.0 и выше**
 
 ```sh
-sh scripts/build-macos.sh
-sh scripts/build-macos.sh --release
-sh scripts/build-macos.sh --bundle --release
+sh scripts/build-macos.sh --dmg --locked
 ```
 
-Последняя команда создаёт обычное приложение
-`target/release/bundle/osx/MyOwnBible-Catalina.app`. Его нужно открывать через Finder —
-окно Terminal при этом не появляется.
+Получится `dist/MyOwnBible-macOS-arm64.dmg`.
 
-Не запускайте для этого проекта `cargo bundle --release`: сторонний упаковщик
-может снова записать в пакет минимальную версию из своего шаблона. Сценарий
-перед упаковкой проверяет `LC_BUILD_VERSION` самого Mach-O-файла и после
-упаковки проверяет `LSMinimumSystemVersion` в `Info.plist`. При значении выше
-10.15 сборка завершается ошибкой и не выдаёт заведомо несовместимый `.app`.
-
-Чтобы на Mac с процессором M1/M2/M3/M4 собрать приложение для старого Intel
-Mac с Catalina, используйте отдельный режим:
+**Для Intel, macOS 10.15 Catalina и выше**
 
 ```sh
+sh scripts/build-macos.sh --dmg --intel-catalina --locked
+```
+
+Получится `dist/MyOwnBible-macOS-x86_64.dmg`. При первой сборке скрипт
+установит цель Rust `x86_64-apple-darwin`, если её ещё нет.
+Для совместимости с Catalina проект компилирует шейдеры Metal при запуске
+и использует старый API типов файлов в GPUI.
+
+Указывайте параметры скрипта перед параметрами Cargo. Флаг `--dmg` включает
+релизную сборку и упаковку приложения с иконкой. Флаг `--locked` сохраняет
+версии зависимостей из `Cargo.lock`. Скрипт проверяет архитектуру, минимальную
+версию macOS в исполняемом файле и в `Info.plist`, локальную подпись приложения
+и контрольную сумму образа. Повторная сборка заменяет DMG той же архитектуры.
+
+Чтобы установить приложение, выполните `open dist`, откройте нужный DMG
+и перетащите MyOwnBible в Applications («Программы»). Извлеките образ
+и запустите приложение из «Программ». Подпись ad hoc предназначена для локальных
+сборок. На другом Mac Gatekeeper может заблокировать загруженное приложение.
+Для публичного релиза нужны подпись Developer ID и нотариализация Apple.
+
+Если нужны только `.app` и ZIP, используйте встроенный упаковщик проекта.
+Устанавливать `cargo-bundle` не требуется.
+
+```sh
+sh scripts/build-macos.sh --bundle --release
 sh scripts/build-macos.sh --bundle --intel-catalina --release
 ```
 
-Он установит Rust-цель `x86_64-apple-darwin`, соберёт именно Intel-бинарник и
-создаст пакет в
-`target/x86_64-apple-darwin/release/bundle/osx/MyOwnBible-Catalina.app`. Обычная сборка,
-созданная на M1 без `--intel-catalina`, является ARM64-приложением и на Intel
-Mac не запустится независимо от указанной минимальной версии macOS.
-Рядом автоматически создаётся ZIP-архив; для переноса на другой Mac лучше
-использовать именно его, чтобы сохранить структуру пакета и права файлов.
-
-Бэкенд GPUI в проекте использует совместимый с Catalina API типов файлов и не
-линкует отсутствующий там `UniformTypeIdentifiers.framework`.
-
-Готовый пакет находится в `target/release/bundle/osx/MyOwnBible-Catalina.app`. Именно
-пакет `.app` получает `resources/branding/macos/mob.icns` и отображает иконку
-в Finder и Dock. Обычный `cargo build --release` также собирает исполняемый
-файл, но не создаёт полноценный macOS-пакет приложения.
-
-Проверить готовый пакет на Mac можно так:
-
-```sh
-/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' \
-  target/release/bundle/osx/MyOwnBible-Catalina.app/Contents/Info.plist
-otool -l target/release/bundle/osx/MyOwnBible-Catalina.app/Contents/MacOS/MyOwnBible \
-  | grep -A5 LC_BUILD_VERSION
-```
-
-В обоих случаях минимальная версия должна быть `10.15`.
-
-Для бета-теста на Catalina рекомендуется отдельный Intel-пакет, а не
-универсальный bundle: так проще проверить реальную архитектуру и минимальную
-версию каждого исполняемого файла.
+На Apple Silicon первая команда создаёт `target/release/bundle/osx/MyOwnBible.app`,
+вторая — `target/x86_64-apple-darwin/release/bundle/osx/MyOwnBible-Catalina.app`.
+ZIP появится рядом с соответствующим приложением.
 
 ## Синхронизация и перенос данных
 

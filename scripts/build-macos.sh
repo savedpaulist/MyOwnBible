@@ -2,11 +2,17 @@
 set -eu
 
 bundle=false
+dmg=false
 target=""
 
 # Script-specific switches must precede ordinary Cargo arguments.
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --dmg)
+      dmg=true
+      bundle=true
+      shift
+      ;;
     --bundle)
       bundle=true
       shift
@@ -31,15 +37,15 @@ if [ "$major" -lt 10 ] || { [ "$major" -eq 10 ] && [ "$minor" -lt 15 ]; }; then
   exit 1
 fi
 
-export MACOSX_DEPLOYMENT_TARGET=10.15
-# Some linker/toolchain combinations ignore the environment variable for the
-# final executable. Pass the deployment target to ld as well so LC_BUILD_VERSION
-# cannot silently stay at 11.0 when building on a newer SDK.
-if [ -n "${RUSTFLAGS:-}" ]; then
-  export RUSTFLAGS="$RUSTFLAGS -C link-arg=-mmacosx-version-min=10.15"
-else
-  export RUSTFLAGS="-C link-arg=-mmacosx-version-min=10.15"
+host_arch="$(uname -m)"
+minimum=11.0
+name=MyOwnBible
+if [ -n "$target" ] || [ "$host_arch" = x86_64 ]; then
+  minimum=10.15
+  name=MyOwnBible-Catalina
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-mmacosx-version-min=$minimum"
 fi
+export MACOSX_DEPLOYMENT_TARGET="$minimum"
 
 if [ -n "$target" ] && ! rustup target list --installed | grep -qx "$target"; then
   echo "Installing the Rust target required for an Intel Catalina build: $target"
@@ -53,18 +59,22 @@ for argument in "$@"; do
   fi
 done
 
+if [ "$dmg" = true ] && [ "$release" != true ]; then
+  set -- --release "$@"
+  release=true
+fi
+
 if [ -n "$target" ]; then
   echo "Building an Intel x86_64 application for macOS 10.15 Catalina."
-  cargo build --target "$target" "$@"
+  cargo build --config "env.MACOSX_DEPLOYMENT_TARGET.value=\"$minimum\"" --target "$target" "$@"
   output_root="target/$target"
   bundle_arch="x86_64"
 else
-  host_arch="$(uname -m)"
-  echo "Building for this Mac ($host_arch) with a macOS 10.15 deployment target."
+  echo "Building for this Mac ($host_arch) with a macOS $minimum deployment target."
   if [ "$host_arch" = "arm64" ]; then
     echo "Note: this build will not run on an Intel Catalina Mac. Use --intel-catalina for that."
   fi
-  cargo build "$@"
+  cargo build --config "env.MACOSX_DEPLOYMENT_TARGET.value=\"$minimum\"" "$@"
   output_root="target"
   bundle_arch="$host_arch"
 fi
@@ -81,7 +91,7 @@ fi
 
 binary="$output_root/$profile/MyOwnBible"
 bundle_root="$output_root/$profile/bundle/osx"
-app="$bundle_root/MyOwnBible-Catalina.app"
+app="$bundle_root/$name.app"
 contents="$app/Contents"
 
 if [ ! -f "$binary" ]; then
@@ -103,24 +113,22 @@ if [ -z "$binary_minos" ]; then
   exit 1
 fi
 
-min_major="${binary_minos%%.*}"
-min_rest="${binary_minos#*.}"
-min_minor="${min_rest%%.*}"
-if [ "$min_major" -gt 10 ] || { [ "$min_major" -eq 10 ] && [ "$min_minor" -gt 15 ]; }; then
-  echo "Refusing to package $binary: Mach-O minimum is macOS $binary_minos, not Catalina." >&2
-  echo "Remove the target directory and run this script again." >&2
-  exit 1
-fi
+case "$binary_minos" in
+  "$minimum"|"$minimum".0) ;;
+  *)
+    echo "Expected macOS $minimum, found $binary_minos in $binary." >&2
+    exit 1
+    ;;
+esac
+lipo "$binary" -verify_arch "$bundle_arch"
 
-# Remove the old cargo-bundle output as well, so Finder cannot accidentally
-# open a stale package whose Info.plist still says macOS 11.
-rm -rf "$bundle_root/MyOwnBible.app" "$app"
+rm -rf "$app"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 cp "$binary" "$contents/MacOS/MyOwnBible"
 chmod 755 "$contents/MacOS/MyOwnBible"
 cp "resources/branding/macos/mob.icns" "$contents/Resources/mob.icns"
 
-cat > "$contents/Info.plist" <<'PLIST'
+cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -146,7 +154,7 @@ cat > "$contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
-  <string>10.15</string>
+  <string>$minimum</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
@@ -154,8 +162,8 @@ cat > "$contents/Info.plist" <<'PLIST'
 PLIST
 
 plist_minos="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$contents/Info.plist")"
-if [ "$plist_minos" != "10.15" ]; then
-  echo "Refusing to package: Info.plist minimum is $plist_minos, not 10.15." >&2
+if [ "$plist_minos" != "$minimum" ]; then
+  echo "Refusing to package: Info.plist minimum is $plist_minos, expected $minimum." >&2
   exit 1
 fi
 
@@ -165,7 +173,23 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$app"
 fi
 
-archive="$bundle_root/MyOwnBible-Catalina-$bundle_arch.zip"
+if [ "$dmg" = true ]; then
+  codesign --verify --deep --strict "$app"
+  mkdir -p dist
+  work="$(mktemp -d dist/.dmg.XXXXXX)"
+  trap 'rm -rf "$work"' EXIT
+  mkdir "$work/image"
+  ditto "$app" "$work/image/MyOwnBible.app"
+  ln -s /Applications "$work/image/Applications"
+  image="dist/MyOwnBible-macOS-$bundle_arch.dmg"
+  hdiutil create -volname MyOwnBible -srcfolder "$work/image" -format UDZO "$work/new.dmg"
+  hdiutil verify "$work/new.dmg"
+  mv -f "$work/new.dmg" "$image"
+  echo "Created $image"
+  exit 0
+fi
+
+archive="$bundle_root/$name-$bundle_arch.zip"
 rm -f "$archive"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
 
