@@ -135,7 +135,7 @@ const DEFAULT_FRAME_RATE_COMPATIBILITY: i8 = 0;
 const ONLY_IF_SEAMLESS: i8 = 0;
 // The display scheduler picks a compatible mode. This is not a render timer.
 const HIGH_FRAME_RATE: f32 = 120.0;
-static HIGH_REFRESH_ENABLED: std::sync::atomic::AtomicBool =
+pub(super) static HIGH_REFRESH_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
 /// Configure before creating a surface. E-paper readers should use the
@@ -1896,7 +1896,15 @@ impl PlatformWindow for AndroidPlatformWindow {
             };
             let mut active_touches = HashMap::new();
             let mut fling_guard = crate::fling_guard::FlingGuard::new();
+            let mut drag = super::drag::Drag::default();
             self.window.on_touch(move |touch| {
+                let smooth_y = match touch.move_time {
+                    Some(time) => drag.sample(time, touch.y, super::frame_source::frame_time()),
+                    None => {
+                        drag = super::drag::Drag::default();
+                        None
+                    }
+                };
                 let phase = match touch.action {
                     0 => gpui::TouchPhase::Started,
                     1 => gpui::TouchPhase::Ended,
@@ -1923,7 +1931,9 @@ impl PlatformWindow for AndroidPlatformWindow {
                     id,
                     phase,
                     position: gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
-                    predicted_position: None,
+                    predicted_position: smooth_y.map(|y| {
+                        gpui::point(gpui::px(touch.x / scale), gpui::px(y / scale))
+                    }),
                     force: None,
                 };
                 let mut cb = cb.lock();
@@ -2381,6 +2391,7 @@ mod tests {
         });
 
         w.handle_touch(TouchPoint {
+            move_time: None,
             id: 1,
             x: 100.0,
             y: 200.0,
@@ -2493,6 +2504,7 @@ mod tests {
     fn send_touch(window: &AndroidWindow, action: u32, y: f32) {
         window.handle_touch(TouchPoint {
             id: 1,
+            move_time: None,
             x: 100.,
             y,
             action,
@@ -2549,6 +2561,7 @@ mod tests {
         send_touch(&window, 0, 200.);
         window.handle_touch(TouchPoint {
             id: 2,
+            move_time: None,
             x: 120.,
             y: 220.,
             action: 0,

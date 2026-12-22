@@ -874,6 +874,7 @@ pub fn motion_event(action: u32, action_index: usize, pointers: &[Pointer]) -> b
             _ => continue,
         };
         post(Command::Touch(TouchPoint {
+            move_time: None,
             id: pointer.id,
             x: pointer.x,
             y: pointer.y,

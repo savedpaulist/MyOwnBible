@@ -164,10 +164,17 @@ fn vsync_thread(ready: mpsc::Sender<bool>) {
     }
 }
 
+static FRAME_TIME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub(super) fn frame_time() -> i64 {
+    FRAME_TIME.load(Ordering::Acquire)
+}
+
 unsafe extern "C" fn on_vsync(
-    _frame_time_nanos: std::os::raw::c_long,
+    frame_time_nanos: std::os::raw::c_long,
     _data: *mut std::ffi::c_void,
 ) {
+    FRAME_TIME.store(frame_time_nanos as i64, Ordering::Release);
     FRAME_DUE.store(true, Ordering::Release);
     wake_looper(&MAIN_LOOPER);
 }

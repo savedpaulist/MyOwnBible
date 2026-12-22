@@ -708,6 +708,15 @@ impl TouchGestureRecognizer {
                             lock_delta_to_axis(&mut delta, axis);
                         }
                         touch.emitted_position = target;
+                        // On Android the initial touch slop distinguishes taps
+                        // from drags. Do not replay it as a sudden ~20 px jump.
+                        #[cfg(target_os = "android")]
+                        {
+                            let distance = delta.magnitude() as f32;
+                            if distance > 0. {
+                                delta = delta * (1. - self.tuning.touch_slop.0 / distance).max(0.);
+                            }
+                        }
                         recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                             touch.start_position,
                             delta,

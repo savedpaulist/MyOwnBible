@@ -1022,7 +1022,7 @@ fn appearance(is_dark: bool) -> crate::android::window::WindowAppearance {
 // ── input event processing ────────────────────────────────────────────────────
 
 /// Process input events from the `AndroidApp` and dispatch them to the window.
-fn process_input_events(app: &AndroidApp) {
+fn process_input_events(app: &AndroidApp, mut pending: Option<&mut Option<super::TouchPoint>>) {
     let platform = match PLATFORM.get() {
         Some(p) => p,
         None => {
@@ -1147,6 +1147,8 @@ fn process_input_events(app: &AndroidApp) {
                                 };
 
                                 let touch = crate::android::TouchPoint {
+                                    move_time: (touch_action == AMOTION_EVENT_ACTION_MOVE && pointer_count == 1)
+                                        .then(|| motion_event.event_time()),
                                     id: pointer.pointer_id(),
                                     x: pointer.x(),
                                     y: pointer.y(),
@@ -1158,6 +1160,20 @@ fn process_input_events(app: &AndroidApp) {
                                     touch.id, touch.x, touch.y, touch.action,
                                 );
 
+                                // Android can deliver many absolute positions per
+                                // refresh. Keep only the newest single-finger move,
+                                // preserving contact boundaries and multitouch.
+                                if let Some(slot) = pending.as_deref_mut() {
+                                    if touch_action == AMOTION_EVENT_ACTION_MOVE && pointer_count == 1 {
+                                        if slot.replace(touch).is_none() {
+                                            super::frame_source::schedule_frame();
+                                        }
+                                        continue;
+                                    }
+                                    if let Some(last) = slot.take() {
+                                        win.handle_touch(last);
+                                    }
+                                }
                                 win.handle_touch(touch);
                             }
 
@@ -1245,6 +1261,10 @@ pub fn run_event_loop(app: &AndroidApp) {
     let mut iteration: u64 = 0;
     let mut paused_since = None;
     let mut app_is_active = false;
+    let mut pending_move = None;
+    let frame_hint = super::frame_hint::FrameHint::new();
+    #[cfg(debug_assertions)]
+    let mut samples = Vec::with_capacity(60);
 
     loop {
         iteration += 1;
@@ -1474,7 +1494,10 @@ pub fn run_event_loop(app: &AndroidApp) {
         }
 
         // Process input events.
-        process_input_events(app);
+        if !app_is_active || !INIT_WINDOW_DONE.load(Ordering::Relaxed) {
+            pending_move = None;
+        }
+        process_input_events(app, Some(&mut pending_move));
 
         // Deferred initialisation callbacks (runs once).
         if !INIT_WINDOW_DONE.load(Ordering::Relaxed) {
@@ -1515,14 +1538,40 @@ pub fn run_event_loop(app: &AndroidApp) {
                 }
                 if super::frame_source::take_frame() {
                     if let Some(win) = platform.primary_window() {
+                        let start = std::time::Instant::now();
+                        #[cfg(debug_assertions)]
+                        let input_time = pending_move.as_ref().and_then(|p| p.move_time);
+                        if let Some(touch) = pending_move.take() {
+                            super::frame_source::schedule_frame();
+                            win.handle_touch(touch);
+                        }
                         win.request_frame();
+                        let work = start.elapsed();
+                        if let Some(hint) = &frame_hint {
+                            hint.report(work);
+                        }
+                        #[cfg(debug_assertions)]
+                        if let Some(time) = input_time {
+                            // MotionEvent and CLOCK_MONOTONIC use the same epoch.
+                            let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } == 0 {
+                                let ns = now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64;
+                                samples.push((ns - time) / 1000);
+                                if samples.len() == 60 {
+                                    samples.sort_unstable();
+                                    log::info!("Drag input to frame end (us): p50={} p95={} max={}",
+                                        samples[29], samples[56], samples[59]);
+                                    samples.clear();
+                                }
+                            }
+                        }
                     }
 
                     // Drain lifecycle events that arrived during rendering
                     // (e.g. rotation triggers TerminateWindow while we were
                     // in get_current_texture / present).
                     drain_events(app);
-                    process_input_events(app);
+                    process_input_events(app, Some(&mut pending_move));
                 }
             }
         }
@@ -1713,7 +1762,7 @@ pub fn poll_events(timeout_ms: i32) -> bool {
         _ => {}
     });
 
-    process_input_events(app);
+    process_input_events(app, None);
 
     // Drive the GPUI rendering pipeline (same as run_event_loop).
     if let Some(platform) = PLATFORM.get() {

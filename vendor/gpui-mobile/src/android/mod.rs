@@ -230,9 +230,14 @@ pub struct AndroidKeyEvent {
     pub unicode_char: u32,
 }
 
+mod drag;
+mod frame_hint;
+
 /// A single touch point from `AInputEvent`.
 #[derive(Clone, Debug)]
 pub struct TouchPoint {
+    /// Monotonic nanoseconds, only for single-pointer native moves.
+    pub move_time: Option<i64>,
     pub id: i32,
     pub x: f32,
     pub y: f32,

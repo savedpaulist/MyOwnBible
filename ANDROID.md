@@ -26,6 +26,26 @@ The APK is written to `dist/MyOwnBible-debug-arm64-v8a.apk`. Add `-Install` to
 install it on a connected device with USB debugging enabled. Use `x86_64` for
 an Intel/AMD Android emulator.
 
+To keep an installed release and its data intact while profiling, build the
+debug app with a separate application ID in PowerShell:
+
+```powershell
+$env:ORG_GRADLE_PROJECT_bibleSideBySide = "true"
+try {
+    .\scripts\build-android.ps1 -Profile debug -Abi arm64-v8a
+} finally {
+    Remove-Item Env:ORG_GRADLE_PROJECT_bibleSideBySide
+}
+```
+
+This writes the same debug APK filename. The package is
+`com.bibleown.mobile.debug` and has its own settings and modules. For frame
+timings, select the SurfaceFlinger layer with this exact package and the
+current process ID. Use the actual presentation timestamps (second column
+of `--latency`), ignoring zero and pending values. Compare slow drags and
+flings separately and record `adb shell dumpsys meminfo com.bibleown.mobile.debug`
+after the same sequence of gestures.
+
 ## Release builds
 
 On Windows, run `./scripts/init-android-signing.ps1` once for a **new**

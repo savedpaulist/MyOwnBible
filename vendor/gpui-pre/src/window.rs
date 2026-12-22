@@ -1247,6 +1247,8 @@ pub struct Window {
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+    #[cfg(target_os = "android")]
+    pub(crate) list_glyph_offset_y: f32,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2376,6 +2378,8 @@ impl Window {
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
+            #[cfg(target_os = "android")]
+            list_glyph_offset_y: 0.,
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -5155,6 +5159,17 @@ impl Window {
                 .sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
                     let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                    // Transparent guard rows keep linear filtering inside the
+                    // glyph's atlas tile, even for fractional list positions.
+                    #[cfg(target_os = "android")]
+                    if !subpixel_rendering {
+                        let mut size = size;
+                        let stride = size.width.0 as usize;
+                        let mut padded = vec![0; bytes.len() + 2 * stride];
+                        padded[stride..stride + bytes.len()].copy_from_slice(&bytes);
+                        size.height.0 += 2;
+                        return Ok(Some((size, Cow::Owned(padded))));
+                    }
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .expect("Callback above only errors or returns Some");
@@ -5175,6 +5190,12 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 });
             } else {
+                #[cfg(target_os = "android")]
+                let bounds = {
+                    let mut bounds = bounds;
+                    bounds.origin.y.0 += self.list_glyph_offset_y - 1.;
+                    bounds
+                };
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
                     order: 0,
                     pad: 0,

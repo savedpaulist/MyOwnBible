@@ -737,10 +737,7 @@ impl ReaderPanel {
             },
         ));
 
-        // Android was laying out more than an extra full screen of verses on
-        // every scroll frame. Keep a smaller off-screen buffer there so a
-        // 120 Hz device spends its 8.3 ms budget on visible rows; desktop
-        // retains the larger buffer for wheel/trackpad jumps.
+        // Start small until the viewport and reading mode are known.
         let overdraw = if crate::mobile::is_mobile_layout() {
             px(128.)
         } else {
@@ -3220,7 +3217,7 @@ impl ReaderPanel {
             let hit_layout = layout.clone();
 
             let tap_target = reader_target.cloned();
-            let word_span = div()
+            let mut word_span = div()
                 .id(("verse-word", id))
                 .rounded_sm()
                 .child(word_text)
@@ -3248,10 +3245,9 @@ impl ReaderPanel {
                         );
                     }
                 });
-            // On Android the builder records a whole-verse long-press and
-            // deliberately returns an empty popup. Word actions live on the
-            // Word strip in the bottom dock.
-            let mut word_span = word_span.context_menu({
+            // Mobile long presses are already handled by the verse row.
+            // Build the per-word menu wrapper only on desktop.
+            let with_menu = |word_span: Stateful<Div>| word_span.context_menu({
                 let source = VerseMenu {
                     target: reader_target.cloned(),
                     module: module.clone(),
@@ -3455,21 +3451,22 @@ impl ReaderPanel {
                     .child(caret::overlay(cx, layout, cursor.offset));
             }
 
-            spans.push(
-                word_span
-                    .on_prepaint(move |bounds, window, cx| {
-                        if let Some(h) = &highlight {
-                            h.reveal(bounds, window);
-                        }
-                        cx.global::<ReaderLineBounds>()
-                            .0
-                            .borrow_mut()
-                            .entry(tab_id)
-                            .or_default()
-                            .insert((row_ix, id), bounds);
-                    })
-                    .into_any_element(),
-            );
+            let word_span = word_span.on_prepaint(move |bounds, window, cx| {
+                if let Some(h) = &highlight {
+                    h.reveal(bounds, window);
+                }
+                cx.global::<ReaderLineBounds>()
+                    .0
+                    .borrow_mut()
+                    .entry(tab_id)
+                    .or_default()
+                    .insert((row_ix, id), bounds);
+            });
+            spans.push(if crate::mobile::is_mobile_layout() {
+                word_span.into_any_element()
+            } else {
+                with_menu(word_span).into_any_element()
+            });
 
             if !trailing_text.is_empty() {
                 let trailing_id = row_ix * CHUNK_BUDGET + spans.len();
@@ -3852,6 +3849,12 @@ impl ReaderPanel {
             let selected = self.module.clone();
             let weak = cx.weak_entity();
             control("reader-module")
+                // Stretch the dropdown's trigger wrapper across the control.
+                // Padding belongs inside the hit target, not on its parent.
+                .flex_col()
+                .items_stretch()
+                .justify_center()
+                .px_0()
                 .child(
                     Button::new("reader-mobile-module")
                         .ghost()
@@ -3859,8 +3862,8 @@ impl ReaderPanel {
                         .h(control_height)
                         .w_full()
                         .min_w_0()
-                        .px_0()
-                        .label(current.clone())
+                        .px_2()
+                        .child(div().w_full().truncate().child(current.clone()))
                         .accessibility_label(current)
                         .dropdown_caret(false)
                         .dropdown_menu(move |mut menu, _, _| {
@@ -5228,6 +5231,12 @@ impl Render for ReaderPanel {
             let number_layout = (crate::mobile::is_mobile_layout()
                 && number_size <= reading_text_style.font_size.to_pixels(window.rem_size()))
             .then_some((number_size, main_baseline - number_baseline));
+            #[cfg(target_os = "android")]
+            self.list_state.set_overdraw(if self.interlinear.layout.is_none() {
+                window.viewport_size().height * 2.
+            } else {
+                px(128.)
+            });
             self.list_state.set_last_line_at_top(Some(
                 reading_text_style.line_height_in_pixels(window.rem_size()),
             ));

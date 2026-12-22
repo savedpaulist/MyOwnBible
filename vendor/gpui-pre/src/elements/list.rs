@@ -342,6 +342,12 @@ impl ListState {
         self
     }
 
+    /// Measure this much content on either side of the viewport. Already
+    /// measured offscreen rows reuse their sizes without building elements.
+    pub fn set_overdraw(&self, distance: Pixels) {
+        self.0.borrow_mut().overdraw = distance.max(px(0.));
+    }
+
     /// Allow scrolling the final line to the top of the viewport. The extra
     /// space is calculated from the actual viewport height during prepaint.
     pub fn set_last_line_at_top(&self, line_height: Option<Pixels>) {
@@ -1668,11 +1674,23 @@ impl Element for List {
             }
         });
 
+        // Layout snaps item origins to physical pixels. Carry the remaining
+        // fraction into the glyph quads without multiplying atlas variants.
+        #[cfg(target_os = "android")]
+        let previous = {
+            let y = scroll_top.offset_in_item;
+            let fraction = (window.pixel_snap(y) - y).0 * window.scale_factor();
+            std::mem::replace(&mut window.list_glyph_offset_y, fraction)
+        };
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for item in &mut prepaint.layout.item_layouts {
                 item.element.paint(window, cx);
             }
         });
+        #[cfg(target_os = "android")]
+        {
+            window.list_glyph_offset_y = previous;
+        }
     }
 }
 

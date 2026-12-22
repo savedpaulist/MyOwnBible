@@ -501,6 +501,8 @@ struct WrapScratch {
 struct LineLayoutCacheState {
     previous_frame: FrameCache,
     current_frame: FrameCache,
+    #[cfg(target_os = "android")]
+    offscreen: [FxHashMap<Arc<CacheKey>, Arc<WrappedLineLayout>>; 2],
 }
 
 #[derive(Default)]
@@ -555,6 +557,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
@@ -592,8 +595,26 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            #[cfg(target_os = "android")]
+            offscreen,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
+        // Android lists measure offscreen text once, several frames before
+        // it scrolls into view. Retain the shaped glyphs and wrap boundaries
+        // without keeping old paint operations or their frame indices.
+        #[cfg(target_os = "android")]
+        for (key, line) in current_frame.wrapped_lines.drain() {
+            if key.text.len() > 2048 || key.runs.len() > 128 {
+                continue;
+            }
+            // Rotate generations only when new lines leave the viewport.
+            // Don't rehash the whole cache on every vsync.
+            if offscreen[0].len() == 64 {
+                offscreen.swap(0, 1);
+                offscreen[0].clear();
+            }
+            offscreen[0].insert(key, line);
+        }
         current_frame.lines.clear();
         current_frame.wrapped_lines.clear();
         current_frame.used_lines.clear();
@@ -619,6 +640,7 @@ impl LineLayoutCache {
             runs,
             wrap_width,
             force_width: None,
+            max_lines,
         } as &dyn AsCacheKeyRef;
 
         let state = self.state.borrow();
@@ -629,6 +651,10 @@ impl LineLayoutCache {
 
         let mut state = self.state.borrow_mut();
         let previous_frame_entry = state.previous_frame.wrapped_lines.remove_entry(key);
+        #[cfg(target_os = "android")]
+        let previous_frame_entry = previous_frame_entry.or_else(|| {
+            state.offscreen.iter_mut().find_map(|cache| cache.remove_entry(key))
+        });
         if let Some((key, layout)) = previous_frame_entry {
             state
                 .current_frame
@@ -661,6 +687,7 @@ impl LineLayoutCache {
                 runs: SmallVec::from(runs),
                 wrap_width,
                 force_width: None,
+                max_lines,
             });
 
             let mut state = self.state.borrow_mut();
@@ -692,6 +719,7 @@ impl LineLayoutCache {
             runs,
             wrap_width: None,
             force_width,
+            max_lines: None,
         } as &dyn AsCacheKeyRef;
 
         let state = self.state.borrow();
@@ -704,6 +732,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
         if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
             current_frame.lines.insert(key.clone(), layout.clone());
@@ -725,6 +754,7 @@ impl LineLayoutCache {
                 runs: SmallVec::from(runs),
                 wrap_width: None,
                 force_width,
+                max_lines: None,
             });
             let layout = Arc::new(layout);
             current_frame.lines.insert(key.clone(), layout.clone());
@@ -800,6 +830,7 @@ struct CacheKey {
     runs: SmallVec<[FontRun; 1]>,
     wrap_width: Option<Pixels>,
     force_width: Option<Pixels>,
+    max_lines: Option<usize>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -809,6 +840,7 @@ struct CacheKeyRef<'a> {
     runs: &'a [FontRun],
     wrap_width: Option<Pixels>,
     force_width: Option<Pixels>,
+    max_lines: Option<usize>,
 }
 
 impl PartialEq for dyn AsCacheKeyRef + '_ {
@@ -833,6 +865,7 @@ impl AsCacheKeyRef for CacheKey {
             runs: self.runs.as_slice(),
             wrap_width: self.wrap_width,
             force_width: self.force_width,
+            max_lines: self.max_lines,
         }
     }
 }

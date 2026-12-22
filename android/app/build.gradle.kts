@@ -32,6 +32,9 @@ android {
 
     buildTypes {
         debug {
+            if (providers.gradleProperty("bibleSideBySide").orNull == "true") {
+                applicationIdSuffix = ".debug"
+            }
             isDebuggable = true
             isJniDebuggable = true
         }

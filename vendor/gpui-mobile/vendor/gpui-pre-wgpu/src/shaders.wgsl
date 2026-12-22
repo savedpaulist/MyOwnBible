@@ -557,6 +557,15 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
     out.quad_id = instance_id;
+    // Solid rectangular fills cover most of a reader frame. Decide once
+    // per vertex so each fragment can skip loading the entire quad.
+    if (quad.background.tag == 0u &&
+        quad.corner_radii.top_left == 0.0 && quad.corner_radii.top_right == 0.0 &&
+        quad.corner_radii.bottom_left == 0.0 && quad.corner_radii.bottom_right == 0.0 &&
+        quad.border_widths.top == 0.0 && quad.border_widths.bottom == 0.0 &&
+        quad.border_widths.left == 0.0 && quad.border_widths.right == 0.0) {
+        out.quad_id = 0xffffffffu;
+    }
     out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
     return out;
 }
@@ -568,6 +577,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
+    if (input.quad_id == 0xffffffffu) {
+        return blend_color(input.background_solid, 1.0);
+    }
     let quad = load_quad(input.quad_id);
 
     let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
