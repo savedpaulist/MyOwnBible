@@ -4,7 +4,7 @@ use gpui_kit::base::{HandleEdge, h_flex, resize_handle, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tree::{Tree, TreeEvent, TreeItem, TreeState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
@@ -555,6 +555,11 @@ impl SidebarView {
             return false;
         }
         match self.section {
+            Section::ReadingPlan => {
+                return self.reading_plan.update(cx, |p, cx| p.back(window, cx));
+            }
+            Section::Questions => return self.questions.update(cx, |p, cx| p.back(window, cx)),
+            Section::Chains => return self.chains.update(cx, |p, cx| p.back(cx)),
             Section::Search => {
                 return self
                     .search
@@ -917,9 +922,16 @@ impl SidebarView {
                     .p_2()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 14.0)))
                     .text_color(cx.theme().muted_foreground)
-                    .child(crate::i18n::tr_static(
-                        "Тегов пока нет — поставьте первый из меню стиха («Теги стиха…»).",
-                    )),
+                    .child(if crate::mobile::is_mobile_layout() {
+                        crate::mobile::text(
+                            "Создайте тег здесь. Назначить его можно через меню стиха.",
+                            "Create a tag here, then apply it from the verse menu.",
+                        )
+                    } else {
+                        crate::i18n::tr_static(
+                            "Тегов пока нет — поставьте первый из меню стиха («Теги стиха…»).",
+                        )
+                    }),
             );
         }
         for tag in &self.tags {
@@ -988,8 +1000,17 @@ impl SidebarView {
                             )),
                     )
                     .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .child(Input::new(&self.new_tag_input).small()),
+                    )
+                    .child(
                         Button::new("sidebar-tag-create")
                             .small()
+                            .when(crate::mobile::is_mobile_layout(), |b| {
+                                b.primary().h(px(48.)).w_full()
+                            })
                             .icon(gpui_kit::assets::IconName::Plus)
                             .label(
                                 crate::i18n::tr(cx, "+ Новый тег")
@@ -1000,12 +1021,6 @@ impl SidebarView {
                                 let name = this.new_tag_input.read(cx).value().to_string();
                                 this.create_tag(name, window, cx);
                             })),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .child(Input::new(&self.new_tag_input).small()),
                     ),
             )
             .child(list.overflow_y_scrollbar())
@@ -1020,6 +1035,12 @@ impl SidebarView {
                 .filter(|module| module.kind == ModuleKind::Commentary)
                 .collect::<Vec<_>>();
             if modules.is_empty() {
+                if crate::mobile::is_mobile_layout() {
+                    return v_flex().p_4().gap_3()
+.child(crate::i18n::tr(cx,"Модули комментариев не найдены."))
+.child(crate::mobile::module_action("get-comments",crate::mobile::text("Добавить модуль комментариев","Add commentary module")))
+.child(crate::mobile::text("В общих настройках выберите ZIP или SQLite3. Личные записи доступны в контексте стиха.","Choose a ZIP or SQLite3 file in General. Personal notes are in the verse context.")).into_any_element();
+                }
                 return div()
                     .p_3()
                     .text_color(cx.theme().muted_foreground)
@@ -1291,6 +1312,14 @@ impl SidebarView {
 
     /// Список заметок хранилища: действия создания сверху, затем реальные
     /// папки (алфавитно), затем Markdown-файлы.
+    fn create_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = notes_index(cx) else { return };
+        match shell::notes::create_untitled_folder(&index, crate::i18n::tr_static("Новая папка"))
+        {
+            Ok(()) => self.reload_notes(cx),
+            Err(error) => log::error!("create folder: {error:#}"),
+        }
+    }
     fn render_notes(&self, cx: &mut Context<Self>) -> AnyElement {
         if notes_index(cx).is_none() {
             return v_flex()
@@ -1392,7 +1421,7 @@ impl SidebarView {
             menu = menu.scrollable(true);
             let root_note = relpath.clone();
             menu = menu.item(
-                PopupMenuItem::new(crate::i18n::tr_static("Перенести в корень")).on_click(
+                crate::mobile::menu_item(crate::i18n::tr_static("Перенести в корень")).on_click(
                     move |_, _, cx| {
                         let Some(notes) = shell::notes::current(app_services(cx)) else {
                             return;
@@ -1410,29 +1439,32 @@ impl SidebarView {
                 let note = relpath.clone();
                 let target = folder.relpath.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(crate::i18n::message("Перенести в {}", &folder.relpath))
-                        .on_click(move |_, _, cx| {
-                            let Some(notes) = shell::notes::current(app_services(cx)) else {
-                                return;
-                            };
-                            if let Err(error) = shell::notes::move_note(&notes, &note, &target) {
-                                log::error!("move note from menu: {error:#}");
-                            }
-                        }),
+                    crate::mobile::menu_item(crate::i18n::message(
+                        "Перенести в {}",
+                        &folder.relpath,
+                    ))
+                    .on_click(move |_, _, cx| {
+                        let Some(notes) = shell::notes::current(app_services(cx)) else {
+                            return;
+                        };
+                        if let Err(error) = shell::notes::move_note(&notes, &note, &target) {
+                            log::error!("move note from menu: {error:#}");
+                        }
+                    }),
                 );
             }
             menu = menu.separator();
             let note_to_delete = relpath.clone();
             menu = menu.item(
-                PopupMenuItem::new(crate::i18n::tr_static("Удалить заметку…")).on_click(
+                crate::mobile::menu_item(crate::i18n::tr_static("Удалить заметку…")).on_click(
                     move |_, window, cx| {
                         let receiver = window.prompt(
                             PromptLevel::Critical,
                             crate::i18n::tr_static("Удалить заметку?"),
                             Some(crate::i18n::tr_static("Эту операцию нельзя отменить")),
                             &[
-                                crate::i18n::tr_static("Удалить"),
-                                crate::i18n::tr_static("Отмена"),
+                                PromptButton::new(crate::i18n::tr_static("Удалить")),
+                                PromptButton::cancel(crate::i18n::tr_static("Отмена")),
                             ],
                             cx,
                         );
@@ -1480,31 +1512,78 @@ impl SidebarView {
             .h_full()
             .min_h_0()
             .child(
-                h_flex().w_full().gap_1().py_1()
-                    .child(Button::new("sidebar-note-create").xsmall().flex_1()
-                        .label(crate::i18n::tr_static("+ Заметка"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let Some(index) = notes_index(cx) else { return };
-                            match shell::notes::create_untitled_note(&index, crate::i18n::tr_static("Новая заметка")) {
-                                Ok(doc) => {
-                                    this.reload_notes(cx);
-                                    navigation::request_open_note(cx, doc.relpath);
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .py_1()
+                    .child(
+                        Button::new("sidebar-note-create")
+                            .xsmall()
+                            .flex_1()
+                            .when(crate::mobile::is_mobile_layout(), |b| {
+                                b.primary().h(px(48.))
+                            })
+                            .label(crate::i18n::tr_static("+ Заметка"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let Some(index) = notes_index(cx) else { return };
+                                match shell::notes::create_untitled_note(
+                                    &index,
+                                    crate::i18n::tr_static("Новая заметка"),
+                                ) {
+                                    Ok(doc) => {
+                                        this.reload_notes(cx);
+                                        navigation::request_open_note(cx, doc.relpath);
+                                    }
+                                    Err(error) => log::error!("create note: {error:#}"),
                                 }
-                                Err(error) => log::error!("create note: {error:#}"),
-                            }
-                        })))
-                    .child(Button::new("sidebar-note-template").xsmall().flex_1()
-                        .label(crate::i18n::tr_static("+ Из шаблона"))
-                        .on_click(|_, _, cx| crate::note_templates::open(cx)))
-                    .child(Button::new("sidebar-folder-create").xsmall().flex_1()
-                        .label(crate::i18n::tr_static("+ Папка"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let Some(index) = notes_index(cx) else { return };
-                            match shell::notes::create_untitled_folder(&index, crate::i18n::tr_static("Новая папка")) {
-                                Ok(()) => this.reload_notes(cx),
-                                Err(error) => log::error!("create folder: {error:#}"),
-                            }
-                        }))),
+                            })),
+                    )
+                    .when(crate::mobile::is_mobile_layout(), |row| {
+                        row.child(
+                            Button::new("notes-more")
+                                .h(px(48.))
+                                .label(crate::mobile::text("Ещё", "More"))
+                                .dropdown_menu({
+                                    let weak = cx.weak_entity();
+                                    move |menu, _, _| {
+                                        let weak = weak.clone();
+                                        menu.item(
+                                            crate::mobile::menu_item(crate::i18n::tr_static(
+                                                "+ Из шаблона",
+                                            ))
+                                            .on_click(|_, window, cx| {
+                                                crate::note_templates::open(window, cx)
+                                            }),
+                                        )
+                                        .item(
+                                            crate::mobile::menu_item(crate::i18n::tr_static(
+                                                "+ Папка",
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak
+                                                    .update(cx, |this, cx| this.create_folder(cx));
+                                            }),
+                                        )
+                                    }
+                                }),
+                        )
+                    })
+                    .when(!crate::mobile::is_mobile_layout(), |row| {
+                        row.child(
+                            Button::new("sidebar-note-template")
+                                .xsmall()
+                                .flex_1()
+                                .label(crate::i18n::tr_static("+ Из шаблона"))
+                                .on_click(|_, window, cx| crate::note_templates::open(window, cx)),
+                        )
+                        .child(
+                            Button::new("sidebar-folder-create")
+                                .xsmall()
+                                .flex_1()
+                                .label(crate::i18n::tr_static("+ Папка"))
+                                .on_click(cx.listener(|this, _, _, cx| this.create_folder(cx))),
+                        )
+                    }),
             )
             .child(explorer)
             .into_any_element()
@@ -1821,7 +1900,23 @@ impl SidebarView {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .truncate()
-                                .child(format!("{} · {}", row.time, change_summary(&row, english))),
+                                .child(format!(
+                                    "{} · {}",
+                                    if crate::mobile::is_mobile_layout()
+                                        && row.time.starts_with(
+                                            &chrono::Local::now().format("%Y-%m-%d").to_string()
+                                        )
+                                    {
+                                        format!(
+                                            "{}, {}",
+                                            crate::mobile::text("Сегодня", "Today"),
+                                            row.time.get(11..16).unwrap_or_default()
+                                        )
+                                    } else {
+                                        row.time.clone()
+                                    },
+                                    change_summary(&row, english)
+                                )),
                         ),
                 )
                 .child(
@@ -1859,9 +1954,13 @@ impl SidebarView {
                         .small()
                         .flex_shrink_0()
                         .when(crate::mobile::is_mobile_layout(), |button| {
-                            button.w(px(44.)).h(px(44.))
+                            button
+                                .h(px(48.))
+                                .label(crate::mobile::text("Открыть", "Open"))
                         })
-                        .icon(gpui_kit::assets::IconName::ArrowRight)
+                        .when(!crate::mobile::is_mobile_layout(), |b| {
+                            b.icon(gpui_kit::assets::IconName::ArrowRight)
+                        })
                         .accessibility_label(label.clone())
                         .when(!crate::mobile::is_mobile_layout(), |button| {
                             button.tooltip(label)
@@ -1952,14 +2051,23 @@ impl Render for SidebarView {
                 .h(px(crate::design::TOUCH_TARGET))
                 .px_2()
                 .justify_between()
+                .icon(IconName::ChevronDown)
                 .label(selected.label(cx))
                 .dropdown_menu(move |mut popup, _, _| {
                     for (section, label) in labels.iter().cloned() {
+                        if matches!(section, Section::Notes | Section::Chains) {
+                            popup = popup.separator();
+                        }
                         let weak = weak.clone();
-                        popup = popup.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            let _ =
-                                weak.update(cx, |sidebar, cx| sidebar.show_section(section, cx));
-                        }));
+                        popup = popup.item(
+                            crate::mobile::menu_item(label)
+                                .checked(selected == section)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |sidebar, cx| {
+                                        sidebar.show_section(section, cx)
+                                    });
+                                }),
+                        );
                     }
                     popup
                 });
@@ -2145,23 +2253,24 @@ impl Render for SidebarView {
                     )
                     .context_menu(move |menu, _, _| match section {
                         Section::Notes => menu.item(
-                            PopupMenuItem::new(crate::i18n::tr_static("Создать новую заметку"))
-                                .on_click(|_, _, cx| {
-                                    let Some(index) = shell::notes::current(app_services(cx))
-                                    else {
-                                        return;
-                                    };
-                                    match shell::notes::create_untitled_note(
-                                        &index,
-                                        crate::i18n::tr_static("Новая заметка"),
-                                    ) {
-                                        Ok(note) => navigation::request_open_note(cx, note.relpath),
-                                        Err(error) => log::error!("create note: {error:#}"),
-                                    }
-                                }),
+                            crate::mobile::menu_item(crate::i18n::tr_static(
+                                "Создать новую заметку",
+                            ))
+                            .on_click(|_, _, cx| {
+                                let Some(index) = shell::notes::current(app_services(cx)) else {
+                                    return;
+                                };
+                                match shell::notes::create_untitled_note(
+                                    &index,
+                                    crate::i18n::tr_static("Новая заметка"),
+                                ) {
+                                    Ok(note) => navigation::request_open_note(cx, note.relpath),
+                                    Err(error) => log::error!("create note: {error:#}"),
+                                }
+                            }),
                         ),
                         Section::Tags => menu.item(
-                            PopupMenuItem::new(crate::i18n::tr_static("Создать новый тег"))
+                            crate::mobile::menu_item(crate::i18n::tr_static("Создать новый тег"))
                                 .on_click(|_, _, cx| {
                                     if let Err(error) = shell::tags::create_tag(
                                         app_services(cx),
@@ -2175,19 +2284,21 @@ impl Render for SidebarView {
                                 }),
                         ),
                         Section::Chains => menu.item(
-                            PopupMenuItem::new(crate::i18n::tr_static("Создать новую цепочку"))
-                                .on_click(|_, _, cx| {
-                                    match shell::chains::create_chain(
-                                        app_services(cx),
-                                        crate::i18n::tr_static("Новая цепочка"),
-                                    ) {
-                                        Ok(chain) => {
-                                            navigation::notify_chains_changed(cx);
-                                            navigation::request_open_chain(cx, Some(chain.id));
-                                        }
-                                        Err(error) => log::error!("create chain: {error:#}"),
+                            crate::mobile::menu_item(crate::i18n::tr_static(
+                                "Создать новую цепочку",
+                            ))
+                            .on_click(|_, _, cx| {
+                                match shell::chains::create_chain(
+                                    app_services(cx),
+                                    crate::i18n::tr_static("Новая цепочка"),
+                                ) {
+                                    Ok(chain) => {
+                                        navigation::notify_chains_changed(cx);
+                                        navigation::request_open_chain(cx, Some(chain.id));
                                     }
-                                }),
+                                    Err(error) => log::error!("create chain: {error:#}"),
+                                }
+                            }),
                         ),
                         _ => menu,
                     }),

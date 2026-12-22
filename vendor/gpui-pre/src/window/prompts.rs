@@ -104,8 +104,17 @@ impl Render for FallbackPromptRenderer {
         let prompt = div()
             .cursor_default()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &crate::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && let Some(ix) = this.actions.iter().position(PromptButton::is_cancel)
+                {
+                    cx.stop_propagation();
+                    cx.emit(PromptResponse(ix));
+                }
+            }))
             .w_72()
             .bg(white())
+            .text_color(crate::black())
             .rounded_lg()
             .overflow_hidden()
             .p_3()
@@ -135,6 +144,12 @@ impl Render for FallbackPromptRenderer {
                     .border_1()
                     .border_color(opaque_grey(0.2, 0.5))
                     .mt_1()
+                    .items_center()
+                    .min_h(crate::px(if cfg!(target_os = "android") {
+                        48.
+                    } else {
+                        30.
+                    }))
                     .rounded_xs()
                     .cursor_pointer()
                     .text_sm()

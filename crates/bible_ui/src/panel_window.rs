@@ -114,8 +114,8 @@ pub(crate) fn confirm_delete<T: 'static>(
         title,
         Some(crate::i18n::tr_static("Эту операцию нельзя отменить")),
         &[
-            crate::i18n::tr_static("Удалить"),
-            crate::i18n::tr_static("Отмена"),
+            PromptButton::new(crate::i18n::tr_static("Удалить")),
+            PromptButton::cancel(crate::i18n::tr_static("Отмена")),
         ],
         cx,
     );

@@ -20,7 +20,7 @@ use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, TabGroup};
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
@@ -1117,7 +1117,14 @@ impl ContextPanel {
     }
 
     fn no_verse_hint(cx: &App) -> AnyElement {
-        Self::empty_hint("Кликните по стиху в тексте чтения.", cx)
+        Self::empty_hint(
+            if crate::mobile::is_mobile_layout() {
+                crate::mobile::text("Коснитесь стиха в тексте", "Tap a verse in the text")
+            } else {
+                "Кликните по стиху в тексте чтения."
+            },
+            cx,
+        )
     }
 
     fn empty_hint(text: &'static str, cx: &App) -> AnyElement {
@@ -1221,17 +1228,19 @@ impl ContextPanel {
         let menu_titles = titles.clone();
         let menu_weak = weak.clone();
         let section_menu = Button::new("mobile-context-section-menu")
-            .w(px(148.))
+            .flex_1()
+            .min_w_0()
             .small()
             .h(px(crate::design::TOUCH_TARGET))
             .px_2()
             .justify_between()
+            .icon(gpui_kit::assets::IconName::ChevronDown)
             .label(selected_label)
             .dropdown_menu(move |mut menu, _, _| {
                 for (index, label) in menu_titles.iter().cloned().enumerate() {
                     let weak = menu_weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(label)
+                        crate::mobile::menu_item(label)
                             .checked(index == selected)
                             .on_click(move |_, _, cx| {
                                 let _ = weak.update(cx, |panel, cx| {
@@ -1434,7 +1443,14 @@ impl Render for ContextPanel {
         let mut contents: [Option<AnyElement>; 5] = [
             (open_section == Some(SECTION_WORD)).then(|| match self.word {
                 Some(_) => self.render_word_section(cx),
-                None => Self::empty_hint("Кликните по слову в тексте чтения", cx),
+                None => Self::empty_hint(
+                    if crate::mobile::is_mobile_layout() {
+                        crate::mobile::text("Коснитесь слова в тексте", "Tap a word in the text")
+                    } else {
+                        "Кликните по слову в тексте чтения"
+                    },
+                    cx,
+                ),
             }),
             (open_section == Some(SECTION_TRANSLATIONS))
                 .then(|| self.render_translations_section(cx)),
@@ -1472,7 +1488,29 @@ impl Render for ContextPanel {
                 }
             });
         if crate::mobile::is_mobile_layout() {
-            let titles = TITLES.map(|title| crate::i18n::tr(cx, title).to_string());
+            let mut titles = TITLES.map(|title| crate::i18n::tr(cx, title).to_string());
+            if let Some(model) = &self.context {
+                for (idx, count) in [
+                    (SECTION_TRANSLATIONS, model.translations.len()),
+                    (SECTION_COMMENTARIES, model.commentary.len()),
+                    (
+                        SECTION_CROSSREFS,
+                        model.cross_refs.len() + model.user_cross_refs.len(),
+                    ),
+                    (SECTION_NOTES, self.verse_notes.len()),
+                ] {
+                    titles[idx].push_str(&format!(" · {count}"));
+                }
+            }
+            body = body.child(
+                div().w_full().flex().justify_center().py_1().child(
+                    div()
+                        .w(px(42.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(cx.theme().muted_foreground),
+                ),
+            );
             let selected = open_section.unwrap_or(SECTION_WORD).min(TITLES.len() - 1);
             body = body.child(self.render_mobile_section_bar(&titles, &weak, cx));
             body = body.child(self.render_header(cx));

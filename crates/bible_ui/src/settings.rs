@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::setting::{
     SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
@@ -25,6 +25,8 @@ use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
 
 use crate::navigation;
 use crate::services::app_services;
+
+mod learning;
 
 #[derive(Clone, Copy)]
 enum FontPreviewTarget {
@@ -413,6 +415,7 @@ impl SettingsPanel {
                 HotkeyTarget::ScrollUp => settings.scroll_up_hotkey.as_deref(),
                 HotkeyTarget::ScrollDown => settings.scroll_down_hotkey.as_deref(),
             };
+            let has_binding = assigned.is_some();
             let assigned = Self::hotkey_label(assigned, cx);
             drop(settings);
             let assign_id = match target {
@@ -475,7 +478,13 @@ impl SettingsPanel {
                     .gap_2()
                     .child(summary)
                     .child(assign)
-                    .child(clear)
+                    .when(has_binding && !capturing, |v| v.child(clear))
+                    .when(capturing, |v| {
+                        v.child(crate::mobile::text(
+                            "Нажмите «Назад», чтобы отменить назначение.",
+                            "Press Back to cancel.",
+                        ))
+                    })
                     .into_any_element()
             } else {
                 h_flex()
@@ -500,6 +509,12 @@ impl SettingsPanel {
         let Some(target) = self.capturing_hotkey else {
             return;
         };
+        if crate::mobile::is_mobile_layout() && event.keystroke.key == "escape" {
+            self.capturing_hotkey = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.unparse(cx.platform_info().os);
         if Self::persist_settings(cx, move |settings| match target {
             HotkeyTarget::ScrollUp => {
@@ -581,7 +596,7 @@ impl SettingsPanel {
                                     let selected_name = name.clone();
                                     let panel = menu_panel.clone();
                                     menu = menu.item(
-                                        PopupMenuItem::new(name).checked(checked).on_click(
+                                        crate::mobile::menu_item(name).checked(checked).on_click(
                                             move |_, window, cx| {
                                                 crate::theme::select(&selected_name, cx);
                                                 let _ = panel.update(cx, |panel, cx| {
@@ -994,13 +1009,21 @@ impl SettingsPanel {
                     .w_full()
                     .min_w_0()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(if mobile {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
                     .child(usage);
                 let picker = div()
                     .when(mobile, |this| this.w(px(164.)).flex_shrink_0())
                     .when(!mobile, |this| this.flex_basis(px(160.)).flex_1())
                     .min_w_0()
-                    .child(ColorSelect::new(picker).xsmall().w_full());
+                    .child(
+                        ColorSelect::new(picker)
+                            .when(!mobile, |p| p.xsmall())
+                            .w_full(),
+                    );
                 let is_text = key.ends_with("foreground")
                     || matches!(
                         key,
@@ -1044,6 +1067,7 @@ impl SettingsPanel {
                             .py_2()
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .child(usage)
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1053,7 +1077,34 @@ impl SettingsPanel {
                                     .child(label)
                                     .child(picker),
                             )
-                            .child(usage)
+                            .when(is_text, |v| {
+                                let ratio = crate::design::contrast(color, cx.theme().background);
+                                v.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(if ratio < 4.5 {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(format!(
+                                            "{} · {:.1} : 1 {}",
+                                            crate::mobile::text(
+                                                "На фоне окна",
+                                                "On window background"
+                                            ),
+                                            ratio,
+                                            if ratio < 4.5 {
+                                                crate::mobile::text(
+                                                    "Низкий контраст",
+                                                    "Low contrast",
+                                                )
+                                            } else {
+                                                ""
+                                            }
+                                        )),
+                                )
+                            })
                             .child(example),
                     );
                 } else {
@@ -1241,6 +1292,18 @@ impl SettingsPanel {
             let panel = panel_for_apply.clone();
             let picker_panel = panel_for_browse.clone();
             let input = input.clone();
+            let full = input.read(_cx).value();
+            let short = full
+                .trim_end_matches(['/', char::from(92)])
+                .rsplit(['/', char::from(92)])
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let expanded = _window.use_keyed_state(
+                SharedString::from(format!("path-expanded-{apply_id}")),
+                _cx,
+                |_, _| false,
+            );
             let input = div().flex_1().min_w_0().child(Input::new(&input));
             let browse = Button::new(if is_notes {
                 "browse-notes-dir"
@@ -1329,7 +1392,29 @@ impl SettingsPanel {
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .child(input)
+                    .child(
+                        Button::new(SharedString::from(format!("path-{apply_id}")))
+                            .w_full()
+                            .h(px(48.))
+                            .icon(gpui_kit::assets::IconName::ChevronDown)
+                            .label(if short.is_empty() {
+                                crate::mobile::text("Указать папку", "Set folder").to_string()
+                            } else {
+                                short
+                            })
+                            .on_click({
+                                let state = expanded.clone();
+                                move |_, _, cx| {
+                                    state.update(cx, |v, cx| {
+                                        *v = !*v;
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .when(*expanded.read(_cx), |v| {
+                        v.child(div().text_sm().child(full)).child(input)
+                    })
                     .child(browse)
                     .child(apply_button)
                     .into_any_element()
@@ -1345,7 +1430,11 @@ impl SettingsPanel {
                     .into_any_element()
             }
         });
-        let title = if is_notes { "Папка заметок" } else { "Папка модулей" };
+        let title = if is_notes {
+            "Папка заметок"
+        } else {
+            "Папка модулей"
+        };
         SettingItem::new(crate::i18n::tr_static(title), field).layout(Axis::Vertical)
     }
 
@@ -1526,7 +1615,9 @@ impl SettingsPanel {
                 }
             };
 
-            for (language, sample, rtl) in samples {
+let expanded=_window.use_keyed_state(("font-samples",target as usize),cx,|_,_|false);
+for (language, sample, rtl) in samples {
+if mobile && !*expanded.read(cx) && language!=crate::mobile::text("Русский","English"){continue;}
                 let mut sample_text = div()
                     .flex_1()
                     .min_w_0()
@@ -1571,7 +1662,9 @@ impl SettingsPanel {
                     );
                 }
             }
-            preview
+preview.when(mobile,|v|v.child(Button::new(("more-alphabets",target as usize)).h(px(48.)).ghost()
+.label(if *expanded.read(cx){crate::mobile::text("Свернуть","Show less")}else{crate::mobile::text("Другие письменности","More scripts")})
+.on_click(move|_,_,cx|expanded.update(cx,|v,cx|{*v=!*v;cx.notify();}))))
         })
         .description(crate::i18n::tr_static("Проверка шрифта на греческом, английском, русском и иврите в контексте выбранного профиля. Недостающие глифы могут отображаться системным fallback-шрифтом."))
     }
@@ -1887,6 +1980,61 @@ impl SettingsPanel {
         })
     }
 
+    fn toggle(
+        id: &'static str,
+        label: SharedString,
+        read: fn(&App) -> bool,
+        set: fn(bool, &mut App),
+    ) -> SettingItem {
+        if !crate::mobile::is_mobile_layout() {
+            return SettingItem::new(label, SettingField::checkbox(read, set));
+        }
+        let keyword = label.clone();
+        SettingItem::render(move |_, _, cx| {
+            let checked = read(cx);
+            Button::new(id)
+                .ghost()
+                .min_h(px(48.))
+                .w_full()
+                .justify_between()
+                .accessibility_label(label.clone())
+                .child(div().flex_1().min_w_0().child(label.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .size(px(24.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().muted_foreground)
+                        .when(checked, |b| {
+                            b.bg(cx.theme().primary)
+                                .text_color(cx.theme().primary_foreground)
+                                .child("✓")
+                        }),
+                )
+                .on_click(move |_, _, cx| set(!checked, cx))
+        })
+        .keywords([keyword])
+    }
+    fn mobile_help(panel: WeakEntity<Self>, cx: &App) -> SettingPage {
+        use crate::mobile::text;
+        SettingPage::new(crate::i18n::tr(cx,"Обучение")).resettable(false).groups([
+SettingGroup::new().title(text("Первое чтение","First steps")).item(SettingItem::render(move |_,_,_|{
+let weak=panel.clone();
+v_flex().gap_3()
+.child(text("1. В общих настройках добавьте перевод MyBible из ZIP или SQLite3.","1. In General, import a MyBible ZIP or SQLite3 file."))
+.child(Button::new("help-general").h(px(48.)).label(text("Открыть общие настройки","Open General")).on_click(move|_,_,cx|{let _=weak.update(cx,|p,cx|{p.mobile_page=0;cx.notify();});}))
+.child(text("2. В чтении нажмите на адрес. Выберите книгу, главу и стих или введите адрес.","2. Tap the reference. Choose a book, chapter and verse or enter a reference."))
+.child(Button::new("help-book").primary().h(px(48.)).label(text("Выбрать книгу","Choose book")).on_click(|_,_,cx|navigation::request_mobile_book_picker(cx)))
+})),
+SettingGroup::new().title(text("Изучение текста","Study tools")).item(SettingItem::render(|_,_,_|v_flex().gap_3()
+.child(text("Коснитесь слова и откройте нижнюю панель. В меню «Слово» доступны переводы, ссылки, комментарии и заметки.","Tap a word, open the bottom panel and choose translations, references, commentary or notes."))
+.child(text("Удерживайте стих для выделения. Коснитесь последнего стиха диапазона и откройте меню действий.","Hold a verse, tap the end of the range and open the action menu."))
+.child(text("В меню разделов доступны поиск, план, словари, вопросы и цепочки. «Назад» закрывает один уровень.","Open Sections for search, reading plans, dictionaries, questions and chains. Back closes one level."))))
+])
+    }
     fn build_pages(&mut self, cx: &mut Context<Self>) -> Vec<SettingPage> {
         let translations: Vec<(SharedString, SharedString)> = std::iter::once((
             SharedString::from(""),
@@ -1925,76 +2073,89 @@ impl SettingsPanel {
 
         let left_fonts = Self::font_options(fonts, &current.left_panel_font_family);
         let dictionary_fonts = Self::font_options(fonts, &current.dictionary_font_family);
+        let mobile = crate::mobile::is_mobile_layout();
+        let language_group = SettingGroup::new()
+            .title(crate::i18n::tr(cx, "Язык"))
+            .items([SettingItem::new(
+                crate::i18n::tr(cx, "Язык интерфейса"),
+                SettingField::dropdown(
+                    vec![
+                        ("russian".into(), "Русский".into()),
+                        ("english".into(), "English".into()),
+                    ],
+                    |cx: &App| match app_services(cx).settings().interface_language {
+                        shell::settings::InterfaceLanguage::Russian => "russian".into(),
+                        shell::settings::InterfaceLanguage::English => "english".into(),
+                    },
+                    |value, cx| {
+                        let language = if value.as_ref() == "english" {
+                            shell::settings::InterfaceLanguage::English
+                        } else {
+                            shell::settings::InterfaceLanguage::Russian
+                        };
+                        if Self::persist_settings(cx, move |settings| {
+                            settings.interface_language = language;
+                        }) {
+                            crate::i18n::sync(cx);
+                            navigation::notify_settings_changed(cx);
+                            cx.refresh_windows();
+                        }
+                    },
+                ),
+            )
+            .description(crate::i18n::tr(
+                cx,
+                "Изменение языка применяется сразу во всех окнах приложения.",
+            ))]);
+        let import_group = SettingGroup::new()
+            .title(crate::i18n::tr(cx, "Загрузка модулей"))
+            .items([
+                SettingItem::render(|_options, _window, cx| {
+                    let mobile = crate::mobile::is_mobile_layout();
+                    let description = div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(crate::i18n::tr(
+                            cx,
+                            "Скачайте модули MyBible и выберите файл ZIP или SQLite3.",
+                        ));
+                    let button = Button::new("download-modules-link")
+                        .small()
+                        .when(mobile, |button| button.w_full().h(px(44.)))
+                        .label(crate::i18n::tr(cx, "Где скачать модули"))
+                        .on_click(|_, _, cx| cx.open_url("https://www.ph4.ru/b4_1.php"));
+                    action_row(mobile, description, button)
+                }),
+                SettingItem::render({
+                    let picker = panel.clone();
+                    move |_, _, cx| {
+                        let picker = picker.clone();
+                        Button::new("import-module")
+                            .small()
+                            .when(crate::mobile::is_mobile_layout(), |b| b.w_full().h(px(44.)))
+                            .label(if crate::mobile::is_mobile_layout() {
+                                crate::mobile::text(
+                                    "Добавить модуль из файла",
+                                    "Add module from file",
+                                )
+                            } else {
+                                crate::i18n::tr_static("Добавить модуль вручную из файлов")
+                            })
+                            .on_click(move |_, _, cx| Self::pick_import(picker.clone(), false, cx))
+                            .into_any_element()
+                    }
+                }),
+            ]);
+        let [first, second] = if mobile {
+            [import_group, language_group]
+        } else {
+            [language_group, import_group]
+        };
         vec![
                 SettingPage::new(crate::i18n::tr(cx, "Общие")).groups([
-                    SettingGroup::new().title(crate::i18n::tr(cx, "Язык")).items([
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Язык интерфейса"),
-                            SettingField::dropdown(
-                                vec![
-                                    ("russian".into(), "Русский".into()),
-                                    ("english".into(), "English".into()),
-                                ],
-                                |cx: &App| match app_services(cx)
-                                    .settings()
-                                    .interface_language
-                                {
-                                    shell::settings::InterfaceLanguage::Russian => "russian".into(),
-                                    shell::settings::InterfaceLanguage::English => "english".into(),
-                                },
-                                |value, cx| {
-                                    let language = if value.as_ref() == "english" {
-                                        shell::settings::InterfaceLanguage::English
-                                    } else {
-                                        shell::settings::InterfaceLanguage::Russian
-                                    };
-                                    if Self::persist_settings(cx, move |settings| {
-                                        settings.interface_language = language;
-                                    }) {
-                                        crate::i18n::sync(cx);
-                                        navigation::notify_settings_changed(cx);
-                                        cx.refresh_windows();
-                                    }
-                                },
-                            ),
-                        )
-                        .description(crate::i18n::tr(cx, "Изменение языка применяется сразу во всех окнах приложения.")),
-                    ]),
-                    SettingGroup::new()
-                        .title(crate::i18n::tr(cx, "Загрузка модулей"))
-                        .items([
-                            SettingItem::render(|_options, _window, cx| {
-                                let mobile = crate::mobile::is_mobile_layout();
-                                let description = div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(crate::i18n::tr(
-                                        cx,
-                                        "Скачайте модули MyBible и выберите файл ZIP или SQLite3.",
-                                    ));
-                                let button = Button::new("download-modules-link")
-                                    .small()
-                                    .when(mobile, |button| button.w_full().h(px(44.)))
-                                    .label(crate::i18n::tr(cx, "Где скачать модули"))
-                                    .on_click(|_, _, cx| {
-                                        cx.open_url("https://www.ph4.ru/b4_1.php")
-                                    });
-                                action_row(mobile,description,button)
-                            }),
-                            SettingItem::render({
-                                let picker = panel.clone();
-                                move |_, _, cx| {
-                                    let picker = picker.clone();
-                                    Button::new("import-module").small()
-                                        .when(crate::mobile::is_mobile_layout(), |b| b.w_full().h(px(44.)))
-                                        .label(crate::i18n::tr(cx, "Добавить модуль вручную из файлов"))
-                                        .on_click(move |_, _, cx| Self::pick_import(picker.clone(), false, cx))
-                                        .into_any_element()
-                                }
-                            }),
-                        ]),
+first,second,
                     SettingGroup::new()
                         .title(crate::i18n::tr(cx, "Пути хранения"))
                         .items([
@@ -2081,17 +2242,7 @@ let actions=action_row(mobile,description,button);
                         })]),
                     SettingGroup::new()
                         .title(crate::i18n::tr(cx, "Подсказки"))
-                        .items([SettingItem::new(
-                            crate::i18n::tr(cx, "Показывать подсказки функций"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().show_feature_hints,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| s.show_feature_hints = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        )
+                        .items([Self::toggle("show_feature_hints",crate::i18n::tr(cx,"Показывать подсказки функций"),|cx|app_services(cx).settings().show_feature_hints,|value,cx|{if Self::persist_settings(cx,move |s| s.show_feature_hints=value){navigation::notify_settings_changed(cx);}})
                         .description(crate::i18n::tr(cx, "Скрывает знаки вопроса и развёрнутые подсказки интерфейса."))]),
                     SettingGroup::new().title(crate::i18n::tr(cx, "Файл настроек")).items([
                         SettingItem::render(|_options, _window, _cx| {
@@ -2117,7 +2268,7 @@ let actions=action_row(mobile,description,button);
                 SettingPage::new(crate::i18n::tr(cx, "Внешний вид")).groups([
                     SettingGroup::new().title(crate::i18n::tr(cx, "Оформление окна")).items([
                         Self::theme_selection_item(&panel)
-                        .description(if crate::i18n::is_english(cx) {
+.description(if mobile {crate::mobile::text("Выберите тему для чтения и меню.","Choose a theme for reading and menus.").to_owned()}else if crate::i18n::is_english(cx) {
                             format!(
                                 "Changes backgrounds, surfaces, contrast, and accent colors. Zed JSON themes are loaded from {} and the user Zed theme folder; restart the app after adding files.",
                                 shell::themes::storage_dir().display()
@@ -2128,12 +2279,7 @@ let actions=action_row(mobile,description,button);
                                 shell::themes::storage_dir().display()
                             )
                         }),
-                        Self::generated_theme_item(
-                            &panel,
-                            &self.theme_name_input,
-                            &self.theme_background_picker,
-                        )
-                            .description(crate::i18n::tr(cx, "Изменение базового цвета сразу показывает аналоговую тему. «Создать тему» сохраняет варианты и выбирает аналоговый; «Отмена» возвращает прежнюю тему.")),
+
                         SettingItem::new(
                             crate::i18n::tr(cx, "Масштаб интерфейса"),
                             SettingField::dropdown(
@@ -2244,6 +2390,12 @@ let actions=action_row(mobile,description,button);
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Меняет отступ между стихами. Расстояние между строками настраивается в разделе «Шрифты».")),
+                        Self::generated_theme_item(
+                            &panel,
+                            &self.theme_name_input,
+                            &self.theme_background_picker,
+                        )
+                            .description(crate::i18n::tr(cx, "Изменение базового цвета сразу показывает аналоговую тему. «Создать тему» сохраняет варианты и выбирает аналоговый; «Отмена» возвращает прежнюю тему.")),
                     ]),
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Редактор своей темы")).groups([
@@ -2322,7 +2474,6 @@ let actions=action_row(mobile,description,button);
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Основное семейство для меню, кнопок, заголовков и всех рабочих окон. Список берётся из шрифтов, доступных GPUI в системе.")),
-                        Self::font_preview_item(FontPreviewTarget::Interface),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Размер шрифта интерфейса"),
                             SettingField::dropdown(
@@ -2338,6 +2489,7 @@ let actions=action_row(mobile,description,button);
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Базовый кегль интерфейса. Масштаб окна применяется дополнительно.")),
+                        Self::font_preview_item(FontPreviewTarget::Interface),
                     ]),
                     SettingGroup::new().title(crate::i18n::tr(cx, "Текст Библии")).items([
                         SettingItem::new(
@@ -2354,7 +2506,6 @@ let actions=action_row(mobile,description,button);
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Независимый шрифт текста Писания. Значение «По умолчанию» наследует шрифт интерфейса.")),
-                        Self::font_preview_item(FontPreviewTarget::Bible),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Размер текста Библии"),
                             SettingField::dropdown(
@@ -2372,6 +2523,7 @@ let actions=action_row(mobile,description,button);
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Размер основного текста иврита, греческого и переводов Библии.")),
+                        Self::font_preview_item(FontPreviewTarget::Bible),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Масштаб текста иврита"),
                             SettingField::dropdown(
@@ -2473,7 +2625,6 @@ let actions=action_row(mobile,description,button);
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Шрифт правой панели и областей с общим профилем.")),
-                        Self::font_preview_item(FontPreviewTarget::SidePanels),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Размер текста правой панели"),
                             SettingField::dropdown(
@@ -2488,6 +2639,7 @@ let actions=action_row(mobile,description,button);
                             ),
                         )
                         .description(crate::i18n::tr(cx, "Базовый кегль боковых панелей. Относительные подписи сохраняют визуальную иерархию.")),
+                        Self::font_preview_item(FontPreviewTarget::SidePanels),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Дополнительный масштаб панелей"),
                             SettingField::dropdown(
@@ -2512,30 +2664,10 @@ let actions=action_row(mobile,description,button);
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Чтение")).groups([
                     SettingGroup::new().title(crate::i18n::tr(cx, "Содержание текста")).items([
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Синхронизировать выделение во вкладках"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().sync_tab_selection,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, |s| s.sync_tab_selection = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Отображать курсор"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().show_reading_cursor,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| s.show_reading_cursor = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        )
+                        Self::toggle("sync_tab_selection",crate::i18n::tr(cx,"Синхронизировать выделение во вкладках"),|cx|app_services(cx).settings().sync_tab_selection,|value,cx|{if Self::persist_settings(cx,move |s| s.sync_tab_selection=value){navigation::notify_settings_changed(cx);}}),
+                        Self::toggle("show_reading_cursor",crate::i18n::tr(cx,"Отображать курсор"),|cx|app_services(cx).settings().show_reading_cursor,|value,cx|{if Self::persist_settings(cx,move |s| s.show_reading_cursor=value){navigation::notify_settings_changed(cx);}})
                         .description(crate::i18n::tr(cx, "Показывать курсор на выбранном слове.")),
-                        SettingItem::new(
+].into_iter().chain((!mobile || current.show_reading_cursor).then(|| [                        SettingItem::new(
                             crate::i18n::tr(cx, "Форма курсора"),
                             SettingField::dropdown(
                                 vec![("block".into(), crate::i18n::tr(cx,"Блок")),
@@ -2558,17 +2690,7 @@ let actions=action_row(mobile,description,button);
                                 },
                             ),
                         ),
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Мигание курсора"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().reading_cursor_blink,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| s.reading_cursor_blink = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        ),
+                        Self::toggle("reading_cursor_blink",crate::i18n::tr(cx,"Мигание курсора"),|cx|app_services(cx).settings().reading_cursor_blink,|value,cx|{if Self::persist_settings(cx,move |s| s.reading_cursor_blink=value){navigation::notify_settings_changed(cx);}}),]).into_iter().flatten()).chain([
                         SettingItem::new(
                             crate::i18n::tr(cx, "Подсветка морфологии"),
                             SettingField::dropdown(
@@ -2589,7 +2711,8 @@ let actions=action_row(mobile,description,button);
                                 },
                             ),
                         )
-                        .description(crate::i18n::tr(cx, "Цвета можно переопределить в разделе morphology_colors файла settings.json.")),
+ .description(if mobile{crate::mobile::text("Подсветка грамматических признаков слов.","Color grammatical features.").into()}else{crate::i18n::tr(cx,"Цвета можно переопределить в разделе morphology_colors файла settings.json.")}),
+]).chain((!mobile || !matches!(current.morphology_color_scheme,shell::settings::MorphologyColorScheme::Off)).then(||
                         SettingItem::new(
                             crate::i18n::tr(cx, "Контрастность морфологии"),
                             SettingField::dropdown(
@@ -2609,40 +2732,16 @@ let actions=action_row(mobile,description,button);
                                 },
                             ),
                         )
-                        .description(crate::i18n::tr(cx, "Регулирует яркость и насыщенность цветов раскраски морфологии.")),
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Критический аппарат"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().show_critical_text,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| {
-                                        s.show_critical_text = value;
-                                    }) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        )
+                        .description(crate::i18n::tr(cx, "Регулирует яркость и насыщенность цветов раскраски морфологии.")))).chain([
+                        Self::toggle("show_critical_text",crate::i18n::tr(cx,"Критический аппарат"),|cx|app_services(cx).settings().show_critical_text,|value,cx|{if Self::persist_settings(cx,move |s| s.show_critical_text=value){navigation::notify_settings_changed(cx);}})
                         .description(crate::i18n::tr(cx, "Показывать текстологические пометки ({…}, 「…」, <n>…) в переводе.")),
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Номера стихов"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().show_verse_numbers,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| {
-                                        s.show_verse_numbers = value;
-                                    }) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        )
+                        Self::toggle("show_verse_numbers",crate::i18n::tr(cx,"Номера стихов"),|cx|app_services(cx).settings().show_verse_numbers,|value,cx|{if Self::persist_settings(cx,move |s| s.show_verse_numbers=value){navigation::notify_settings_changed(cx);}})
                         .description(crate::i18n::tr(cx, "Показывать номера стихов в отдельной колонке.")),
-                    ]),
+])),
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Горячие клавиши")).groups([
                     SettingGroup::new()
-                        .title(crate::i18n::tr(cx, "Прокрутка активной вкладки"))
+.title(if mobile {crate::mobile::text("Внешняя клавиатура","External keyboard").to_owned()}else{crate::i18n::tr(cx,"Прокрутка активной вкладки").to_string()})
                         .items([
                             Self::hotkey_assignment_item(&panel, HotkeyTarget::ScrollUp, "Скролл вверх"),
                             SettingItem::new(
@@ -2678,50 +2777,10 @@ let actions=action_row(mobile,description,button);
                 ]),
                 SettingPage::new(crate::i18n::tr(cx, "Копирование")).groups([
                     SettingGroup::new().title(crate::i18n::tr(cx, "Ссылки на источник")).items([
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Библия: вставлять ссылку"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().copy_bible_include_reference,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| s.copy_bible_include_reference = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Библия: брать текст в кавычки"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().copy_bible_quote_text,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| s.copy_bible_quote_text = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Словари: вставлять ссылку на модуль"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().copy_dictionary_include_reference,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| s.copy_dictionary_include_reference = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            crate::i18n::tr(cx, "Комментарии: вставлять ссылку на модуль"),
-                            SettingField::checkbox(
-                                |cx: &App| app_services(cx).settings().copy_commentary_include_reference,
-                                |value, cx| {
-                                    if Self::persist_settings(cx, move |s| s.copy_commentary_include_reference = value) {
-                                        navigation::notify_settings_changed(cx);
-                                    }
-                                },
-                            ),
-                        ),
+                        Self::toggle("copy_bible_include_reference",crate::i18n::tr(cx,"Библия: вставлять ссылку"),|cx|app_services(cx).settings().copy_bible_include_reference,|value,cx|{if Self::persist_settings(cx,move |s| s.copy_bible_include_reference=value){navigation::notify_settings_changed(cx);}}),
+                        Self::toggle("copy_bible_quote_text",crate::i18n::tr(cx,"Библия: брать текст в кавычки"),|cx|app_services(cx).settings().copy_bible_quote_text,|value,cx|{if Self::persist_settings(cx,move |s| s.copy_bible_quote_text=value){navigation::notify_settings_changed(cx);}}),
+                        Self::toggle("copy_dictionary_include_reference",crate::i18n::tr(cx,"Словари: вставлять ссылку на модуль"),|cx|app_services(cx).settings().copy_dictionary_include_reference,|value,cx|{if Self::persist_settings(cx,move |s| s.copy_dictionary_include_reference=value){navigation::notify_settings_changed(cx);}}),
+                        Self::toggle("copy_commentary_include_reference",crate::i18n::tr(cx,"Комментарии: вставлять ссылку на модуль"),|cx|app_services(cx).settings().copy_commentary_include_reference,|value,cx|{if Self::persist_settings(cx,move |s| s.copy_commentary_include_reference=value){navigation::notify_settings_changed(cx);}}),
                         SettingItem::new(
                             crate::i18n::tr(cx, "Положение ссылки"),
                             SettingField::dropdown(
@@ -2745,7 +2804,16 @@ let actions=action_row(mobile,description,button);
                                 },
                             ),
                         ),
-                    ]),
+ ].into_iter().chain(mobile.then(||SettingItem::render(|_,_,cx|{
+let settings=app_services(cx).settings();
+let mut text=crate::mobile::text("И сказал Бог: да будет свет. И стал свет.","And God said, Let there be light: and there was light.").to_owned();
+if settings.copy_bible_quote_text{text=format!("«{text}»");}
+if settings.copy_bible_include_reference {
+let reference=crate::mobile::text("Быт 1:3","Gen 1:3");
+text=match settings.copy_reference_position{shell::settings::CopyReferencePosition::Start=>format!("{reference} {text}"),shell::settings::CopyReferencePosition::End=>format!("{text} {reference}")};
+}
+v_flex().p_3().gap_2().rounded_md().bg(cx.theme().secondary).child(div().text_sm().child(crate::mobile::text("Пример копирования","Copy preview"))).child(text)
+})))) ,
                 ]),
                 crate::sync::page(),
                 SettingPage::new(crate::i18n::tr(cx, "Переходы")).groups([
@@ -2809,7 +2877,11 @@ let actions=action_row(mobile,description,button);
                             },
                         ),
                     )
-                    .description(crate::i18n::tr(cx, "Куда открываются перекрёстные ссылки, результаты поиска и переходы из статей."))])]),
+ .description(if mobile {match current.link_open_mode {
+shell::settings::LinkOpenMode::ReuseCurrent=>crate::mobile::text("Глава → ссылка → тот же экран. «Назад» вернёт к предыдущему месту.","Chapter → link → same tab. Back returns to the previous passage."),
+shell::settings::LinkOpenMode::NewTab=>crate::mobile::text("Глава → ссылка → новая вкладка. «Назад» вернёт к исходной вкладке.","Chapter → link → new tab. Back returns to the previous tab."),
+}.into()}else{crate::i18n::tr(cx,"Куда открываются перекрёстные ссылки, результаты поиска и переходы из статей.")})])]),
+if mobile {Self::mobile_help(panel.clone(),cx)}else{learning::page(cx)},
         ]
     }
 }
@@ -2853,6 +2925,7 @@ impl Render for SettingsPanel {
             crate::i18n::tr(cx, "Копирование").to_string(),
             crate::i18n::tr(cx, "Синхронизация").to_string(),
             crate::i18n::tr(cx, "Переходы").to_string(),
+            crate::i18n::tr(cx, "Обучение").to_string(),
         ];
         let page_count = self.pages.as_ref().map_or(0, Vec::len);
         self.mobile_page = self.mobile_page.min(page_count.saturating_sub(1));
@@ -2883,6 +2956,7 @@ impl Render for SettingsPanel {
         let mobile_page_menu = mobile.then(|| {
             let weak = cx.weak_entity();
             Button::new("mobile-settings-page-menu")
+                .icon(gpui_kit::assets::IconName::ChevronDown)
                 .w_full()
                 .h(px(crate::design::TOUCH_TARGET))
                 .justify_between()
@@ -2894,12 +2968,16 @@ impl Render for SettingsPanel {
                 )
                 .dropdown_menu(move |mut menu, _, _| {
                     for (page_ix, label) in page_labels.iter().cloned().enumerate() {
+                        if matches!(page_ix, 1 | 4 | 7 | 9) {
+                            menu = menu.separator();
+                        }
                         let weak = weak.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(label)
+                            crate::mobile::menu_item(label)
                                 .checked(page_ix == selected_page)
                                 .on_click(move |_, _, cx| {
                                     let _ = weak.update(cx, |panel, cx| {
+                                        panel.capturing_hotkey = None;
                                         panel.mobile_page = page_ix;
                                         cx.notify();
                                     });

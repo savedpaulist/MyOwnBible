@@ -194,6 +194,19 @@ impl Panel for DictionaryBrowser {
 
 impl Render for DictionaryBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::mobile::is_mobile_layout() && self.modules.is_empty() {
+            return v_flex()
+                .p_4()
+                .gap_3()
+                .child(crate::mobile::text(
+                    "Для поиска по статьям нужен словарь.",
+                    "Add a dictionary to look up entries.",
+                ))
+                .child(crate::mobile::module_action(
+                    "get-dictionary",
+                    crate::mobile::text("Добавить словарь", "Add dictionary"),
+                ));
+        }
         let mut header = v_flex()
             .gap_2()
             .p_2()
@@ -204,7 +217,11 @@ impl Render for DictionaryBrowser {
                     .items_center()
                     .gap_2()
                     .text_size(px(crate::ui_scale::dictionary_font_size(cx, 14.)))
-                    .child(crate::i18n::tr(cx, "Статья"))
+                    .child(if crate::mobile::is_mobile_layout() {
+                        crate::mobile::text("Заголовок", "Title").to_string()
+                    } else {
+                        crate::i18n::tr(cx, "Статья").to_string()
+                    })
                     .child(
                         Switch::new("dictionary-search-scope")
                             .accessibility_label(crate::i18n::tr(
@@ -217,7 +234,11 @@ impl Render for DictionaryBrowser {
                                 this.search(window, cx);
                             })),
                     )
-                    .child(crate::i18n::tr(cx, "Текст")),
+                    .child(if crate::mobile::is_mobile_layout() {
+                        crate::mobile::text("Весь текст", "Full text").to_string()
+                    } else {
+                        crate::i18n::tr(cx, "Текст").to_string()
+                    }),
             );
         if let Some(id) = &self.module {
             header = header.child(
@@ -251,7 +272,10 @@ impl Render for DictionaryBrowser {
                     let label = module.description.as_deref().unwrap_or(&id.0);
                     div()
                         .id(SharedString::from(id.to_string()))
-                        .px_2()
+                        .py_1()
+                        .when(crate::mobile::is_mobile_layout(), |r| {
+                            r.min_h(px(48.)).flex().items_center()
+                        })
                         .py_1()
                         .rounded_md()
                         .bg(crate::ui_scale::row_background(index, cx))

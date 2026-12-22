@@ -6,7 +6,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::ContextMenuExt as _,
     scroll::ScrollableElement as _,
     switch::Switch,
 };
@@ -210,10 +210,66 @@ impl QuestionsPanel {
         Ok(())
     }
 
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.draft.is_none() {
+            return false;
+        }
+        if crate::mobile::is_mobile_layout()
+            && self.draft.as_ref().is_some_and(|d| {
+                d.data.version.is_none()
+                    && (!d.data.links.is_empty() || !self.answer.read(cx).value().trim().is_empty())
+            })
+            && self.question.read(cx).value().trim().is_empty()
+        {
+            let result = window.prompt(
+                PromptLevel::Warning,
+                crate::mobile::text("Выйти без сохранения?", "Discard draft?"),
+                Some(crate::mobile::text(
+                    "Чтобы сохранить ответ и ссылки, введите вопрос.",
+                    "Enter a question to save the answer and links.",
+                )),
+                &[
+                    PromptButton::cancel(crate::mobile::text("Продолжить", "Keep editing")),
+                    PromptButton::new(crate::mobile::text("Выйти без сохранения", "Discard")),
+                ],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, window| {
+                if result.await == Ok(1) {
+                    let _ = this.update_in(window, |this, _, cx| {
+                        this.draft = None;
+                        this.error = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return true;
+        }
+        if let Err(error) = self.back_to_list(cx) {
+            self.error = Some(error.to_string());
+            cx.notify();
+        }
+        true
+    }
+
     fn back_to_list(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let is_unsaved_empty = self.draft.as_ref().is_some_and(|draft| {
             draft.data.version.is_none() && self.question.read(cx).value().trim().is_empty()
         });
+        if is_unsaved_empty
+            && crate::mobile::is_mobile_layout()
+            && (!self.answer.read(cx).value().trim().is_empty()
+                || self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| !d.data.links.is_empty()))
+        {
+            anyhow::bail!(crate::mobile::text(
+                "Введите вопрос, чтобы сохранить ответ и ссылки.",
+                "Enter a question to keep your answer and links."
+            ));
+        }
         if !is_unsaved_empty {
             self.save_in_place(cx)?;
         }
@@ -278,13 +334,19 @@ impl QuestionsPanel {
         let panel = cx.weak_entity();
         v_flex()
             .gap_2()
-            .child(Input::new(&self.filter))
+            .when(
+                !crate::mobile::is_mobile_layout() || !self.questions.is_empty(),
+                |v| v.child(Input::new(&self.filter)),
+            )
             .children(crate::search::history_rows(&self.filter, cx, |_, _, cx| {
                 cx.notify()
             }))
             .child(
                 Button::new("new-question")
                     .small()
+                    .when(crate::mobile::is_mobile_layout(), |b| {
+                        b.primary().h(px(48.))
+                    })
                     .icon(gpui_kit::assets::IconName::Plus)
                     .label(crate::i18n::tr_static("+ Новый вопрос").trim_start_matches("+ "))
                     .disabled(!self.available)
@@ -300,7 +362,14 @@ impl QuestionsPanel {
                     .text_size(px(crate::ui_scale::left_font_size(cx, 14.)))
                     .text_color(muted)
                     .child(if self.filter.read(cx).value().trim().is_empty() {
-                        crate::i18n::tr_static("Вопросов пока нет.")
+                        if crate::mobile::is_mobile_layout() {
+                            crate::mobile::text(
+                                "Например, что означает слово «свет» в Быт 1:3?",
+                                "For example, what does light mean in Genesis 1:3?",
+                            )
+                        } else {
+                            crate::i18n::tr_static("Вопросов пока нет.")
+                        }
                     } else {
                         crate::i18n::tr_static("Ничего не найдено.")
                     })
@@ -350,8 +419,8 @@ impl QuestionsPanel {
                         let id = delete_id.clone();
                         let panel = delete_panel.clone();
                         menu.item(
-                            PopupMenuItem::new(crate::i18n::tr_static("Удалить вопрос…")).on_click(
-                                move |_, window, cx| {
+                            crate::mobile::menu_item(crate::i18n::tr_static("Удалить вопрос…"))
+                                .on_click(move |_, window, cx| {
                                     let receiver = window.prompt(
                                         PromptLevel::Critical,
                                         crate::i18n::tr_static("Удалить вопрос?"),
@@ -359,8 +428,8 @@ impl QuestionsPanel {
                                             "Вопрос, ответ и ссылки на стихи будут удалены.",
                                         )),
                                         &[
-                                            crate::i18n::tr_static("Удалить"),
-                                            crate::i18n::tr_static("Отмена"),
+                                            PromptButton::new(crate::i18n::tr_static("Удалить")),
+                                            PromptButton::cancel(crate::i18n::tr_static("Отмена")),
                                         ],
                                         cx,
                                     );
@@ -400,8 +469,7 @@ impl QuestionsPanel {
                                         });
                                     })
                                     .detach();
-                                },
-                            ),
+                                }),
                         )
                     })
             }))
@@ -437,9 +505,20 @@ impl QuestionsPanel {
                     .child(
                         Button::new(id)
                             .xsmall()
+                            .when(crate::mobile::is_mobile_layout(), |b| {
+                                b.min_w(px(48.)).h(px(48.))
+                            })
                             .ghost()
                             .when(editing, |button| {
-                                button.label(crate::i18n::tr_static("Готово"))
+                                button.label(if crate::mobile::is_mobile_layout() {
+                                    if question {
+                                        crate::mobile::text("Сохранить вопрос", "Save question")
+                                    } else {
+                                        crate::mobile::text("Сохранить ответ", "Save answer")
+                                    }
+                                } else {
+                                    crate::i18n::tr_static("Готово")
+                                })
                             })
                             .when(!editing, |button| {
                                 button
@@ -497,11 +576,8 @@ impl QuestionsPanel {
                         .when(!crate::mobile::is_mobile_layout(), |item| {
                             item.tooltip(crate::i18n::tr_static("Вернуться к списку вопросов"))
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(error) = this.back_to_list(cx) {
-                                this.error = Some(error.to_string());
-                                cx.notify();
-                            }
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.back(window, cx);
                         })),
                 ),
             )
@@ -543,6 +619,7 @@ impl QuestionsPanel {
             .child(
                 Button::new("add-question-verse")
                     .xsmall()
+                    .when(crate::mobile::is_mobile_layout(), |b| b.h(px(48.)).w_full())
                     .icon(gpui_kit::assets::IconName::Plus)
                     .label(
                         crate::i18n::tr_static("+ Добавить ссылку на стих")
@@ -645,10 +722,30 @@ impl Render for QuestionsPanel {
             .min_w_0()
             .gap_2()
             .p_3()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(crate::i18n::tr_static("Вопросы")),
+            .when(!crate::mobile::is_mobile_layout(), |v| {
+                v.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(crate::i18n::tr_static("Вопросы")),
+                )
+            })
+            .when(
+                crate::mobile::is_mobile_layout() && self.draft.is_some() && self.error.is_none(),
+                |v| {
+                    v.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if self.question.read(cx).value().trim().is_empty() {
+                                crate::mobile::text(
+                                    "Для сохранения введите вопрос",
+                                    "Enter a question to save",
+                                )
+                            } else {
+                                crate::mobile::text("Автосохранение включено", "Autosave enabled")
+                            }),
+                    )
+                },
             )
             .children(self.error.as_ref().map(|error| {
                 div()

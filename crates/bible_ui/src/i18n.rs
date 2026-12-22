@@ -17,6 +17,10 @@ pub fn sync(cx: &App) {
     gpui_kit::component::set_locale(if english { "en" } else { "ru" });
 }
 
+pub(crate) fn english_active() -> bool {
+    ENGLISH.load(Ordering::Relaxed)
+}
+
 pub fn tr_static(russian: &'static str) -> &'static str {
     if ENGLISH.load(Ordering::Relaxed) {
         english(russian)
@@ -159,6 +163,7 @@ fn english(russian: &str) -> &str {
         "Настройки" => "Settings",
         "Контекст" => "Context",
         "Общие" => "General",
+        "Обучение" => "Learning",
         "Язык интерфейса" => "Interface language",
         "Русский" => "Russian",
         "Английский" => "English",

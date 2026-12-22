@@ -484,6 +484,9 @@ impl Render for ArticleTab {
                         .child(
                             div()
                                 .px_3()
+                                .when(crate::mobile::is_mobile_layout(), |row| {
+                                    row.border_l_2().border_color(cx.theme().primary)
+                                })
                                 .pt_3()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(cx.theme().accent)
@@ -524,6 +527,14 @@ impl Render for ArticleTab {
                     .items_center()
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .when(crate::mobile::is_mobile_layout(), |row| {
+                        row.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(self.module.to_string()),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()

@@ -428,6 +428,31 @@ impl ChainsPanel {
             .into_any_element()
     }
 
+    fn delete_menu(&self, id: String, opened: bool, cx: &Context<Self>) -> Button {
+        use gpui_kit::component::menu::DropdownMenu as _;
+        let weak = cx.weak_entity();
+        Button::new(SharedString::from(format!("chain-options-{id}")))
+            .ghost()
+            .w(px(48.))
+            .h(px(48.))
+            .icon(gpui_kit::assets::IconName::Ellipsis)
+            .accessibility_label(crate::mobile::text("Действия с цепочкой", "Chain actions"))
+            .dropdown_menu(move |menu, _, _| {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu.item(
+                    crate::mobile::menu_item(crate::mobile::text(
+                        "Удалить цепочку…",
+                        "Delete chain…",
+                    ))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.confirm_delete_chain(id.clone(), opened, window, cx)
+                        });
+                    }),
+                )
+            })
+    }
     fn confirm_delete_chain(
         &mut self,
         id: String,
@@ -574,6 +599,24 @@ impl ChainsPanel {
         cx.notify();
     }
 
+    pub(crate) fn back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        if open.form.is_some() {
+            self.cancel_form(cx);
+        } else if open.renaming {
+            open.renaming = false;
+            cx.notify();
+        } else if open.graph.cancel_interaction() {
+            cx.notify();
+        } else {
+            self.open = None;
+            self.reload_list(cx);
+        }
+        true
+    }
+
     fn cancel_form(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
             open.form = None;
@@ -686,15 +729,17 @@ impl ChainsPanel {
                                     .child(crate::i18n::message("узлов: {}", chain.node_count)),
                             ),
                     )
-                    .child(
+                    .child(if crate::mobile::is_mobile_layout() {
+                        self.delete_menu(id_for_delete, false, cx)
+                    } else {
                         Button::new(SharedString::from(format!("chain-del-{id_for_delete}")))
                             .xsmall()
                             .ghost()
                             .icon(gpui_kit::assets::IconName::X)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.confirm_delete_chain(id_for_delete.clone(), false, window, cx);
-                            })),
-                    ),
+                            }))
+                    }),
             );
         }
 
@@ -708,9 +753,13 @@ impl ChainsPanel {
                     .p_2()
                     .border_b_1()
                     .border_color(border)
+                    .child(Input::new(&self.new_chain_input))
                     .child(
                         Button::new("chain-create")
                             .small()
+                            .when(crate::mobile::is_mobile_layout(), |b| {
+                                b.primary().h(px(48.)).w_full()
+                            })
                             .icon(gpui_kit::assets::IconName::Plus)
                             .label(
                                 crate::i18n::tr_static("+ Новая цепочка").trim_start_matches("+ "),
@@ -719,22 +768,21 @@ impl ChainsPanel {
                                 let title = this.new_chain_input.read(cx).value().to_string();
                                 this.create_chain(title, window, cx);
                             })),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .child(Input::new(&self.new_chain_input)),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(Input::new(&self.filter_input)),
+            .when(
+                !crate::mobile::is_mobile_layout() || !self.list.is_empty(),
+                |v| {
+                    v.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(Input::new(&self.filter_input)),
+                    )
+                },
             )
             .child(
                 div()
@@ -757,6 +805,9 @@ impl ChainsPanel {
             .border_1()
             .border_color(cx.theme().border)
             .rounded_md()
+            .when(crate::mobile::is_mobile_layout(), |v| {
+                v.child(Textarea::new(&form.assertion_input).h(px(112.)))
+            })
             .child(
                 div()
                     .text_size(px(crate::ui_scale::left_font_size(cx, 12.0)))
@@ -767,13 +818,18 @@ impl ChainsPanel {
             )
             .child(Input::new(&form.refs_input))
             .child(add_reference_button("chain-add-verse", &form.refs_input))
-            .child(Textarea::new(&form.assertion_input).h(px(70.)))
+            .when(!crate::mobile::is_mobile_layout(), |v| {
+                v.child(Textarea::new(&form.assertion_input).h(px(70.)))
+            })
             .child(
                 h_flex()
                     .gap_2()
                     .child(
                         Button::new("chain-form-submit")
                             .xsmall()
+                            .when(crate::mobile::is_mobile_layout(), |b| {
+                                b.primary().h(px(48.)).flex_1()
+                            })
                             .label(crate::i18n::tr_static("Сохранить"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit_form(cx);
@@ -782,6 +838,7 @@ impl ChainsPanel {
                     .child(
                         Button::new("chain-form-cancel")
                             .xsmall()
+                            .when(crate::mobile::is_mobile_layout(), |b| b.h(px(48.)).flex_1())
                             .ghost()
                             .label(crate::i18n::tr_static("Отмена"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1134,7 +1191,9 @@ impl ChainsPanel {
                         cx.notify();
                     })),
             )
-            .child(
+            .child(if crate::mobile::is_mobile_layout() {
+                self.delete_menu(open.view.id.clone(), true, cx)
+            } else {
                 Button::new("chain-delete")
                     .xsmall()
                     .ghost()
@@ -1142,8 +1201,8 @@ impl ChainsPanel {
                     .on_click(cx.listener(|this, _, window, cx| {
                         let Some(open) = &this.open else { return };
                         this.confirm_delete_chain(open.view.id.clone(), true, window, cx);
-                    })),
-            );
+                    }))
+            });
 
         let column = v_flex()
             .size_full()

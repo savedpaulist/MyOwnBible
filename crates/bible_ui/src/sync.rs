@@ -354,7 +354,9 @@ enum PathAction {
 
 fn path_button(id: &'static str, label: &'static str, action: PathAction, cx: &App) -> Button {
     Button::new(id).small().label(label).disabled(cx.global::<SyncUi>().running)
-        .on_click(move |_, _, cx| {
+ .when(crate::mobile::is_mobile_layout(),|b|b.min_h(px(48.)))
+.on_click(move |_, window, cx| {
+let handle=window.window_handle();
             let config = matches!(action, PathAction::Configure);
             let prompt = match action {
                 PathAction::Configure => if crate::i18n::is_english(cx) {
@@ -379,7 +381,13 @@ fn path_button(id: &'static str, label: &'static str, action: PathAction, cx: &A
             cx.spawn(async move |cx| {
                 match picker.await {
                     Ok(Ok(Some(paths))) => {
-                        let Some(path) = paths.into_iter().next() else { return };
+let Some(path) = paths.into_iter().next() else { return };
+if matches!(action,PathAction::Import) && crate::mobile::is_mobile_layout(){
+let name=path.file_name().unwrap_or_default().to_string_lossy().to_string();
+let confirmation=cx.update(|cx|handle.update(cx,|_,window,cx|window.prompt(PromptLevel::Warning,crate::mobile::text("Импортировать данные?","Import data?"),Some(&format!("{} · {}",name,crate::mobile::text("Разные версии попадут в «Конфликты».","Different versions will appear in Conflicts."))),&[PromptButton::cancel(crate::i18n::tr_static("Отмена")),PromptButton::new(crate::mobile::text("Импортировать","Import"))],cx)).ok());
+let Some(confirmation)=confirmation else{return};
+if confirmation.await!=Ok(1){return;}
+}
                         cx.update(|cx| run(cx, move |service, vault| match action {
                             PathAction::Configure => {
                                 service.configure(&path)?;

@@ -31,6 +31,21 @@ struct PaletteEntry {
     command: PaletteCommand,
 }
 
+thread_local! {static RECENT: Cell<Option<usize>>=const{Cell::new(None)};}
+impl PaletteEntry {
+    fn display_name(&self) -> &'static str {
+        if !crate::mobile::is_mobile_layout() {
+            return self.label;
+        }
+        match self.command {
+            PaletteCommand::ToggleDock(gpui_kit::component::dock::DockPlacement::Left) => {
+                crate::mobile::text("Разделы", "Sections")
+            }
+            PaletteCommand::ToggleDock(_) => crate::mobile::text("Контекст", "Context"),
+            _ => self.label,
+        }
+    }
+}
 const ENTRIES: &[PaletteEntry] = &[
     PaletteEntry {
         label: "Перейти к стиху…",
@@ -113,14 +128,16 @@ impl PaletteView {
                 InputEvent::PressEnter { .. } => this.confirm(window, cx),
                 _ => {}
             });
-        Self {
+        let mut palette = Self {
             focus: cx.focus_handle(),
             input,
             matches: (0..ENTRIES.len()).collect(),
             selected: 0,
             workspace,
             _subscriptions: vec![subscription],
-        }
+        };
+        palette.refresh(cx);
+        palette
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -129,18 +146,32 @@ impl PaletteView {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
+                if crate::mobile::is_mobile_layout()
+                    && match entry.command {
+                        PaletteCommand::HistoryBack => !crate::navigation::history_can_back(cx),
+                        PaletteCommand::HistoryForward => {
+                            !crate::navigation::history_can_forward(cx)
+                        }
+                        _ => false,
+                    }
+                {
+                    return None;
+                }
                 if query.is_empty() {
                     Some((0, index))
                 } else {
                     let searchable = bible_domain::normalize::normalize(&format!(
                         "{} {}",
-                        entry.label,
+                        entry.display_name(),
                         entry.keywords.join(" ")
                     ));
                     fuzzy_search::score(&query, &searchable).map(|matched| (matched.score, index))
                 }
             })
             .collect();
+        if query.is_empty() && crate::mobile::is_mobile_layout() {
+            ranked.sort_by_key(|(_, idx)| RECENT.with(|r| r.get() != Some(*idx)));
+        }
         if !query.is_empty() {
             ranked.sort_by(|(left_score, left), (right_score, right)| {
                 right_score.cmp(left_score).then_with(|| left.cmp(right))
@@ -164,6 +195,9 @@ impl PaletteView {
         let Some(&entry_index) = self.matches.get(self.selected) else {
             return;
         };
+        if crate::mobile::is_mobile_layout() {
+            RECENT.with(|recent| recent.set(Some(entry_index)));
+        }
         let command = ENTRIES[entry_index].command;
         window.close_dialog(cx);
         _ = self.workspace.update(cx, |workspace, cx| {
@@ -209,7 +243,7 @@ impl Render for PaletteView {
                     .when(selected, |row| row.bg(accent.opacity(0.15)))
                     .hover(|style| style.bg(accent.opacity(0.1)))
                     .child(Icon::new(entry.icon).small())
-                    .child(crate::i18n::tr(cx, entry.label))
+                    .child(crate::i18n::tr(cx, entry.display_name()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(index) =
                             this.matches.iter().position(|index| *index == entry_index)
@@ -228,7 +262,13 @@ impl Render for PaletteView {
             .w_full()
             .gap_2()
             .child(Input::new(&self.input))
-            .child(rows)
+            .child(
+                div()
+                    .id("command-list")
+                    .max_h(px(384.))
+                    .overflow_y_scroll()
+                    .child(rows),
+            )
     }
 }
 

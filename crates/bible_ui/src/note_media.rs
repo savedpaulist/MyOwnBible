@@ -105,7 +105,32 @@ pub fn draw(editor: Entity<EditorState>, dir: PathBuf, window: &mut Window, cx: 
         error: None,
     });
     window.open_dialog(cx, move |dialog, window, _| {
+        let sketch = view.clone();
         dialog
+            .on_cancel(move |_, window, cx| {
+                if !crate::mobile::is_mobile_layout() || sketch.read(cx).strokes.is_empty() {
+                    return true;
+                }
+                let result = window.prompt(
+                    PromptLevel::Warning,
+                    crate::mobile::text("Удалить несохранённый рисунок?", "Discard sketch?"),
+                    None,
+                    &[
+                        PromptButton::cancel(crate::i18n::tr_static("Отмена")),
+                        PromptButton::new(crate::i18n::tr_static("Удалить")),
+                    ],
+                    cx,
+                );
+                let weak = sketch.downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        if result.await == Ok(1) && weak.upgrade().is_some() {
+                            let _ = cx.update(|window, cx| window.close_dialog(cx));
+                        }
+                    })
+                    .detach();
+                false
+            })
             .width(window.viewport_size().width.min(px(720.)) - px(20.))
             .child(view.clone())
     });
@@ -179,7 +204,18 @@ impl Render for Sketch {
                         .map(|(i, color)| {
                             div()
                                 .id(("pen", i))
-                                .size(px(32.))
+                                .size(px(if crate::mobile::is_mobile_layout() {
+                                    48.
+                                } else {
+                                    32.
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .children(
+                                    (self.color == color)
+                                        .then(|| div().text_color(white()).child("✓")),
+                                )
                                 .rounded_full()
                                 .bg(rgb(color))
                                 .border_2()
@@ -243,14 +279,23 @@ impl Render for Sketch {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Button::new("undo").small().label("↶").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.strokes.pop();
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        Button::new("undo")
+                            .small()
+                            .min_h(px(48.))
+                            .label(if crate::mobile::is_mobile_layout() {
+                                crate::mobile::text("Убрать штрих", "Undo stroke")
+                            } else {
+                                "↶"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.strokes.pop();
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Button::new("save")
+                            .min_h(px(48.))
                             .primary()
                             .label(crate::i18n::tr_static("Вставить"))
                             .on_click(cx.listener(

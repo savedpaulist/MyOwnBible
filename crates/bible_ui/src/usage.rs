@@ -82,6 +82,7 @@ impl UsageWindow {
         model: &shell::WordUsageViewModel,
         font_scale: f32,
         mobile: bool,
+        available: f32,
         weak: WeakEntity<Self>,
         cx: &App,
     ) -> AnyElement {
@@ -92,7 +93,11 @@ impl UsageWindow {
             .max()
             .unwrap_or(0)
             .max(1);
-        let chart_height = if mobile { 120.0 } else { 150.0 };
+        let chart_height = if mobile {
+            (available / 3. - 54.).clamp(72., 220.)
+        } else {
+            150.
+        };
         let mut bars = h_flex()
             .h(px(chart_height + 54.0))
             .items_end()
@@ -109,7 +114,8 @@ impl UsageWindow {
             let bar = Button::new(("usage-bar", book.book.0 as usize))
                 .ghost()
                 .p_0()
-                .w(px(30.))
+                .w(px(if mobile { 36. } else { 30. }))
+                .accessibility_label(format!("{} · {}", book.short_name, book.count))
                 .h(px(bar_height))
                 .min_h(px(4.0))
                 .child(
@@ -134,7 +140,7 @@ impl UsageWindow {
                     .id(ElementId::Name(
                         format!("usage-book-{}", book.book.0).into(),
                     ))
-                    .w(px(44.))
+                    .w(px(if mobile { 48. } else { 44. }))
                     .h_full()
                     .flex_shrink_0()
                     .justify_end()
@@ -145,7 +151,11 @@ impl UsageWindow {
                             .text_size(px(11.0 * font_scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
-                            .child(book.count.to_string()),
+                            .child(if selected && mobile {
+                                format!("✓ {}", book.count)
+                            } else {
+                                book.count.to_string()
+                            }),
                     )
                     .child(bar)
                     .child(
@@ -336,7 +346,14 @@ impl Render for UsageWindow {
                             ),
                         )),
                 )
-                .child(self.chart(model, chart_font_scale, mobile, cx.entity().downgrade(), cx))
+                .child(self.chart(
+                    model,
+                    chart_font_scale,
+                    mobile,
+                    window.viewport_size().height / px(1.),
+                    cx.entity().downgrade(),
+                    cx,
+                ))
                 .child(self.selected_hits(model, chart_font_scale, cx))
                 .into_any_element(),
         };

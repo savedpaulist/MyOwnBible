@@ -40,7 +40,33 @@ pub(super) struct GraphState {
     linking: Option<String>,
 }
 
+#[core::prelude::v1::test]
+fn back_cancels_linking_and_move_mode_before_leaving_the_chain() {
+    let mut graph = GraphState::default();
+    assert!(!graph.cancel_interaction());
+    graph.linking = Some("source".into());
+    assert!(graph.cancel_interaction());
+    assert!(graph.linking.is_none());
+    graph.move_mode = true;
+    assert!(graph.cancel_interaction());
+    assert!(!graph.move_mode);
+    assert!(!graph.cancel_interaction());
+}
+
 impl GraphState {
+    pub(super) fn cancel_interaction(&mut self) -> bool {
+        if self.linking.take().is_some() {
+            return true;
+        }
+        if !self.move_mode {
+            return false;
+        }
+        self.move_mode = false;
+        self.touch = None;
+        self.gesture = None;
+        true
+    }
+
     pub(super) fn with_positions(positions: HashMap<String, (f32, f32)>) -> Self {
         let state = Self {
             positions,
@@ -862,6 +888,36 @@ impl ChainsPanel {
                                 .p_2()
                                 .child(title)
                                 .child(self.render_form(form, cx)),
+                        ),
+                )
+                .into_any_element();
+        }
+        if crate::mobile::is_mobile_layout() && selected.is_none() && state.undo.is_none() {
+            return body
+                .child(
+                    v_flex()
+                        .p_4()
+                        .gap_3()
+                        .child(crate::mobile::text(
+                            "Начните цепочку со стиха или своей мысли.",
+                            "Start with a verse or a thought.",
+                        ))
+                        .child(
+                            Button::new("graph-first-verse")
+                                .primary()
+                                .h(px(48.))
+                                .label(crate::mobile::text("Добавить стих", "Add verse"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_form(Placement::Root, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("graph-first-thought")
+                                .h(px(48.))
+                                .label(crate::mobile::text("Добавить мысль", "Add thought"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.manual_form(Placement::Root, window, cx)
+                                })),
                         ),
                 )
                 .into_any_element();

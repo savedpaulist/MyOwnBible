@@ -376,18 +376,19 @@ impl VersePreview {
 }
 
 impl Render for VersePreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self
             .text
             .as_deref()
             .unwrap_or(crate::i18n::tr_static("Загрузка…"));
         let reference = self.reference;
         let selected_module = self.module.clone();
+        let target = selected_module.clone();
         v_flex()
             .id("verse-link-preview")
             .cursor_pointer()
             .on_click(move |_, _, cx| follow(reference, selected_module.clone(), cx))
-            .w(px(360.))
+            .w((window.viewport_size().width - px(32.)).clamp(px(200.), px(360.)))
             .gap_2()
             .p_2()
             .rounded_md()
@@ -401,6 +402,7 @@ impl Render for VersePreview {
                 h_flex().child(
                     Button::new("preview-module")
                         .xsmall()
+                        .when(crate::mobile::is_mobile_layout(), |b| b.h(px(48.)))
                         .outline()
                         .label(
                             self.module
@@ -431,6 +433,7 @@ impl Render for VersePreview {
                             .map(|(index, module)| {
                                 Button::new(("preview-module", index))
                                     .xsmall()
+                                    .when(crate::mobile::is_mobile_layout(), |b| b.h(px(48.)))
                                     .ghost()
                                     .justify_start()
                                     .label(module.0.clone())
@@ -466,6 +469,24 @@ impl Render for VersePreview {
                     .child(text.to_owned())
                     .overflow_y_scrollbar(),
             )
+            .when(crate::mobile::is_mobile_layout(), |v| {
+                v.child(
+                    Button::new("open-preview-verse")
+                        .primary()
+                        .h(px(48.))
+                        .label(format!(
+                            "{} · {} {}:{}",
+                            crate::mobile::text("Перейти", "Open"),
+                            crate::i18n::short_book(reference.book.0, cx).unwrap_or(""),
+                            reference.chapter,
+                            reference.verse
+                        ))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            follow(reference, target.clone(), cx);
+                        }),
+                )
+            })
     }
 }
 

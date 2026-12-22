@@ -8,11 +8,33 @@ pub(super) struct History {
     text: String,
 }
 impl NoteTab {
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.history.take().is_none() && !self.renaming {
+            return false;
+        }
+        self.renaming = false;
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |field, cx| field.focus(window, cx));
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn show_history(&mut self, cx: &mut Context<Self>) {
         let Some(index) = notes_index(cx) else { return };
         match versions(&index, &self.relpath) {
             Ok(items) if items.is_empty() => {
-                self.message = Some(crate::i18n::tr_static("Нет сохранённых версий").into())
+                self.message = Some(
+                    if crate::mobile::is_mobile_layout() {
+                        crate::mobile::text(
+                            "Версий пока нет. Они появятся после сохранения правок.",
+                            "Versions appear after edits are saved.",
+                        )
+                    } else {
+                        crate::i18n::tr_static("Нет сохранённых версий")
+                    }
+                    .into(),
+                )
             }
             Ok(items) => {
                 self.history = Some(History {
@@ -61,7 +83,38 @@ impl NoteTab {
                     .to_string()
             })
             .unwrap_or_default();
+        let mut changes = None;
+        if crate::mobile::is_mobile_layout()
+            && let Some(editor) = &self.editor
+        {
+            let current = editor.read(cx).value();
+            let before = history.text.lines().collect::<Vec<_>>();
+            let after = current.lines().collect::<Vec<_>>();
+            let first = (0..before.len().max(after.len())).find(|&i| before.get(i) != after.get(i));
+            changes = Some(if let Some(i) = first {
+                format!(
+                    "{} {} · {} → {}",
+                    crate::mobile::text("Строка", "Line"),
+                    i + 1,
+                    after.get(i).unwrap_or(&"—"),
+                    before.get(i).unwrap_or(&"—")
+                )
+            } else {
+                crate::mobile::text("Текст совпадает", "Same text").to_owned()
+            });
+        }
         v_flex()
+            .children(changes.map(|s| div().text_sm().truncate().child(s)))
+            .when(
+                crate::mobile::is_mobile_layout()
+                    && (self.buffer.dirty || self.buffer.external_conflict),
+                |v| {
+                    v.child(crate::mobile::text(
+                        "Сначала сохраните изменения и разрешите конфликт версий.",
+                        "Save edits and resolve version conflicts before restoring.",
+                    ))
+                },
+            )
             .size_full()
             .gap_1()
             .p_2()
@@ -111,11 +164,7 @@ impl NoteTab {
                         Button::new("close-history")
                             .label(crate::i18n::tr_static("Назад"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.history = None;
-                                if let Some(editor) = &this.editor {
-                                    editor.update(cx, |field, cx| field.focus(window, cx));
-                                }
-                                cx.notify();
+                                this.back(window, cx);
                             })),
                     )
                     .child(

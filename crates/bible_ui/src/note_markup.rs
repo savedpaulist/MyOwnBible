@@ -2,7 +2,7 @@ use crate::{article, services::app_services};
 use gpui_kit::base::{TextView, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,6 +20,7 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
         .py_1()
         .border_b_1()
         .border_color(cx.theme().border);
+    let mut extra = Vec::new();
     for (id, label, hint, action) in [
         (
             "bold",
@@ -76,13 +77,17 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
             Format::Wrap("`", "`"),
         ),
     ] {
+        if mobile && !matches!(id, "bold" | "italic") {
+            extra.push((hint, action));
+            continue;
+        }
         let editor = editor.clone();
         bar = bar.child(
             Button::new(id)
                 .ghost()
                 .xsmall()
                 .when(mobile, |b| {
-                    b.small().min_w(px(36.)).h(px(36.)).flex_shrink_0()
+                    b.small().min_w(px(48.)).h(px(48.)).flex_shrink_0()
                 })
                 .icon(label)
                 .accessibility_label(hint)
@@ -102,6 +107,61 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
                 }),
         );
     }
+    if mobile {
+        let field = editor.clone();
+        bar = bar.child(
+            Button::new("other-format")
+                .ghost()
+                .w(px(48.))
+                .h(px(48.))
+                .icon(gpui_kit::assets::IconName::Ellipsis)
+                .accessibility_label(crate::mobile::text("Ещё", "More"))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for &(hint, action) in &extra {
+                        let field = field.clone();
+                        menu = menu.item(crate::mobile::menu_item(hint).on_click(
+                            move |_, window, cx| {
+                                field.update(cx, |field, cx| {
+                                    let (range, replacement, selection) =
+                                        format_edit(&field.value(), field.selected_range(), action);
+                                    field.set_selected_range(range, cx);
+                                    field.replace(replacement, window, cx);
+                                    field.set_selected_range(selection, cx);
+                                    field.focus(window, cx);
+                                });
+                            },
+                        ));
+                    }
+                    for symbol in ["[[", "/"] {
+                        let field = field.clone();
+                        menu = menu.item(
+                            crate::mobile::menu_item(if symbol == "/" {
+                                crate::mobile::text("Команды /", "Commands /")
+                            } else {
+                                crate::mobile::text("Ссылки [[", "Links [[")
+                            })
+                            .on_click(move |_, window, cx| {
+                                field.update(cx, |f, cx| {
+                                    let prefix = if symbol == "/"
+                                        && f.value()[..f.selected_range().start]
+                                            .chars()
+                                            .next_back()
+                                            .is_some_and(|c| !c.is_whitespace())
+                                    {
+                                        " /"
+                                    } else {
+                                        symbol
+                                    };
+                                    f.replace(prefix, window, cx);
+                                    f.focus(window, cx);
+                                });
+                            }),
+                        );
+                    }
+                    menu.scrollable(true)
+                }),
+        );
+    }
     let editor = editor.clone();
     let relpath = relpath.to_owned();
     let bar = bar.child(
@@ -109,7 +169,12 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
             .ghost()
             .xsmall()
             .icon(gpui_kit::assets::IconName::Link)
-            .label(crate::i18n::tr_static("Ссылка"))
+            .when(!mobile, |b| b.label(crate::i18n::tr_static("Ссылка")))
+            .when(mobile, |b| {
+                b.w(px(48.))
+                    .h(px(48.))
+                    .accessibility_label(crate::i18n::tr_static("Ссылка"))
+            })
             .dropdown_menu(move |mut menu, _, _| {
                 for kind in [
                     LinkKind::Bible,
@@ -121,7 +186,7 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
                 ] {
                     let editor = editor.downgrade();
                     let relpath = relpath.clone();
-                    menu = menu.item(PopupMenuItem::new(kind.title()).on_click(
+                    menu = menu.item(crate::mobile::menu_item(kind.title()).on_click(
                         move |_, window, cx| {
                             open_link_dialog(editor.clone(), relpath.clone(), kind, window, cx);
                         },
@@ -134,7 +199,7 @@ pub(crate) fn toolbar(editor: &Entity<EditorState>, relpath: &str, cx: &App) -> 
         .id("formatting")
         .w_full()
         .when(mobile, |d| d.overflow_x_scroll())
-        .child(bar.when(mobile, |b| b.w(px(465.))))
+        .child(bar.when(mobile, |b| b.w(px(220.))))
 }
 
 #[derive(Clone, Copy)]
@@ -385,10 +450,78 @@ impl LinkDialog {
 
 impl Render for LinkDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mobile = crate::mobile::is_mobile_layout();
+        let mut choices = Vec::new();
+        if mobile {
+            match self.kind {
+                LinkKind::Dictionary | LinkKind::Commentary => {
+                    let kind = if matches!(self.kind, LinkKind::Dictionary) {
+                        bible_domain::ports::ModuleKind::Dictionary
+                    } else {
+                        bible_domain::ports::ModuleKind::Commentary
+                    };
+                    for m in app_services(cx)
+                        .modules()
+                        .into_iter()
+                        .filter(|m| m.kind == kind)
+                    {
+                        choices.push(format!("{}/", m.id));
+                    }
+                }
+                LinkKind::Note => {
+                    let filter = self.input.read(cx).value().to_lowercase();
+                    if let Some(index) = shell::notes::current(app_services(cx)) {
+                        choices.extend(
+                            shell::notes::list_notes(&index)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|n| {
+                                    n.relpath != self.relpath
+                                        && n.relpath.to_lowercase().contains(&filter)
+                                })
+                                .take(15)
+                                .map(|n| n.relpath.trim_end_matches(".md").to_owned()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
         v_flex()
             .w_full()
             .gap_2()
             .child(Input::new(&self.input))
+            .when(!choices.is_empty(), |v| {
+                v.child(
+                    Button::new("choose-link-target")
+                        .h(px(48.))
+                        .label(if matches!(self.kind, LinkKind::Note) {
+                            crate::mobile::text("Найденные заметки", "Matching notes")
+                        } else {
+                            crate::mobile::text("Выбрать модуль", "Choose module")
+                        })
+                        .dropdown_menu({
+                            let input = self.input.clone();
+                            move |mut menu, _, _| {
+                                for choice in &choices {
+                                    let choice = choice.clone();
+                                    let field = input.clone();
+                                    menu = menu.item(
+                                        crate::mobile::menu_item(choice.clone()).on_click(
+                                            move |_, window, cx| {
+                                                field.update(cx, |f, cx| {
+                                                    f.set_value(choice.clone(), window, cx);
+                                                    f.focus_handle(cx).focus(window, cx);
+                                                })
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu.scrollable(true)
+                            }
+                        }),
+                )
+            })
             .children(
                 self.error
                     .map(|error| div().text_sm().text_color(cx.theme().danger).child(error)),

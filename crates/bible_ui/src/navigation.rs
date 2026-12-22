@@ -183,6 +183,12 @@ pub(crate) fn verse_action_done(cx: &mut App) {
 
 pub(crate) struct SidebarClosed;
 impl EventEmitter<SidebarClosed> for Navigation {}
+pub(crate) struct MobileBookPicker;
+impl EventEmitter<MobileBookPicker> for Navigation {}
+pub(crate) fn request_mobile_book_picker(cx: &mut App) {
+    bus(cx).update(cx, |_, cx| cx.emit(MobileBookPicker));
+}
+
 pub(crate) fn sidebar_closed(cx: &mut App) {
     bus(cx).update(cx, |_, cx| cx.emit(SidebarClosed));
 }

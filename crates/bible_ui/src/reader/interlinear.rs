@@ -351,8 +351,8 @@ impl Interlinear {
                                 let module = module.clone();
                                 let title = title.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(format!("Strong’s · {strong}")).on_click(
-                                        move |_, _, cx| {
+                                    crate::mobile::menu_item(format!("Strong’s · {strong}"))
+                                        .on_click(move |_, _, cx| {
                                             let description = shell::describe_word(
                                                 app_services(cx),
                                                 &module,
@@ -367,8 +367,7 @@ impl Interlinear {
                                                 cx,
                                                 navigation::VerseSection::Word,
                                             );
-                                        },
-                                    ),
+                                        }),
                                 );
                             }
                         }
@@ -460,7 +459,11 @@ impl ReaderPanel {
         Button::new("interlinear-settings")
             .ghost()
             .small()
-            .icon(gpui_kit::component::IconName::Settings)
+            .icon(if crate::mobile::is_mobile_layout() {
+                gpui_kit::component::IconName::Menu
+            } else {
+                gpui_kit::component::IconName::Settings
+            })
             .accessibility_label(tr("Подстрочник"))
             .when(crate::mobile::is_mobile_layout(), |b| {
                 b.w(px(crate::design::TOUCH_TARGET))
@@ -518,7 +521,7 @@ impl ReaderPanel {
                     let state = state.clone();
                     let apply = apply.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(name.clone())
+                        crate::mobile::menu_item(name.clone())
                             .checked(i == selected)
                             .on_click(move |_, _, cx| state.change(cx, |s| apply(s, i))),
                     );
@@ -578,9 +581,15 @@ impl ReaderPanel {
                         mode,
                         move |s, i| s.mode = modes[i],
                     ))
-                    .child(self.option("il-reset", tr("Сбросить"), |s| {
-                        *s = Profile::default()
-                    })),
+                    .child(self.option(
+                        "il-reset",
+                        if mobile {
+                            crate::mobile::text("Сбросить подстрочник", "Reset interlinear")
+                        } else {
+                            tr("Сбросить")
+                        },
+                        |s| *s = Profile::default(),
+                    )),
             );
         if self.interlinear.layout.is_none() {
             return panel.into_any_element();

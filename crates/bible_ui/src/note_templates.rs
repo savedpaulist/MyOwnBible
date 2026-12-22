@@ -4,9 +4,11 @@
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -15,6 +17,7 @@ use shell::notes::{NoteTemplate, NotesHandle};
 use crate::services::app_services;
 
 pub struct NoteTemplatesWindow {
+    editing: bool,
     templates: Vec<NoteTemplate>,
     selected: Option<usize>,
     entered: Entity<InputState>,
@@ -46,6 +49,7 @@ impl NoteTemplatesWindow {
                 .placeholder(crate::i18n::tr_static("Папка, например Дневник/2026"))
         });
         let mut this = Self {
+            editing: templates.is_empty(),
             entered: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(crate::i18n::tr_static("Новая заметка"))
             }),
@@ -72,6 +76,7 @@ impl NoteTemplatesWindow {
     }
 
     fn new_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = true;
         self.load_template(
             None,
             NoteTemplate::blank(crate::i18n::tr_static("Новый шаблон")),
@@ -123,6 +128,7 @@ impl NoteTemplatesWindow {
         ) {
             Ok(index) => {
                 self.selected = index;
+                self.editing = false;
                 self.status = Some(crate::i18n::tr_static("Шаблоны сохранены.").to_owned());
                 crate::navigation::notify_settings_changed(cx);
             }
@@ -197,6 +203,35 @@ impl Render for NoteTemplatesWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mobile = crate::mobile::is_mobile_layout();
         let folders = shell::notes::list_folders(&self.notes).unwrap_or_default();
+        let create = Button::new("use-template")
+            .primary()
+            .label(crate::i18n::tr_static("Создать по шаблону"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let mut template = NoteTemplate::blank("");
+                template.title_pattern = this.title.read(cx).value().to_string();
+                template.folder = this.folder.read(cx).value().to_string();
+                template.body_pattern = this.body.read(cx).value().to_string();
+                let entered = this.entered.read(cx).value();
+                let title = if entered.trim().is_empty() {
+                    crate::i18n::tr_static("Новая заметка")
+                } else {
+                    entered.trim()
+                };
+                match shell::notes::create_note_from_template(&this.notes, &template, title) {
+                    Ok(note) => {
+                        crate::navigation::request_open_note(cx, note.relpath);
+                        if crate::mobile::is_mobile_layout() {
+                            window.close_dialog(cx);
+                        } else {
+                            window.remove_window();
+                        }
+                    }
+                    Err(e) => {
+                        this.status = Some(e.to_string());
+                        cx.notify();
+                    }
+                }
+            }));
         let list = v_flex()
             .id("note-templates-list")
             .when(mobile, |list| list.w_full().max_h(px(180.)).border_b_1())
@@ -227,7 +262,7 @@ impl Render for NoteTemplatesWindow {
             .id("note-template-form")
             .flex_1()
             .min_w_0()
-            .when(mobile, |form| form.w_full().p_2().gap_2())
+.when(mobile,|form|form.w_full().min_h_0().p_2().gap_3())
             .when(!mobile, |form| form.h_full().p_4().gap_3())
             .child(div().font_weight(FontWeight::SEMIBOLD).child(crate::i18n::tr_static("Имя шаблона")))
             .child(Input::new(&self.name))
@@ -243,7 +278,7 @@ impl Render for NoteTemplatesWindow {
                     .label(crate::i18n::tr_static("Выбрать папку…"))
                     .dropdown_menu(move |mut menu, _, _| {
                         let input = folder_input.clone();
-                        menu = menu.item(PopupMenuItem::new(crate::i18n::tr_static("Корень хранилища")).on_click(
+                        menu = menu.item(crate::mobile::menu_item(crate::i18n::tr_static("Корень хранилища")).on_click(
                             move |_, window, cx| {
                                 input.update(cx, |input, cx| input.set_value("", window, cx));
                             },
@@ -251,7 +286,7 @@ impl Render for NoteTemplatesWindow {
                         for folder in &folders {
                             let input = folder_input.clone();
                             let relpath = folder.relpath.clone();
-                            menu = menu.item(PopupMenuItem::new(folder.relpath.clone()).on_click(
+                            menu = menu.item(crate::mobile::menu_item(folder.relpath.clone()).on_click(
                                 move |_, window, cx| {
                                     input.update(cx, |input, cx| {
                                         input.set_value(relpath.clone(), window, cx)
@@ -270,25 +305,9 @@ impl Render for NoteTemplatesWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(crate::i18n::tr_static("Дата: ГГГГ-ММ-ДД; время в имени использует ЧЧ-ММ, чтобы путь оставался допустимым.")),
             )
-            .child(Input::new(&self.entered))
-            .child(Button::new("use-template").primary().label(crate::i18n::tr_static("Создать по шаблону"))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let mut template = NoteTemplate::blank("");
-                    template.title_pattern = this.title.read(cx).value().to_string();
-                    template.folder = this.folder.read(cx).value().to_string();
-                    template.body_pattern = this.body.read(cx).value().to_string();
-                    let entered = this.entered.read(cx).value();
-                    let title = if entered.trim().is_empty() {crate::i18n::tr_static("Новая заметка")} else {entered.trim()};
-                    match shell::notes::create_note_from_template(&this.notes, &template, title) {
-                        Ok(note) => {
-                            crate::navigation::request_open_note(cx, note.relpath);
-                            window.remove_window();
-                        }
-                        Err(e) => {this.status = Some(e.to_string()); cx.notify();}
-                    }
-                })))
-            .children(self.status.clone().map(|status| div().child(status)))
-            .child(
+ .when(!mobile,|form|form.child(Input::new(&self.entered)))
+.children(self.status.clone().map(|status| div().child(status)))
+.when(!mobile,|form|form.child(
                 h_flex()
                     .gap_2()
                     .child(
@@ -303,18 +322,164 @@ impl Render for NoteTemplatesWindow {
                             .disabled(self.selected.is_none())
                             .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
                     ),
-            )
+))
             .overflow_y_scrollbar();
-        let body = if mobile {
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .flex_col()
-                .overflow_y_scrollbar()
-                .child(list)
-                .child(form)
-                .into_any_element()
-        } else {
+        if mobile {
+            let names = self
+                .templates
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>();
+            let selected = self.selected;
+            let label = selected
+                .and_then(|i| names.get(i).cloned())
+                .unwrap_or_else(|| crate::i18n::tr_static("Новый шаблон").to_owned());
+            let weak = cx.weak_entity();
+            let pick = Button::new("pick-template")
+                .h(px(48.))
+                .w_full()
+                .label(label)
+                .icon(gpui_kit::assets::IconName::ChevronDown)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (i, name) in names.iter().enumerate() {
+                        let weak = weak.clone();
+                        menu = menu.item(
+                            crate::mobile::menu_item(name.clone())
+                                .checked(Some(i) == selected)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.editing = false;
+                                        this.select(i, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    let weak = weak.clone();
+                    menu.separator()
+                        .item(
+                            crate::mobile::menu_item(crate::i18n::tr_static("Новый шаблон"))
+                                .on_click(move |_, window, cx| {
+                                    let _ =
+                                        weak.update(cx, |this, cx| this.new_template(window, cx));
+                                }),
+                        )
+                        .scrollable(true)
+                });
+            let body = v_flex().h(_window.viewport_size().height * 0.68).gap_2();
+            if self.editing {
+                return body.child(form).child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("discard-template")
+                                .ghost()
+                                .h(px(48.))
+                                .label(crate::i18n::tr_static("Отмена"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.templates.is_empty() {
+                                        this.select(this.selected.unwrap_or(0), window, cx);
+                                        this.editing = false;
+                                        cx.notify();
+                                    } else {
+                                        window.close_dialog(cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("save-template")
+                                .primary()
+                                .flex_1()
+                                .h(px(48.))
+                                .label(crate::i18n::tr_static("Сохранить"))
+                                .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                        ),
+                );
+            }
+            return body
+                .child(pick)
+                .child(
+                    div()
+                        .id("template-use-content")
+                        .min_h_0()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(crate::i18n::tr_static("Название новой заметки"))
+                                .child(Input::new(&self.entered))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(self.folder.read(cx).value()),
+                                )
+                                .child(
+                                    div()
+                                        .p_3()
+                                        .bg(cx.theme().secondary)
+                                        .rounded_md()
+                                        .child(self.body.read(cx).value()),
+                                )
+                                .children(self.status.clone())
+                                .child(
+                                    Button::new("edit-template")
+                                        .h(px(48.))
+                                        .label(crate::mobile::text(
+                                            "Изменить шаблон",
+                                            "Edit template",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.editing = true;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(selected.is_some(), |v| {
+                                    v.child(
+                                        Button::new("remove-template")
+                                            .ghost()
+                                            .h(px(48.))
+                                            .label(crate::mobile::text(
+                                                "Удалить шаблон…",
+                                                "Delete template…",
+                                            ))
+                                            .on_click(cx.listener(|_, _, window, cx| {
+                                                let result = window.prompt(
+                                                    PromptLevel::Critical,
+                                                    crate::mobile::text(
+                                                        "Удалить этот шаблон?",
+                                                        "Delete this template?",
+                                                    ),
+                                                    None,
+                                                    &[
+                                                        PromptButton::cancel(
+                                                            crate::i18n::tr_static("Отмена"),
+                                                        ),
+                                                        PromptButton::new(crate::i18n::tr_static(
+                                                            "Удалить",
+                                                        )),
+                                                    ],
+                                                    cx,
+                                                );
+                                                cx.spawn_in(window, async move |this, window| {
+                                                    if result.await == Ok(1) {
+                                                        let _ = this.update_in(
+                                                            window,
+                                                            |this, window, cx| {
+                                                                this.delete(window, cx)
+                                                            },
+                                                        );
+                                                    }
+                                                })
+                                                .detach();
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(create.h(px(48.)).w_full());
+        }
+        let body = {
             h_flex()
                 .flex_1()
                 .min_h_0()
@@ -323,14 +488,26 @@ impl Render for NoteTemplatesWindow {
                 .into_any_element()
         };
 
-        crate::panel_window::frame("Шаблоны заметок", "close-mobile-note-templates", cx).child(body)
+        crate::panel_window::frame("Шаблоны заметок", "close-mobile-note-templates", cx)
+            .child(body)
+            .child(create)
     }
 }
 
-pub fn open(cx: &mut App) {
+pub fn open(window: &mut Window, cx: &mut App) {
     let Some(notes) = shell::notes::current(app_services(cx)) else {
         return;
     };
+    if crate::mobile::is_mobile_layout() {
+        let editor = cx.new(|cx| NoteTemplatesWindow::new(notes, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .margin_top(px(36.))
+                .title(crate::i18n::tr_static("Шаблоны заметок"))
+                .child(editor.clone())
+        });
+        return;
+    }
     if let Some(existing) = cx
         .windows()
         .into_iter()

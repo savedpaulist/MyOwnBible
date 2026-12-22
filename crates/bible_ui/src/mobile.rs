@@ -45,3 +45,47 @@ pub(crate) fn quit(cx: &gpui_kit::App) {
     #[cfg(not(target_os = "android"))]
     cx.quit();
 }
+
+/// A labelled, wrapping row with the same activation area in every app menu.
+pub(crate) fn menu_item(
+    label: impl Into<gpui_kit::SharedString>,
+) -> gpui_kit::component::menu::PopupMenuItem {
+    use gpui_kit::component::menu::PopupMenuItem;
+    use gpui_kit::*;
+    let label = label.into();
+    if !is_mobile_layout() {
+        return PopupMenuItem::new(label);
+    }
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .flex()
+            .items_center()
+            .min_h(px(crate::design::TOUCH_TARGET))
+            .min_w(px(144.))
+            .max_w(px(248.))
+            .px_2()
+            .py_1()
+            .child(label.clone())
+    })
+}
+
+pub(crate) fn text(ru: &'static str, en: &'static str) -> &'static str {
+    if crate::i18n::english_active() {
+        en
+    } else {
+        ru
+    }
+}
+
+pub(crate) fn module_action(
+    id: &'static str,
+    label: &'static str,
+) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::{Styled as _, px};
+    Button::new(id)
+        .primary()
+        .h(px(crate::design::TOUCH_TARGET))
+        .label(label)
+        .on_click(|_, _, cx| crate::navigation::request_open_mobile_settings(cx))
+}

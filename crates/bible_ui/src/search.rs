@@ -14,7 +14,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -612,13 +612,33 @@ impl SearchPanel {
             let category_all = category_ids
                 .iter()
                 .all(|id| !self.excluded_sources.contains(id));
+            let selected_count = category_ids
+                .iter()
+                .filter(|id| !self.excluded_sources.contains(*id))
+                .count();
+            if mobile && category_ids.is_empty() {
+                continue;
+            }
             let mut tile = Self::source_tile(
                 category,
                 open,
                 mobile,
                 cx,
                 Checkbox::new(SharedString::from(format!("search-source-all-{category}")))
-                    .label(crate::i18n::tr(cx, "Все"))
+                    .label(if mobile {
+                        format!(
+                            "{}{} / {}",
+                            if !category_all && selected_count > 0 {
+                                "− "
+                            } else {
+                                ""
+                            },
+                            selected_count,
+                            category_ids.len()
+                        )
+                    } else {
+                        crate::i18n::tr(cx, "Все").to_string()
+                    })
                     .checked(category_all)
                     .on_click(cx.listener(move |this, checked, window, cx| {
                         shell::search::select_group(
@@ -700,7 +720,20 @@ impl SearchPanel {
                 mobile,
                 cx,
                 Checkbox::new(SharedString::from(format!("search-book-all-{group}")))
-                    .label(crate::i18n::tr(cx, "Все"))
+                    .label(if mobile {
+                        let n = all_books
+                            .iter()
+                            .filter(|id| !self.excluded_books.contains(*id))
+                            .count();
+                        format!(
+                            "{}{} / {}",
+                            if !all_selected && n > 0 { "− " } else { "" },
+                            n,
+                            all_books.len()
+                        )
+                    } else {
+                        crate::i18n::tr(cx, "Все").to_string()
+                    })
                     .checked(all_selected)
                     .on_click(cx.listener(move |this, checked, window, cx| {
                         shell::search::select_group(&mut this.excluded_books, &all_books, *checked);
@@ -1119,6 +1152,106 @@ impl Panel for SearchPanel {
 
 impl Render for SearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mobile = crate::mobile::is_mobile_layout();
+        let active = self.excluded_books.len()
+            + self.excluded_sources.len()
+            + usize::from(self.ai)
+            + usize::from(self.respect_diacritics)
+            + usize::from(self.search_mode != SearchMode::Partial);
+        let theme = cx.theme();
+        let modes = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Checkbox::new("search-ai")
+                    .label("AI")
+                    .checked(self.ai)
+                    .on_click(cx.listener(|this, checked, window, cx| {
+                        if *checked
+                            && !shell::semantic::installed(
+                                &app_services_arc(cx).settings().modules_dir,
+                            )
+                        {
+                            if crate::mobile::is_mobile_layout() {
+                                navigation::request_open_mobile_settings(cx);
+                            } else {
+                                crate::settings::open_settings_window(cx);
+                            }
+                            this.error = Some(
+                                crate::i18n::tr(
+                                    cx,
+                                    "Скачайте модель в настройках → Общие → AI-поиск.",
+                                )
+                                .to_string(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        if let Err(error) = shell::settings::update(&app_services_arc(cx), |s| {
+                            s.ai_search = *checked
+                        }) {
+                            this.error = Some(error.to_string());
+                            cx.notify();
+                            return;
+                        }
+                        this.set_ai(*checked, window, cx);
+                    })),
+            )
+            .when(self.ai, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(crate::i18n::tr(cx, "По смыслу · до 50 стихов")),
+                )
+            })
+            .when(!self.ai, |row| {
+                row.child(
+                    Button::new("search-mode")
+                        .when(crate::mobile::is_mobile_layout(), |b| b.h(px(48.)))
+                        .xsmall()
+                        .label(self.search_mode.label(cx))
+                        .dropdown_menu({
+                            let selected = self.search_mode;
+                            let panel = cx.weak_entity();
+                            move |mut menu, _, cx| {
+                                for mode in
+                                    [SearchMode::Exact, SearchMode::Partial, SearchMode::Similar]
+                                {
+                                    let panel = panel.clone();
+                                    menu = menu.item(
+                                        crate::mobile::menu_item(mode.label(cx))
+                                            .checked(mode == selected)
+                                            .on_click(move |_, _, cx| {
+                                                _ = panel.update(cx, |this, cx| {
+                                                    this.search_mode = mode;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }
+                        }),
+                )
+                .child(
+                    Checkbox::new("search-diacritics")
+                        .label(if crate::mobile::is_mobile_layout() {
+                            crate::mobile::text("Учитывать диакритику", "Match diacritics")
+                        } else {
+                            crate::i18n::tr_static("Уч.Диак.")
+                        })
+                        .when(!crate::mobile::is_mobile_layout(), |item| {
+                            item.tooltip(crate::i18n::tr(cx, "Учитывать диакритику/огласовки"))
+                        })
+                        .checked(self.respect_diacritics)
+                        .on_click(cx.listener(|this, checked, _window, cx| {
+                            this.respect_diacritics = *checked;
+                            cx.notify();
+                        })),
+                )
+            });
         if self.mobile_sources_open {
             let title = crate::i18n::tr(cx, "Источники и книги поиска");
             return v_flex()
@@ -1143,11 +1276,27 @@ impl Render for SearchPanel {
                         .flex_1()
                         .min_h_0()
                         .p_2()
-                        .child(self.render_source_picker(cx))
+                        .child(
+                            v_flex()
+                                .gap_3()
+                                .child(modes)
+                                .child(self.render_source_picker(cx)),
+                        )
                         .overflow_y_scrollbar(),
+                )
+                .child(
+                    Button::new("apply-filters")
+                        .primary()
+                        .w_full()
+                        .h(px(48.))
+                        .label(crate::i18n::tr_static("Готово"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_mobile_sources(cx);
+                            this.run_search(window, cx);
+                        })),
                 );
         }
-        let theme = cx.theme();
+
         v_flex()
             .size_full()
             .min_h_0()
@@ -1164,16 +1313,14 @@ impl Render for SearchPanel {
                         h_flex()
                             .w_full()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.query_input)),
-                            )
+                            .child(div().flex_1().min_w_0().child(
+                                Input::new(&self.query_input).when(mobile, |f| f.h(px(48.))),
+                            ))
                             .child(
                                 Button::new("search-run")
                                     .primary()
                                     .xsmall()
+                                    .when(mobile, |b| b.h(px(48.)).px_3())
                                     .label(crate::i18n::tr(cx, "Найти"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_search(window, cx);
@@ -1190,7 +1337,15 @@ impl Render for SearchPanel {
                             .child(
                                 Button::new("search-sources")
                                     .xsmall()
-                                    .label(crate::i18n::tr(cx, "Источники"))
+                                    .when(mobile, |b| b.h(px(48.)))
+                                    .label(if mobile {
+                                        format!(
+                                            "{} · {active}",
+                                            crate::mobile::text("Фильтры", "Filters")
+                                        )
+                                    } else {
+                                        crate::i18n::tr(cx, "Источники").to_string()
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if crate::mobile::is_mobile_layout() {
                                             this.mobile_sources_open = true;
@@ -1205,6 +1360,7 @@ impl Render for SearchPanel {
                             .child(
                                 Button::new("search-clear")
                                     .xsmall()
+                                    .when(mobile, |b| b.h(px(48.)))
                                     .ghost()
                                     .label(crate::i18n::tr(cx, "Сбросить"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1226,100 +1382,36 @@ impl Render for SearchPanel {
                             ),
                     )
                     // Row 3: one compact search-mode menu and diacritics.
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Checkbox::new("search-ai")
-                                    .label("AI")
-                                    .checked(self.ai)
-                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                        if *checked
-                                            && !shell::semantic::installed(
-                                                &app_services_arc(cx).settings().modules_dir,
-                                            )
-                                        {
-                                            if crate::mobile::is_mobile_layout() {
-                                                navigation::request_open_mobile_settings(cx);
-                                            } else {
-                                                crate::settings::open_settings_window(cx);
-                                            }
-                                            this.error = Some(
-                                            crate::i18n::tr(
-                                                cx,
-                                                "Скачайте модель в настройках → Общие → AI-поиск.",
-                                            )
-                                            .to_string(),
-                                        );
-                                            cx.notify();
-                                            return;
-                                        }
-                                        if let Err(error) =
-                                            shell::settings::update(&app_services_arc(cx), |s| {
-                                                s.ai_search = *checked
-                                            })
-                                        {
-                                            this.error = Some(error.to_string());
-                                            cx.notify();
-                                            return;
-                                        }
-                                        this.set_ai(*checked, window, cx);
-                                    })),
+                    .when(!mobile, |header| header.child(modes))
+                    .when(
+                        mobile && self.query_input.read(cx).value().is_empty(),
+                        |header| {
+                            header.child(
+                                h_flex().gap_2().flex_wrap().children(
+                                    [
+                                        crate::mobile::text("свет", "light"),
+                                        crate::mobile::text("«да будет»", "“let there”"),
+                                        "G26",
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, example)| {
+                                        Button::new(("sample", i))
+                                            .ghost()
+                                            .h(px(48.))
+                                            .label(example)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let query =
+                                                    example.replace(['«', '»', '“', '”'], "\"");
+                                                this.query_input.update(cx, |field, cx| {
+                                                    field.set_value(query, window, cx)
+                                                });
+                                                this.run_search(window, cx);
+                                            }))
+                                    }),
+                                ),
                             )
-                            .when(self.ai, |row| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(crate::i18n::tr(cx, "По смыслу · до 50 стихов")),
-                                )
-                            })
-                            .when(!self.ai, |row| {
-                                row.child(
-                                    Button::new("search-mode")
-                                        .xsmall()
-                                        .label(self.search_mode.label(cx))
-                                        .dropdown_menu({
-                                            let panel = cx.weak_entity();
-                                            move |mut menu, _, cx| {
-                                                for mode in [
-                                                    SearchMode::Exact,
-                                                    SearchMode::Partial,
-                                                    SearchMode::Similar,
-                                                ] {
-                                                    let panel = panel.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(mode.label(cx))
-                                                            .on_click(move |_, _, cx| {
-                                                                _ = panel.update(cx, |this, cx| {
-                                                                    this.search_mode = mode;
-                                                                    cx.notify();
-                                                                });
-                                                            }),
-                                                    );
-                                                }
-                                                menu
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    Checkbox::new("search-diacritics")
-                                        .label(crate::i18n::tr(cx, "Уч.Диак."))
-                                        .when(!crate::mobile::is_mobile_layout(), |item| {
-                                            item.tooltip(crate::i18n::tr(
-                                                cx,
-                                                "Учитывать диакритику/огласовки",
-                                            ))
-                                        })
-                                        .checked(self.respect_diacritics)
-                                        .on_click(cx.listener(|this, checked, _window, cx| {
-                                            this.respect_diacritics = *checked;
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                        },
                     ),
             )
             .child(div().flex_1().min_h_0().child(self.render_results(cx)))

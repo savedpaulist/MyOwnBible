@@ -55,6 +55,33 @@ fn context_dock_placement() -> DockPlacement {
     }
 }
 
+// Keep each live tab once. A layout event after Back must not reinsert the
+// tab we just left, or two consecutive Back events would cycle forever.
+fn remember_tab(tabs: &mut Vec<PanelId>, id: PanelId) {
+    if tabs.last() != Some(&id) {
+        tabs.retain(|tab| *tab != id);
+        tabs.push(id);
+    }
+}
+
+#[cfg(test)]
+mod back_tests {
+    use super::{PanelId, remember_tab};
+
+    #[test]
+    fn revisiting_tabs_and_layout_events_do_not_loop() {
+        let [a, b, c] = [1, 2, 3].map(PanelId::from_u64);
+        let mut tabs = Vec::new();
+        for id in [a, b, c, b, b] {
+            remember_tab(&mut tabs, id);
+        }
+        assert_eq!(tabs, [a, c, b]);
+        tabs.pop();
+        remember_tab(&mut tabs, c);
+        assert_eq!(tabs, [a, c]);
+    }
+}
+
 pub struct WorkspaceView {
     dock_area: Entity<DockArea>,
     search_panel: Entity<SearchPanel>,
@@ -79,6 +106,7 @@ pub struct WorkspaceView {
     /// Android uses the sidebar as an overlay drawer instead of reserving
     /// permanent horizontal space for the desktop rail.
     mobile_sidebar_open: bool,
+    mobile_tabs: Vec<PanelId>,
     /// Full-screen Android settings surface. It deliberately stays in the
     /// existing native window: closing a second GPUI window can stall the
     /// Android event loop.
@@ -106,7 +134,46 @@ impl WorkspaceView {
         });
     }
 
+    // A history view has no text input focus. Look up the selected tab even
+    // after focus was cleared, including tabs restored from the saved layout.
+    fn current_tab(area: &DockArea, window: &Window, cx: &App) -> Option<PanelId> {
+        use gpui_kit::component::dock::PaneRef;
+        let mut selected = None;
+        if let Some(tree) = area.layout(DockPlacement::Center) {
+            tree.root().walk(&mut |node| {
+                if let PaneRef::Tabs { panels, active_ix } = node.kind()
+                    && let Some(&id) = panels.get(active_ix)
+                    && let Some(panel) = area.panel(id)
+                    && (selected.is_none() || panel.focus_handle(cx).contains_focused(window, cx))
+                {
+                    selected = Some(id);
+                }
+            });
+        }
+        selected
+    }
+
+    fn mobile_tab_back(&self, window: &mut Window, cx: &mut App) -> bool {
+        let area = self.dock_area.read(cx);
+        let Some(panel) = Self::current_tab(area, window, cx)
+            .and_then(|id| area.panel(id))
+            .cloned()
+        else {
+            return false;
+        };
+        if let Ok(note) = panel.view().downcast::<NoteTab>() {
+            return note.update(cx, |note, cx| note.back(window, cx));
+        }
+        if let Ok(chains) = panel.view().downcast::<ChainsPanel>() {
+            return chains.update(cx, |chains, cx| chains.back(cx));
+        }
+        false
+    }
+
     fn mobile_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_prompt() {
+            return;
+        }
         if window.has_active_dialog(cx) {
             window.close_dialog(cx);
             return;
@@ -137,36 +204,56 @@ impl WorkspaceView {
                 .is_dock_open(context_dock_placement())
             {
                 self.toggle_mobile_context(window, cx);
+            } else if self.mobile_tab_back(window, cx) {
+                return;
             } else if reader
                 .as_ref()
                 .is_some_and(|reader| reader.update(cx, |r, cx| r.back_selection(cx)))
                 || !gpui_kit::base::TextSelection::selected_text(window, cx).is_empty()
             {
                 gpui_kit::base::TextSelection::clear(window, cx);
+            } else if reader
+                .as_ref()
+                .is_some_and(|r| r.read(cx).is_active_reader())
+                && crate::navigation::history_can_back(cx)
+            {
+                crate::navigation::history_go_back(cx);
+            } else if self.mobile_tabs.len() > 1 {
+                self.mobile_tabs.pop();
+                let previous = *self.mobile_tabs.last().unwrap();
+                self.dock_area.update(cx, |area, cx| {
+                    area.select_panel(previous, window, cx);
+                });
             } else if let Some(reader) = reader
                 && !reader.read(cx).is_active_reader()
             {
-                // Return from an article, note or tool without closing its tab.
+                // Restored non-reader tab without a visit history.
+                self.mobile_tabs.clear();
                 self.dock_area.update(cx, |area, cx| {
                     area.select_panel(PanelId::from(reader.entity_id()), window, cx);
                 });
             } else {
-                window.open_dialog(cx, |dialog, _, _| {
+                window.open_dialog(cx, |dialog, window, _| {
                     dialog
                         .width(px(340.))
+                        .margin_top((window.viewport_size().height * 0.58).max(px(24.)))
                         .title(crate::i18n::tr_static("Выйти из MyOwnBible?"))
                         .child(
                             h_flex()
-                                .justify_end()
+                                .w_full()
                                 .gap_2()
                                 .child(
                                     Button::new("stay")
+                                        .h(px(48.))
+                                        .flex_1()
                                         .outline()
                                         .label(crate::i18n::tr_static("Отмена"))
                                         .on_click(|_, window, cx| window.close_dialog(cx)),
                                 )
                                 .child(
                                     Button::new("exit")
+                                        .h(px(48.))
+                                        .flex_1()
                                         .primary()
                                         .label(crate::i18n::tr_static("Выйти"))
                                         .on_click(|_, _, cx| crate::mobile::quit(cx)),
@@ -262,6 +349,13 @@ impl WorkspaceView {
             window,
             move |this, dock_area, event: &DockEvent, window, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
+                    if crate::mobile::is_mobile_layout() {
+                        let area = dock_area.read(cx);
+                        this.mobile_tabs.retain(|id| area.panel(*id).is_some());
+                        if let Some(id) = Self::current_tab(area, window, cx) {
+                            remember_tab(&mut this.mobile_tabs, id);
+                        }
+                    }
                     let bottom_empty = dock_area
                         .read(cx)
                         .layout(DockPlacement::Bottom)
@@ -449,7 +543,9 @@ impl WorkspaceView {
             &crate::navigation::bus(cx),
             window,
             |this, _, event: &crate::navigation::OpenNote, window, cx| {
+                this.mobile_sidebar_open = false;
                 this.open_note_tab(&event.relpath, window, cx);
+                cx.notify();
             },
         )
         .detach();
@@ -531,6 +627,24 @@ impl WorkspaceView {
         )
         .detach();
 
+        cx.subscribe_in(
+            &crate::navigation::bus(cx),
+            window,
+            |this, _, _: &crate::navigation::MobileBookPicker, window, cx| {
+                this.mobile_settings = None;
+                if let Some(reader) = this.active_reader.as_ref().and_then(WeakEntity::upgrade) {
+                    this.dock_area.update(cx, |area, cx| {
+                        area.select_panel(PanelId::from(reader.entity_id()), window, cx)
+                    });
+                    reader.update(cx, |r, cx| r.open_navigator(window, cx));
+                } else {
+                    this.new_reading_tab(window, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
         // Кнопки Status bar «Перекрёстные»/«Комментарий к стиху»
         // (этап 18): раскрываем панель «Verse», секцию открывает сама
         // панель по этому же событию. Свежесозданная панель событие
@@ -583,7 +697,14 @@ impl WorkspaceView {
         let search_panel =
             restored_search.unwrap_or_else(|| cx.new(|cx| SearchPanel::new(window, cx)));
         let sidebar = cx.new(|cx| SidebarView::new(search_panel.clone(), window, cx));
+        let mut mobile_tabs = Vec::new();
+        if crate::mobile::is_mobile_layout()
+            && let Some(id) = Self::current_tab(dock_area.read(cx), window, cx)
+        {
+            mobile_tabs.push(id);
+        }
         Self {
+            mobile_tabs,
             dock_area,
             search_panel,
             skin,
@@ -627,7 +748,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.has_focused_text_input() {
+        if window.has_focused_text_input()
+            || (crate::mobile::is_mobile_layout() && event.keystroke.key == "escape")
+        {
             return;
         }
         let keystroke = event.keystroke.unparse(cx.platform_info().os);
@@ -825,6 +948,13 @@ impl WorkspaceView {
                 crate::navigation::request_open_chain(cx, None);
             }
             Cmd::NewReadingTab => self.new_reading_tab(window, cx),
+            Cmd::ToggleDock(placement) if crate::mobile::is_mobile_layout() => {
+                if placement == DockPlacement::Left {
+                    self.toggle_mobile_sidebar(window, cx)
+                } else {
+                    self.toggle_mobile_context(window, cx)
+                }
+            }
             Cmd::ToggleDock(placement) => self.toggle_dock(placement, window, cx),
         }
     }
@@ -1139,10 +1269,14 @@ impl WorkspaceView {
     /// Открыть (или активировать существующую) вкладку заметки в центре
     /// (этап 15.2). Дедупликация по relpath, как у статей.
     fn open_note_tab(&mut self, relpath: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_notes = self.open_notes.drain().filter_map(|(_, weak)| {
-            let tab = weak.upgrade()?;
-            Some((tab.read(cx).relpath().to_owned(), weak))
-        }).collect();
+        self.open_notes = self
+            .open_notes
+            .drain()
+            .filter_map(|(_, weak)| {
+                let tab = weak.upgrade()?;
+                Some((tab.read(cx).relpath().to_owned(), weak))
+            })
+            .collect();
         if let Some(tab) = self.open_notes.get(relpath).and_then(|weak| weak.upgrade()) {
             let id = PanelId::from(tab.entity_id());
             self.dock_area.update(cx, |area, cx| {

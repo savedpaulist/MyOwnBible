@@ -10,6 +10,7 @@
 use gpui_kit::base::v_flex;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
 
@@ -226,6 +227,36 @@ impl Render for VerseJumpPalette {
             ));
         }
 
+        if crate::mobile::is_mobile_layout() {
+            if input_empty {
+                status = status.child(
+                    Button::new("example-jump")
+                        .ghost()
+                        .h(px(48.))
+                        .label(crate::mobile::text(
+                            "Вставить пример · Ин 3:16",
+                            "Try John 3:16",
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.input.update(cx, |field, cx| {
+                                field.set_value(
+                                    crate::mobile::text("Ин 3:16", "John 3:16"),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        })),
+                );
+            } else if self.target.is_some() && !self.chapter_out_of_range() {
+                status = status.child(
+                    Button::new("jump-confirm")
+                        .primary()
+                        .h(px(48.))
+                        .label(crate::mobile::text("Перейти", "Go"))
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+                );
+            }
+        }
         let suggestions = self.suggestions.clone();
         for (index, entry) in suggestions.iter().enumerate() {
             status = status.child(self.render_suggestion(index, entry, cx));

@@ -15,7 +15,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::DropdownMenu as _,
     scroll::ScrollableElement as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -881,7 +881,7 @@ impl VersePicker {
                             let item = item.clone();
                             let weak = weak.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(item.to_string())
+                                crate::mobile::menu_item(item.to_string())
                                     .checked(checked)
                                     .on_click(move |_, _, cx| {
                                         let _ = weak
@@ -895,7 +895,7 @@ impl VersePicker {
             .into_any_element()
     }
 
-    fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_browse(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         use bible_domain::ids::OLD_TESTAMENT_BOUNDARY;
         let reference_query = self.reference_input.read(cx).value();
         let modules = Self::render_dropdown(
@@ -906,7 +906,11 @@ impl VersePicker {
             cx,
             Self::pick_module,
         );
-        let mut fields = h_flex()
+        let mobile = crate::mobile::is_mobile_layout();
+        let narrow =
+            mobile && (window.viewport_size().width < px(380.) || window.rem_size() > px(19.));
+        let fields = h_flex()
+            .when(narrow, |r| r.flex_col())
             .w_full()
             .gap_1()
             .items_center()
@@ -921,8 +925,9 @@ impl VersePicker {
                 .child(self.render_hits(true, cx))
                 .into_any_element();
         }
+        let mut numbers = h_flex().w_full().gap_1().when(narrow, |r| r.flex_col());
         if self.book.is_some() {
-            fields = fields
+            numbers = numbers
                 .child(Self::render_dropdown(
                     "verse-picker-chapter",
                     crate::i18n::tr_static("Глава"),
@@ -940,7 +945,21 @@ impl VersePicker {
                     Self::select_numbered_verse,
                 ));
         }
-        let mut body = v_flex().w_full().gap_1().child(fields);
+        let mut body = v_flex().w_full().gap_1();
+        if mobile {
+            body = body.child(fields);
+            if self.book.is_some() {
+                body = body.child(numbers);
+            }
+        } else {
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(fields.flex_1())
+                    .when(self.book.is_some(), |r| r.child(numbers.flex_1())),
+            );
+        }
         if let Some(book) = &self.book {
             body = body.child(
                 h_flex()
@@ -1144,7 +1163,7 @@ impl Render for VersePicker {
                     .child(if let Some(row) = &self.pending {
                         self.render_confirmation(row, cx)
                     } else if browse {
-                        self.render_browse(cx)
+                        self.render_browse(window, cx)
                     } else {
                         self.render_hits(false, cx)
                     }),
@@ -1266,12 +1285,19 @@ mod tests {
 }
 
 fn field_label(label: &'static str, cx: &App) -> Div {
-    v_flex().flex_1().min_w_0().overflow_hidden().child(
-        div()
-            .w_full()
-            .truncate()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(crate::i18n::tr_static(label)),
-    )
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .when(crate::mobile::is_mobile_layout(), |f| {
+            f.min_h(px(64.)).w_full()
+        })
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::i18n::tr_static(label)),
+        )
 }

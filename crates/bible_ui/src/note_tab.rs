@@ -12,7 +12,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::DropdownMenu as _,
 };
 use std::{ops::Range, path::PathBuf};
 
@@ -415,6 +415,7 @@ impl NoteTab {
             .w_full()
             .px_2()
             .py_1()
+            .when(crate::mobile::is_mobile_layout(), |r| r.flex_wrap())
             .gap_1()
             .child(div().min_w_0().flex_1().child(name))
             .child(
@@ -424,7 +425,7 @@ impl NoteTab {
                     .child(if self.buffer.dirty {
                         "…"
                     } else if crate::mobile::is_mobile_layout() {
-                        "✓"
+                        crate::mobile::text("Сохранено", "Saved")
                     } else {
                         crate::i18n::tr_static("сохранено")
                     }),
@@ -448,13 +449,15 @@ impl NoteTab {
         header
             .child(
                 Button::new("note-font")
+                    .when(mobile, |b| b.h(px(48.)))
                     .small()
                     .ghost()
                     .label(format!("Aa {size:.0}"))
                     .dropdown_menu(move |mut menu, _, cx| {
+                        menu = menu.scrollable(true);
                         if mobile {
                             for (label, delta) in [("A−", -1.), ("A+", 1.)] {
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                menu = menu.item(crate::mobile::menu_item(label).on_click(
                                     move |_, _, cx| {
                                         if shell::settings::update(app_services(cx), |s| {
                                             s.notes_font_size =
@@ -473,7 +476,7 @@ impl NoteTab {
                         fonts.dedup();
                         for name in std::iter::once(String::new()).chain(fonts) {
                             menu = menu.item(
-                                PopupMenuItem::new(if name.is_empty() {
+                                crate::mobile::menu_item(if name.is_empty() {
                                     "Aa · Auto".to_string()
                                 } else {
                                     name.clone()
@@ -492,36 +495,98 @@ impl NoteTab {
                         menu
                     }),
             )
-            .child(
-                Button::new("pdf")
-                    .small()
-                    .ghost()
-                    .label("PDF")
-                    .on_click(cx.listener(move |this, _, _, cx| this.export(dir.clone(), cx))),
-            )
-            .child(
-                Button::new("versions")
-                    .small()
-                    .ghost()
-                    .label(if mobile {
-                        "↺"
-                    } else {
-                        crate::i18n::tr_static("История версий")
-                    })
-                    .accessibility_label(crate::i18n::tr_static("История версий"))
-                    .on_click(cx.listener(|this, _, _, cx| this.show_history(cx))),
-            )
-            .child(
-                Button::new("source")
-                    .small()
-                    .ghost()
-                    .label(if self.source { "Aa" } else { "</>" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.styled = None;
-                        this.source = !this.source;
-                        cx.notify();
-                    })),
-            )
+            .when(mobile, |h| {
+                h.child(
+                    Button::new("note-options")
+                        .w(px(48.))
+                        .h(px(48.))
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::Ellipsis)
+                        .accessibility_label(crate::mobile::text("Меню заметки", "Note menu"))
+                        .dropdown_menu({
+                            let weak = cx.weak_entity();
+                            let folder = dir.clone();
+                            let source = self.source;
+                            move |menu, _, _| {
+                                let a = weak.clone();
+                                let b = weak.clone();
+                                let c = weak.clone();
+                                let folder = folder.clone();
+                                menu.item(
+                                    crate::mobile::menu_item(crate::i18n::tr_static(
+                                        "История версий",
+                                    ))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = a.update(cx, |this, cx| this.show_history(cx));
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    crate::mobile::menu_item(crate::mobile::text(
+                                        "Исходный текст",
+                                        "Source text",
+                                    ))
+                                    .checked(source)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = b.update(cx, |this, cx| {
+                                                this.source = !this.source;
+                                                this.styled = None;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    crate::mobile::menu_item(crate::mobile::text(
+                                        "Экспорт в PDF",
+                                        "Export PDF",
+                                    ))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = c.update(cx, |this, cx| {
+                                                this.export(folder.clone(), cx)
+                                            });
+                                        },
+                                    ),
+                                )
+                            }
+                        }),
+                )
+            })
+            .when(!mobile, |h| {
+                h.child(
+                    Button::new("pdf")
+                        .small()
+                        .ghost()
+                        .label("PDF")
+                        .on_click(cx.listener(move |this, _, _, cx| this.export(dir.clone(), cx))),
+                )
+                .child(
+                    Button::new("versions")
+                        .small()
+                        .ghost()
+                        .label(if mobile {
+                            "↺"
+                        } else {
+                            crate::i18n::tr_static("История версий")
+                        })
+                        .accessibility_label(crate::i18n::tr_static("История версий"))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_history(cx))),
+                )
+                .child(
+                    Button::new("source")
+                        .small()
+                        .ghost()
+                        .label(if self.source { "Aa" } else { "</>" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.styled = None;
+                            this.source = !this.source;
+                            cx.notify();
+                        })),
+                )
+            })
             .into_any_element()
     }
     fn pick(
@@ -641,6 +706,7 @@ impl Render for NoteTab {
             )))
             .child(
                 Button::new("picture")
+                    .when(mobile, |b| b.w(px(48.)).h(px(48.)))
                     .small()
                     .ghost()
                     .label("＋▧")
@@ -653,6 +719,7 @@ impl Render for NoteTab {
             )
             .child(
                 Button::new("draw")
+                    .when(mobile, |b| b.w(px(48.)).h(px(48.)))
                     .small()
                     .ghost()
                     .label("✎")
@@ -691,35 +758,7 @@ impl Render for NoteTab {
                 },
             ));
         }
-        if mobile {
-            let mut quick = h_flex().gap_1();
-            for label in ["[[", "/"] {
-                let field = editor.clone();
-                quick = quick.child(Button::new(label).ghost().label(label).on_click(
-                    move |_, window, cx| {
-                        field.update(cx, |field, cx| {
-                            let start = field.selected_range().start;
-                            let prefix = if label == "/"
-                                && field.value()[..start]
-                                    .chars()
-                                    .next_back()
-                                    .is_some_and(|c| !c.is_whitespace())
-                            {
-                                " /"
-                            } else {
-                                label
-                            };
-                            field.replace(prefix, window, cx);
-                            field.focus(window, cx);
-                        });
-                    },
-                ));
-            }
-            tools = h_flex()
-                .w_full()
-                .child(quick)
-                .child(div().min_w_0().flex_1().child(tools));
-        }
+
         let bar =
             if self.suggestions.visible() && editor.read(cx).focus_handle(cx).is_focused(window) {
                 self.suggestions_bar(cx)
