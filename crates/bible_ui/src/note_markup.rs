@@ -455,15 +455,18 @@ impl Render for LinkDialog {
         if mobile {
             match self.kind {
                 LinkKind::Dictionary | LinkKind::Commentary => {
-                    let kind = if matches!(self.kind, LinkKind::Dictionary) {
-                        bible_domain::ports::ModuleKind::Dictionary
-                    } else {
-                        bible_domain::ports::ModuleKind::Commentary
-                    };
+                    use bible_domain::ports::{ModuleCatalog as _, ModuleKind};
+                    let dictionary = matches!(self.kind, LinkKind::Dictionary);
                     for m in app_services(cx)
                         .modules()
                         .into_iter()
-                        .filter(|m| m.kind == kind)
+                        .filter(|m| match m.kind {
+                            ModuleKind::StrongsDictionary | ModuleKind::GeneralDictionary => {
+                                dictionary
+                            }
+                            ModuleKind::Commentary => !dictionary,
+                            _ => false,
+                        })
                     {
                         choices.push(format!("{}/", m.id));
                     }

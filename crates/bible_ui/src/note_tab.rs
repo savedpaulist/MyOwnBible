@@ -18,6 +18,7 @@ use std::{ops::Range, path::PathBuf};
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use shell::notes::{IndexEvent, LinkHit};

@@ -428,7 +428,7 @@ impl ChainsPanel {
             .into_any_element()
     }
 
-    fn delete_menu(&self, id: String, opened: bool, cx: &Context<Self>) -> Button {
+    fn delete_menu(&self, id: String, opened: bool, cx: &Context<Self>) -> AnyElement {
         use gpui_kit::component::menu::DropdownMenu as _;
         let weak = cx.weak_entity();
         Button::new(SharedString::from(format!("chain-options-{id}")))
@@ -452,6 +452,7 @@ impl ChainsPanel {
                     }),
                 )
             })
+            .into_any_element()
     }
     fn confirm_delete_chain(
         &mut self,
@@ -739,6 +740,7 @@ impl ChainsPanel {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.confirm_delete_chain(id_for_delete.clone(), false, window, cx);
                             }))
+                            .into_any_element()
                     }),
             );
         }
@@ -1202,6 +1204,7 @@ impl ChainsPanel {
                         let Some(open) = &this.open else { return };
                         this.confirm_delete_chain(open.view.id.clone(), true, window, cx);
                     }))
+                    .into_any_element()
             });
 
         let column = v_flex()
